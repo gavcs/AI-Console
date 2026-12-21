@@ -11,6 +11,14 @@ struct ToolChoice {
     QString location;
 };
 
+// A model the session's model may hand tasks to (python/mcp_delegate.py): one
+// of the API providers in the settings, and a model it serves.
+struct WorkerChoice {
+    QString provider;
+    QString model;
+    bool operator==(const WorkerChoice &o) const { return provider == o.provider && model == o.model; }
+};
+
 // ---------------------------------------------------------------------------
 // The Claude models offered by name. `id` is what the claude CLI is given, so
 // the number shown is the model that answers (an alias such as "opus" would
@@ -61,14 +69,19 @@ struct LaunchConfig {
     enum class PromptMode   { Chat, Script };
     enum class ScriptSource { ExistingFile, Generate };
 
-    // Who answers in a chat: the local model server, or Claude Code (the
-    // `claude` CLI with the user's own login). Scripts always use the local model.
+    // Who answers: one of the providers in the settings (ProviderConfig::id).
+    // `backend` follows from its kind: Claude Code (the `claude` CLI with the
+    // user's own login), or an OpenAI-compatible API answered through
+    // python/agent.py ("LocalModel" for historical reasons: it may as well be
+    // OpenAI). Scripts always use an API provider.
+    QString           provider;         // empty: Claude Code, or the first API provider
     Backend           backend = Backend::LocalModel;
-    QString           model;            // LocalModel: the model id the server serves
+    QString           model;            // API provider: the model id it serves
     QString           claudeModel;      // ClaudeCode: model id or alias; empty = Claude Code's default
     QString           effort;           // how hard the model thinks (see `effort` below); empty = its default
     PromptMode        mode = PromptMode::Chat;
     QList<ToolChoice> tools;
+    QList<WorkerChoice> workers;        // models it may delegate tasks to (none = no delegate tool)
 
     ScriptSource scriptSource = ScriptSource::ExistingFile;
     QString      scriptPath;      // ExistingFile: the script to run. Generate: where to write it.
@@ -138,5 +151,12 @@ inline QString LaunchConfig::summary() const {
     QStringList t;
     for (const ToolChoice &c : tools)
         t << QStringLiteral("%1 (%2)").arg(c.name, c.location);
-    return t.isEmpty() ? s : QStringLiteral("%1 · tools: %2").arg(s, t.join(", "));
+    if (!t.isEmpty())
+        s += QStringLiteral(" · tools: %1").arg(t.join(", "));
+    QStringList w;
+    for (const WorkerChoice &c : workers)
+        w << c.model.section('/', -1);
+    if (!w.isEmpty())
+        s += QStringLiteral(" · workers: %1").arg(w.join(", "));
+    return s;
 }

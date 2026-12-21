@@ -59,7 +59,31 @@ Code), tick the MCP servers it may use, then chat or run a Python script.
 
 ![A chat that used Claude Code, then a local model](docs/chat.png)
 
-## Quick start
+## Install
+
+Download `AI-Console-<version>-universal.dmg` from the releases, open it and
+drag **AI Console** into Applications. It runs on macOS 12 Monterey or later,
+on Apple Silicon and Intel Macs.
+
+The download holds only the app. The first time it starts, a setup window asks
+who should answer (see [Providers](#providers)): Claude Code, OpenAI, the
+Claude API, a model server on this Mac, or another OpenAI-compatible API. It
+checks each key or server as you go. It then fetches the one other thing the
+app needs: a Python with the MCP client installed (about 35 MB, once, into the
+app's data folder), unless you point it at a Python of your own. Everything
+can be changed later in **Settings**, and **Settings → Providers → Set up
+again…** opens the window again.
+
+What the app talks to stays outside it: for Claude Code, the `claude` CLI,
+installed and logged in (see [Claude Code](#claude-code)); for a local model,
+a model server.
+
+A release that is not notarized by Apple opens with a warning the first time:
+macOS says it cannot check the app for malicious software. Open it anyway
+from **System Settings → Privacy & Security → Open Anyway** (or Control-click
+the app, **Open**), once.
+
+## Quick start (from source)
 
 You need macOS, the Xcode command line tools (`xcode-select --install`),
 [Homebrew](https://brew.sh) and Python 3.10 or newer.
@@ -73,14 +97,14 @@ make run                                         # builds bin/ai_console and sta
 
 Then, in the app:
 
-1. **Model server.** Open **Settings…** (bottom left, or ⌘,) and choose your
-   provider; see [Model servers](#model-servers). Skip this if you only want
-   Claude Code.
+1. **Providers.** The setup window opens on the first start; pick who should
+   answer. A development build has no Python to download, so it uses
+   `python3` (with the requirements installed). See [Providers](#providers).
 2. **MCP servers.** On the start page, **Add MCP server…** and pick a preset
    (`files` is a good first one: read-only access to your home folder), or
    paste a snippet with **Import JSON…**.
-3. Tick the servers to use, choose *Local model* or *Claude Code*, and press
-   **Start**.
+3. Choose a **Provider** and one of its models, tick the servers to use, and
+   press **Start**.
 
 If something needed is missing (Python can't import `mcp`, the server command
 isn't installed), the start page says so at the top.
@@ -89,19 +113,31 @@ isn't installed), the start page says so at the top.
 (`cmake -B build -DCMAKE_PREFIX_PATH="$(brew --prefix qt)" && cmake --build build`);
 the tests are run through the Makefile.
 
-## Model servers
+## Providers
 
-**Settings… → Model server** decides where the model is and how *Start server*
-starts it. Choosing a provider fills in the fields; every field can then be
-edited.
+A provider is who answers: **Claude Code**, or an **OpenAI-compatible chat
+API**, which may be a cloud service (OpenAI, the Claude API, …) or a model
+server on this Mac. Set up as many as you like in **Settings → Providers**
+(the setup window fills it on the first start). On the start page you pick a
+provider, and the **Model** box offers only that provider's models; in a chat,
+the model picker lists every provider's models under its name, and switching
+provider carries the conversation over.
 
-| Provider | Address | Start command | Model looks like |
+Each API provider has an address, an API key if it needs one (kept in
+`settings.json`, which only you can read), the models to offer (**Get
+models…** asks the provider and lets you tick the ones you want), and for a
+server on this Mac, the commands that start and stop it. **Add…** starts from
+a preset:
+
+| Preset | Address | Start command | Model looks like |
 |---|---|---|---|
 | vllm-mlx (default) | `http://127.0.0.1:8000/v1` | `vllm-mlx serve {model} --enable-auto-tool-choice --tool-call-parser auto --port {port}` | `mlx-community/Qwen3.5-9B-MLX-4bit` |
 | mlx-lm | `http://127.0.0.1:8080/v1` | `mlx_lm.server --model {model} --port {port}` | `mlx-community/Qwen3.5-9B-MLX-4bit` |
 | Ollama | `http://127.0.0.1:11434/v1` | `ollama serve` | `qwen3:8b` |
 | LM Studio | `http://127.0.0.1:1234/v1` | `lms server start --port {port}` | whatever is loaded |
 | llama.cpp | `http://127.0.0.1:8080/v1` | `llama-server -hf {model} --jinja --port {port}` | `ggml-org/gemma-3-4b-it-GGUF` |
+| OpenAI | `https://api.openai.com/v1` | none (needs a key) | pick with *Get models* |
+| Claude API | `https://api.anthropic.com/v1` | none (needs a key) | `claude-sonnet-5-5` |
 | Other | any URL | none | — |
 
 - `{model}` is the model chosen on the start page; `{port}` and `{host}` come
@@ -123,13 +159,35 @@ edited.
   work (a model that supports them, and for some servers a flag such as
   `--jinja`). Without tool calls a chat still works, but MCP tools are not used.
 
-The same dialog sets which **Python** runs the agent (point it at a virtual
-environment's `python` if that is where you installed the requirements), where
-the **claude** CLI is, and the folder generated scripts go to.
+The **Claude API** preset uses Anthropic's OpenAI-compatible endpoint with a
+Developer API key, billed per use. Anthropic offers that endpoint for trying
+and comparing models, and some features (such as showing Claude's reasoning)
+are not available through it; Claude Code is the fuller way to use Claude here,
+and the Claude API is handy as a [worker](#workers).
+
+**Settings → Programs and folders** sets which **Python** runs the agent (left
+at `python3`, that is the app's own; or point it at a virtual environment's
+`python`), where the **claude** CLI is, and the folder generated scripts go
+to.
+
+## Workers
+
+A session's model can hand tasks to other models: the **Workers** box on the
+start page lists them (any API provider's models; **Add worker**). The model
+then gets four tools from a small MCP server the app adds
+(`python/mcp_delegate.py`): `list_workers`, `delegate` (start a task on a
+worker), `job_result` (wait for it, up to two minutes per call) and
+`cancel_job`. A task runs in the background, so the model can start several
+and collect them; each worker runs its task as its own agent, with the same
+MCP servers as the session. So Claude Code can, for example, plan the work and
+have an OpenAI model or a local model do parts of it.
+
+Claude Code's own subagents can only run Claude models, which is why workers go
+through an MCP tool rather than through Claude Code itself.
 
 ## Claude Code
 
-Choose **Run with: Claude Code** on the start page. The chat works the same way,
+Choose the **Claude Code** provider on the start page. The chat works the same way,
 but replies come from the `claude` CLI, so no model server is needed.
 [Install Claude Code](https://claude.com/claude-code) and log in once from a
 terminal (`claude`, then `/login`). **Claude model** lists the current models
@@ -153,7 +211,7 @@ be typed, and left empty, Claude Code uses its default.
   exactly; deleting a session in the app does not delete that copy.
 - `claude` is looked for on the `PATH`, in `~/.local/bin` and `~/.claude/local`,
   then inside the VS Code extension. Settings can point at another one.
-- Python scripts always use the local model.
+- Python scripts always use an API provider.
 
 ## MCP servers
 
@@ -248,6 +306,14 @@ someone logged in at its desktop, since Ghidra opens its window there. The
 remote location runs the bridge with `--tcp-only` so it never falls back to a
 Ghidra that happens to be open on this Mac.
 
+## Appearance
+
+**Settings… → Appearance** has six themes (Indigo, Graphite, Forest, Ocean,
+Ember, Rose), each in a light and a dark version, and whether to follow
+macOS's light or dark setting or always use one. A theme shows as soon as it is
+picked; Cancel puts the old one back. The app's `:3` icon in the Dock takes the
+theme's colours while it runs.
+
 ## Chat
 
 - **Enter** sends, **Shift+Enter** starts a new line.
@@ -276,7 +342,7 @@ transcript is labelled with the model that wrote it.
   servers).
 - The local models listed are the ones in Settings plus what the running
   server reports. A server that serves one model at a time is restarted for
-  the new one if the app started it; see [Model servers](#model-servers).
+  the new one if the app started it; see [Providers](#providers).
 
 ### Effort
 
@@ -286,7 +352,7 @@ nothing and leaves it to the model.
 | | Levels | What is done |
 |---|---|---|
 | Claude Code | Low · Medium · High · Extra high · Max | Claude Code's own effort setting (`--effort`). Changing it restarts Claude Code, which resumes its copy of the conversation. |
-| Local model | Off · Low · Medium · High | Off switches a thinking model's reasoning off. The other levels ask for reasoning at that level, and Low and Medium also cap it. |
+| API provider (local model, OpenAI, …) | Off · Low · Medium · High | Off switches a thinking model's reasoning off. The other levels ask for reasoning at that level, and Low and Medium also cap it. |
 
 There is no single way to ask an OpenAI-compatible server for this, so a
 request carries the fields the common servers read (`reasoning_effort`,
@@ -378,20 +444,34 @@ set: `AI_CONSOLE_CONFIG`, `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `MODEL`.
 
 ## Where things are kept
 
-Nothing is written to the project folder. Everything of yours is in the app's
-data folder, `~/Library/Application Support/AI Console/AI Console/`
-(**Settings… → Open data folder**):
+Nothing is written to the project folder or inside the app. The app follows
+Apple's layout for Mac apps, which is the same on every macOS version it runs
+on; the folders are named after its bundle id, `io.github.gavcs.ai-console`:
+
+- `~/Library/Application Support/io.github.gavcs.ai-console/`: everything the
+  app keeps for you (**Settings… → Open data folder**), listed below.
+- `~/Library/Caches/io.github.gavcs.ai-console/`: small images it can draw
+  again; safe to delete.
+- `~/Library/Preferences/io.github.gavcs.ai-console.plist`: the choices on
+  the start page (last model, effort, ticked servers) and the window's size.
+- `~/Documents/AI Console/scripts/`: scripts you have Claude write (change it
+  in **Settings → Programs and folders**). macOS asks once whether the app may
+  use your Documents folder.
+
+Earlier builds kept their data in
+`~/Library/Application Support/AI Console/AI Console/`; it is moved to the new
+folder the first time the app starts (nothing already there is overwritten).
 
 | | |
 |---|---|
-| `settings.json` | The Settings dialog. Absent until you change something; the defaults are then in effect. |
+| `settings.json` | The providers (with their API keys) and the rest of the Settings dialog. Readable by you only. |
 | `mcp_servers.json` | Your MCP servers. |
 | `history/<id>/` | One folder per saved session: `meta.json` (kind, title, dates, the model, effort and servers it last ran with), and for a chat `messages.json` (the conversation, in OpenAI chat format plus a few `_`-prefixed keys of the app's own that are never sent to a model; attached images are stored inside it) and `claude.json` (which Claude Code session holds it), or for a script run `output.log`. Deleting a folder deletes the session. |
 | `model_traits.json` | What the app has learned about how a model marks its reasoning. |
-| `session.json`, `script_session.json`, `claude_mcp.json`, `claude_workspace/` | Working files for the session in progress. |
+| `runtime/` | The Python the app downloaded on first run (with the MCP client). Delete it and the setup window can fetch it again. |
+| `session.json`, `script_session.json`, `delegate.json`, `claude_mcp.json`, `claude_workspace/` | Working files for the session in progress (`delegate.json` holds the workers' addresses and keys). |
 
-The choices on the start page (last model, effort, ticked servers) and the window's
-size are in the macOS preferences (`com.ai-console.AI Console`).
+
 
 ## Safety
 
@@ -404,15 +484,55 @@ size are in the macOS preferences (`com.ai-console.AI Console`).
 - Conversations, including attached images and tool results, are stored
   unencrypted in the data folder.
 
+## Building a release
+
+```zsh
+make dmg        # dist/AI-Console-<version>-universal.dmg  +  dist/python-runtime-<python>-universal.tar.xz
+make app        # just dist/AI Console.app
+```
+
+[packaging/make_app.sh](packaging/make_app.sh) builds the app against the
+official Qt 6.8 (fetched once into `~/Qt` by
+[packaging/get_qt.sh](packaging/get_qt.sh), about 1 GB): the last Qt for
+macOS 12, built for both Apple Silicon and Intel. It:
+
+- builds a standalone Python (from [uv](https://docs.astral.sh/uv/):
+  `brew install uv`) with `requirements.txt` installed, the same package
+  versions for both kinds of Mac, merged into one universal Python, and packs
+  it as `python-runtime-….tar.xz`. Its address, SHA-256 and size are compiled
+  into the app, which downloads it on first run and installs it only if the
+  checksum matches;
+- puts Qt (only the plugins the app uses), `python/` and `presets/` inside the
+  app, and draws the `:3` icon with the app's own logo code
+  ([packaging/make_icon.cpp](packaging/make_icon.cpp));
+- checks that nothing links outside the app or the Python, that every part has
+  code for both architectures and runs on the oldest macOS, then signs both
+  and makes the disk image.
+
+**Publishing:** upload both files to the GitHub release `v<version>` (the
+version in `include/Settings.h`); the app fetches the Python from
+`https://github.com/gavcs/AI-Console/releases/download/v<version>/`. Upload
+the archive from the same build as the DMG: the checksum compiled into the app
+is that archive's.
+
+Options are environment variables: `BUNDLE_PYTHON=1` (put the Python inside
+the app instead: a ~200 MB app that needs no download), `RUNTIME_BASE_URL`
+(where the archive is published), `QT_PREFIX` (another Qt; Homebrew's works,
+but only for your own macOS version or newer), `ARCHS`, and for signing
+`CODESIGN_IDENTITY` (a Developer ID; without one the app is signed ad hoc)
+and `NOTARY_PROFILE` (a `notarytool` keychain profile, to notarize and staple
+the DMG so it opens without a warning).
+
 ## Tests
 
 ```zsh
 make test
 ```
 
-Builds two headless drivers from the app's own objects and runs them against a
-fake model server and a fake `claude` CLI, so no model, login or network is
-needed and none of your settings are touched. See [tests/README.md](tests/README.md).
+Builds headless drivers from the app's own objects and runs them against a
+fake model server and a fake `claude` CLI, plus the workers' delegate server
+and the first-run Python download against local stand-ins, so no model, login
+or network is needed and none of your settings are touched. See [tests/README.md](tests/README.md).
 
 ## Troubleshooting
 
@@ -429,7 +549,7 @@ needed and none of your settings are touched. See [tests/README.md](tests/README
   `/usr/local/bin` and `/opt/homebrew/bin`; for anything elsewhere, give the
   full path in Settings (or start the app from a terminal with `make run`).
 - **The model never uses tools.** The model or the server's settings don't
-  support tool calls; see [Model servers](#model-servers).
+  support tool calls; see [Providers](#providers).
 - **Claude Code: "Not logged in".** Run `claude` in a terminal and `/login`.
 
 ## How it fits together
@@ -437,6 +557,7 @@ needed and none of your settings are touched. See [tests/README.md](tests/README
 | Piece | Role |
 |---|---|
 | `src/`, `include/` (Qt, C++) | The console: start page, MCP server editor, settings, process logs, chat UI, saved sessions. Starts things and shows output; contains no model or tool logic. |
+| `packaging/` | The release build: `make_app.sh` (the self-contained app and the DMG), `get_qt.sh`, `make_icon.cpp`, the app's `Info.plist`. |
 | `python/agent.py` | The agent runtime for a local model. Connects to the MCP servers and runs the model↔tool loop against an OpenAI-compatible API. Used by the chat page (JSON lines over stdin/stdout) and by scripts (`from agent import Agent`). |
 | `python/claude_agent.py` | The same chat protocol, answered by Claude Code: runs one `claude -p` process that connects to the session's MCP servers itself. |
 | `python/history.py` | The saved form of a conversation, shared by both backends. |

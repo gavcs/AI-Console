@@ -1,11 +1,13 @@
 #include "SettingsDialog.h"
 
+#include <QButtonGroup>
 #include <QComboBox>
 #include <QDesktopServices>
 #include <QDialogButtonBox>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
+#include <QGridLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -13,10 +15,15 @@
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QShowEvent>
+#include <QTabWidget>
+#include <tuple>
 #include <QUrl>
 #include <QVBoxLayout>
 
 #include "Commands.h"
+#include "ProvidersPanel.h"
+#include "Style.h"
 
 namespace {
 QLabel *hint(const QString &text) {
@@ -47,53 +54,56 @@ SettingsDialog::SettingsDialog(const AppSettings &current, QWidget *parent) : QD
     setWindowTitle("Settings");
     setMinimumWidth(640);
 
-    // ---- model server -----------------------------------------------------
-    m_provider = new QComboBox;
-    for (const Provider &p : settings::providers())
-        m_provider->addItem(p.name, p.id);
-    m_provider->setCurrentIndex(qMax(0, m_provider->findData(current.provider)));
-    m_note = hint(settings::provider(current.provider).note);
-    // activated, not currentIndexChanged: only a choice made by hand refills
-    // the fields, so opening the dialog never overwrites what was saved.
-    connect(m_provider, &QComboBox::activated, this, [this] {
-        applyProvider(settings::provider(m_provider->currentData().toString()));
+    // ---- providers --------------------------------------------------------
+    m_providers = new ProvidersPanel(current.providers);
+    connect(m_providers, &ProvidersPanel::setupRequested, this, [this] {
+        m_runSetup = true;                    // the caller opens the setup window once this closes
+        accept();
     });
 
-    m_baseUrl = new QLineEdit(current.baseUrl);
-    m_baseUrl->setPlaceholderText("http://127.0.0.1:8000/v1");
-    m_start = new QLineEdit(current.startCommand);
-    m_start->setPlaceholderText("nothing: the server is started somewhere else");
-    m_start->setCursorPosition(0);            // show the start of a long command, not its end
-    m_stop = new QLineEdit(current.stopCommand);
-    m_stop->setPlaceholderText("nothing: stopping the start command stops the server");
-    m_models = new QPlainTextEdit(current.models.join('\n'));
-    m_models->setPlaceholderText("one model id per line");
-    m_models->setFixedHeight(64);
-    m_models->setTabChangesFocus(true);
-    m_apiKey = new QLineEdit(current.apiKey);
-    m_apiKey->setEchoMode(QLineEdit::PasswordEchoOnEdit);
-    m_apiKey->setPlaceholderText("none");
+    // ---- appearance ---------------------------------------------------------
+    // One button per theme, showing its logo; picking one shows it at once.
+    m_themes = new QButtonGroup(this);
+    m_themes->setExclusive(true);
+    auto *themeGrid = new QGridLayout;
+    themeGrid->setSpacing(6);
+    int slot = 0;
+    for (const style::Theme &t : style::themes()) {
+        auto *b = new QPushButton(QString::fromLatin1(t.name));
+        b->setObjectName("themeSwatch");
+        b->setCheckable(true);
+        b->setProperty("themeId", QString::fromLatin1(t.id));
+        QIcon icon;
+        icon.addPixmap(style::logo(36, t.light));
+        b->setIcon(icon);
+        b->setIconSize(QSize(18, 18));
+        b->setChecked(style::theme(current.theme).id == t.id);
+        b->setMinimumWidth(b->sizeHint().width() + 12);   // the stylesheet's padding is not in the hint
+        m_themes->addButton(b);
+        themeGrid->addWidget(b, slot / 3, slot % 3);
+        ++slot;
+    }
+    themeGrid->setColumnStretch(3, 1);
+    connect(m_themes, &QButtonGroup::buttonClicked, this, [this] { preview(); });
+    m_appearance = new QComboBox;
+    m_appearance->setObjectName("appearance");
+    m_appearance->addItem("Same as macOS", "system");
+    m_appearance->addItem("Light", "light");
+    m_appearance->addItem("Dark", "dark");
+    m_appearance->setCurrentIndex(qMax(0, m_appearance->findData(current.appearance)));
+    connect(m_appearance, &QComboBox::currentIndexChanged, this, [this] { preview(); });
 
-    auto *serverBox  = new QGroupBox("Model server");
-    auto *serverForm = new QFormLayout(serverBox);
-    serverForm->addRow("Provider:", m_provider);
-    serverForm->addRow(QString(), m_note);
-    serverForm->addRow("Address:", m_baseUrl);
-    serverForm->addRow("Start command:", m_start);
-    serverForm->addRow(QString(), hint("What “Start server” runs. {model} becomes the model chosen on the start page, "
-                                       "{port} and {host} come from the address. Leave it empty if the server is "
-                                       "started elsewhere; the app then only shows whether it is reachable."));
-    serverForm->addRow("Stop command:", m_stop);
-    serverForm->addRow(QString(), hint("A server started with “Start server” is stopped when the app closes. Only a "
-                                       "server that keeps running after its start command has returned needs a "
-                                       "command here to stop it."));
-    serverForm->addRow("Models:", m_models);
-    serverForm->addRow("API key:", m_apiKey);
-    serverForm->addRow(QString(), hint("Only for a server that asks for one. It is stored as plain text in settings.json."));
+    auto *lookBox  = new QWidget;
+    auto *lookForm = new QFormLayout(lookBox);
+    lookForm->addRow("Theme:", themeGrid);
+    lookForm->addRow("Light or dark:", m_appearance);
+    lookForm->addRow(QString(), hint("The theme colours the whole app, and its :3 icon in the Dock while it runs."));
 
     // ---- programs ---------------------------------------------------------
     m_python = new QLineEdit(current.python);
-    m_python->setPlaceholderText("python3");
+    m_python->setPlaceholderText(commands::bundledPythonBin().isEmpty()
+                                     ? QStringLiteral("python3")
+                                     : QStringLiteral("python3 (the Python that comes with the app)"));
     m_claude = new QLineEdit(current.claude);
     const QString found = commands::findClaude();
     m_claude->setPlaceholderText(found.isEmpty() ? QStringLiteral("not found: install Claude Code or choose it here")
@@ -101,12 +111,16 @@ SettingsDialog::SettingsDialog(const AppSettings &current, QWidget *parent) : QD
     m_scripts = new QLineEdit(current.scriptsDir);
     m_scripts->setPlaceholderText(commands::defaultScriptsDir());
 
-    auto *programBox  = new QGroupBox("Programs and folders");
+    auto *programBox  = new QWidget;
     auto *programForm = new QFormLayout(programBox);
     programForm->addRow("Python:", withBrowse(m_python, this, false));
-    programForm->addRow(QString(), hint("Runs the agent and your scripts; it needs the mcp package "
-                                        "(pip install -r requirements.txt). Point it at a virtual environment's "
-                                        "python if that is where you installed it."));
+    programForm->addRow(QString(), hint(commands::bundledPythonBin().isEmpty()
+        ? QStringLiteral("Runs the agent and your scripts; it needs the mcp package "
+                         "(pip install -r requirements.txt). Point it at a virtual environment's "
+                         "python if that is where you installed it.")
+        : QStringLiteral("Runs the agent and your scripts. Left as python3, that is the Python that comes with "
+                         "the app, which has everything the agent needs. For scripts that need packages of "
+                         "your own, choose a Python that has them (and the mcp package).")));
     programForm->addRow("Claude Code:", withBrowse(m_claude, this, false));
     programForm->addRow("Scripts folder:", withBrowse(m_scripts, this, true));
 
@@ -117,14 +131,17 @@ SettingsDialog::SettingsDialog(const AppSettings &current, QWidget *parent) : QD
             [] { QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(settings::path()).absolutePath())); });
     auto *reset = new QPushButton("Defaults");
     reset->setToolTip("Put the original values back in every field (nothing is saved until OK)");
+    reset->setToolTip("Put the original appearance, programs and folders back (providers are left as they are; "
+                      "nothing is saved until OK)");
     connect(reset, &QPushButton::clicked, this, [this] {
         const AppSettings d = settings::defaults();
-        m_provider->setCurrentIndex(m_provider->findData(d.provider));
-        applyProvider(settings::provider(d.provider));
-        m_apiKey->clear();
         m_python->setText(d.python);
         m_claude->clear();
         m_scripts->clear();
+        for (QAbstractButton *b : m_themes->buttons())
+            b->setChecked(b->property("themeId").toString() == d.theme);
+        m_appearance->setCurrentIndex(qMax(0, m_appearance->findData(d.appearance)));
+        preview();
     });
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     connect(buttons, &QDialogButtonBox::accepted, this, &SettingsDialog::accept);
@@ -135,40 +152,72 @@ SettingsDialog::SettingsDialog(const AppSettings &current, QWidget *parent) : QD
     bottom->addStretch(1);
     bottom->addWidget(buttons);
 
+    // One tab per kind of setting, so the dialog fits on a small screen.
+    auto *tabs = m_tabs = new QTabWidget;
+    for (auto [page, form, title] : {std::tuple{lookBox, lookForm, "Appearance"},
+                                     std::tuple{programBox, programForm, "Programs and folders"}}) {
+        form->setContentsMargins(16, 16, 16, 16);
+        form->setVerticalSpacing(10);
+        form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+        auto *scroll = new QWidget;
+        auto *v = new QVBoxLayout(scroll);
+        v->setContentsMargins(0, 0, 0, 0);
+        v->addWidget(page);
+        v->addStretch(1);
+        tabs->addTab(scroll, QString::fromLatin1(title));
+    }
+    auto *providersPage = new QWidget;
+    auto *pv = new QVBoxLayout(providersPage);
+    pv->setContentsMargins(16, 16, 16, 16);
+    pv->addWidget(m_providers);
+    tabs->insertTab(1, providersPage, "Providers");
+    resize(660, 0);
     auto *layout = new QVBoxLayout(this);
-    layout->addWidget(serverBox);
-    layout->addWidget(programBox);
+    layout->addWidget(tabs);
     layout->addWidget(hint("Changes apply to sessions started from now on. A chat that is open keeps what it was "
                            "started with until you use Continue on the start page."));
     layout->addLayout(bottom);
 }
 
-void SettingsDialog::applyProvider(const Provider &p) {
-    m_note->setText(p.note);
-    m_baseUrl->setText(p.baseUrl);
-    m_start->setText(p.startCommand);
-    m_start->setCursorPosition(0);
-    m_stop->setText(p.stopCommand);
-    m_models->setPlainText(p.model);
-}
-
 void SettingsDialog::accept() {
-    const QUrl url(m_baseUrl->text().trimmed());
-    if (!url.isValid() || url.host().isEmpty() || (url.scheme() != "http" && url.scheme() != "https")) {
-        QMessageBox::warning(this, "Settings", "The server address should look like http://127.0.0.1:8000/v1");
+    QString why;
+    if (!m_providers->validate(&why)) {
+        m_tabs->setCurrentIndex(1);
+        QMessageBox::warning(this, "Settings", why);
         return;
     }
-    m_result.provider     = m_provider->currentData().toString();
-    m_result.baseUrl      = m_baseUrl->text().trimmed();
-    m_result.startCommand = m_start->text().trimmed();
-    m_result.stopCommand  = m_stop->text().trimmed();
-    m_result.models.clear();
-    for (const QString &line : m_models->toPlainText().split('\n', Qt::SkipEmptyParts))
-        if (!line.trimmed().isEmpty())
-            m_result.models << line.trimmed();
-    m_result.apiKey     = m_apiKey->text().trimmed();
+    m_result.providers  = m_providers->providers();
     m_result.python     = m_python->text().trimmed().isEmpty() ? QStringLiteral("python3") : m_python->text().trimmed();
     m_result.claude     = m_claude->text().trimmed();
     m_result.scriptsDir = m_scripts->text().trimmed();
+    m_result.theme      = pickedTheme();
+    m_result.appearance = m_appearance->currentData().toString();
     QDialog::accept();
+}
+
+// A tab does not tell the dialog how tall its wrapped hints need it to be at
+// the width it gets, so work that out once the dialog has its width.
+void SettingsDialog::showEvent(QShowEvent *e) {
+    QDialog::showEvent(e);
+    const int width = m_tabs->currentWidget()->width();
+    int need = 0;
+    for (int i = 0; i < m_tabs->count(); ++i)
+        need = qMax(need, m_tabs->widget(i)->layout()->totalHeightForWidth(width));
+    const int grow = need - m_tabs->currentWidget()->height();
+    if (grow > 0)
+        resize(this->width(), height() + grow);
+}
+
+void SettingsDialog::reject() {
+    style::showSaved();                      // nothing changes on Cancel, the look included
+    QDialog::reject();
+}
+
+QString SettingsDialog::pickedTheme() const {
+    QAbstractButton *b = m_themes->checkedButton();
+    return b ? b->property("themeId").toString() : QString::fromLatin1(style::themes().first().id);
+}
+
+void SettingsDialog::preview() {
+    style::show(pickedTheme(), m_appearance->currentData().toString());
 }

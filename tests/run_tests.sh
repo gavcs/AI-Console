@@ -23,6 +23,9 @@ if [ ! -x "$DRIVER" ]; then
 fi
 
 TMP="$(mktemp -d)"
+# Everything the app would keep in its data folder goes to a temp folder instead
+# (or to one given, e.g. one with a downloaded Python runtime in it).
+export AI_CONSOLE_DATA_DIR="${AI_CONSOLE_DATA_DIR:-$TMP/data}"
 trap 'rm -rf "$TMP"; [ -n "${SRV:-}" ] && kill "$SRV" 2>/dev/null' EXIT
 PASS=0; FAIL=0
 ok()   { echo "  PASS: $1"; PASS=$((PASS+1)); }
@@ -234,6 +237,24 @@ then ok "$(grep -c '^  ok' "$TMP/backend_checks.log") backend checks (stop keeps
 else bad "backend checks"; grep -E "FAILED|Error|error|did not answer" "$TMP/backend_checks.log" | head -10; fi
 
 # ---- saved sessions ---------------------------------------------------------
+# ---- workers: python/mcp_delegate.py ------------------------------------------
+echo "== workers: the delegate MCP server =="
+mkdir -p "$TMP/delegate"
+if "$PYTHON" "$TESTS/delegate_checks.py" "$ROOT" "$TMP/delegate" > "$TMP/delegate_checks.log" 2>&1
+then ok "$(grep -c '^  ok' "$TMP/delegate_checks.log") delegate checks (list, delegate, results, limits, cancel; keys never shown)"
+else bad "delegate checks"; grep -E "FAILED|Error|error" "$TMP/delegate_checks.log" | head -10; fi
+
+# ---- the Python the app downloads on first run (Runtime.h) ------------------------
+echo "== first run: fetching the Python runtime =="
+RUNTIME_DRIVER="$(dirname "$DRIVER")/runtime_driver"
+if [ ! -x "$RUNTIME_DRIVER" ]; then
+    bad "runtime_driver not built (run: make test)"
+elif bash "$TESTS/runtime_checks.sh" "$RUNTIME_DRIVER" > "$TMP/runtime_checks.log" 2>&1; then
+    ok "$(grep -c '^  ok' "$TMP/runtime_checks.log") runtime checks (download, checksum, unpack, install, cancel, failures leave nothing)"
+else
+    bad "runtime checks"; grep -E "FAILED" "$TMP/runtime_checks.log" | head -10
+fi
+
 echo "== unit: history.py =="
 if "$PYTHON" - "$ROOT" "$TMP" <<'PY' 2>>"$TMP/driver.log" | grep -q UNIT_OK
 import sys, json; sys.path.insert(0, sys.argv[1] + "/python")

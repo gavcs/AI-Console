@@ -374,7 +374,7 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent) {
     connect(m_attach, &QPushButton::clicked, this, &ChatPage::attachFiles);
 
     m_input = new ChatInput;
-    m_input->setPlaceholderText("Type a prompt — Enter to send, Shift+Enter for a new line");
+    m_input->setPlaceholderText("Message  ·  ⏎ to send, ⇧⏎ for a new line");
     m_input->onSubmit = [this] { submit(); };
 
     // One button: Send while idle, Stop while a reply is being written.
@@ -408,13 +408,12 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent) {
         if (choice.size() != 2)
             return;
         LaunchConfig c = m_config;
-        if (choice[0] == "claude") {
-            c.backend     = LaunchConfig::Backend::ClaudeCode;
+        c.provider = choice[0];
+        c = commands::resolved(c);
+        if (c.backend == LaunchConfig::Backend::ClaudeCode)
             c.claudeModel = choice[1];
-        } else {
-            c.backend = LaunchConfig::Backend::LocalModel;
-            c.model   = choice[1];
-        }
+        else
+            c.model = choice[1];
         requestSettings(c);
     });
     m_effort = new EffortScale;
@@ -546,46 +545,66 @@ void ChatPage::updateSendButton() {
 
 // ---- model and effort ------------------------------------------------------------
 
-void ChatPage::setLocalModels(const QStringList &models) {
-    m_localModels = models;
+void ChatPage::setProviderModels(const QHash<QString, QStringList> &models) {
+    m_providerModels = models;
     syncControls();
 }
 
 // Fill the model picker and set both controls to what is in use (or, while a
 // change is being applied, to what was asked for).
 void ChatPage::syncControls() {
-    const LaunchConfig &shown = m_configuring ? m_pendingConfig : m_config;
+    const LaunchConfig shown = commands::resolved(m_configuring ? m_pendingConfig : m_config);
     const bool claudeNow = shown.backend == LaunchConfig::Backend::ClaudeCode;
     const QSignalBlocker block(m_modelBox);
     m_modelBox->clear();
+    auto *items = qobject_cast<QStandardItemModel *>(m_modelBox->model());
 
-    QStringList local = m_localModels;
-    local.removeAll(QString());
-    if (!shown.model.isEmpty() && !local.contains(shown.model))
-        local.prepend(shown.model);
-    for (const QString &id : local) {
-        m_modelBox->addItem(id.section('/', -1), QStringList{"local", id});
-        m_modelBox->setItemData(m_modelBox->count() - 1, id, Qt::ToolTipRole);
+    // Every provider's models, under its name. itemData: {provider id, model id}.
+    const auto heading = [&](const QString &name) {
+        if (m_modelBox->count())
+            m_modelBox->insertSeparator(m_modelBox->count());
+        m_modelBox->addItem(name);
+        if (items) {
+            QStandardItem *item = items->item(m_modelBox->count() - 1);
+            item->setEnabled(false);
+            QFont bold = item->font();
+            bold.setBold(true);
+            item->setFont(bold);
+        }
+    };
+    for (const ProviderConfig &p : settings::current().providers) {
+        if (p.isClaudeCode()) {
+            heading(p.name);
+            const int first = m_modelBox->count();
+            m_modelBox->addItem("Claude Code · its default model", QStringList{p.id, QString()});
+            for (const ClaudeModel &m : claude::models())
+                m_modelBox->addItem(QStringLiteral("Claude %1").arg(QLatin1String(m.name)),
+                                    QStringList{p.id, QString::fromLatin1(m.id)});
+            if (claudeNow && shown.provider == p.id && !shown.claudeModel.isEmpty() &&
+                claude::name(shown.claudeModel).isEmpty())
+                m_modelBox->addItem(shown.shortModel(), QStringList{p.id, shown.claudeModel});
+            // Without the claude CLI its models can be seen but not chosen.
+            if (commands::findClaude().isEmpty() && !claudeNow && items)
+                for (int i = first; i < m_modelBox->count(); ++i) {
+                    items->item(i)->setEnabled(false);
+                    items->item(i)->setToolTip("The claude command was not found: install Claude Code, or choose it in Settings.");
+                }
+            continue;
+        }
+        QStringList ids = m_providerModels.contains(p.id) ? m_providerModels.value(p.id) : p.models;
+        ids.removeAll(QString());
+        if (!claudeNow && shown.provider == p.id && !shown.model.isEmpty() && !ids.contains(shown.model))
+            ids.prepend(shown.model);
+        if (ids.isEmpty())
+            continue;
+        heading(p.name);
+        for (const QString &id : ids) {
+            m_modelBox->addItem(id.section('/', -1), QStringList{p.id, id});
+            m_modelBox->setItemData(m_modelBox->count() - 1, id, Qt::ToolTipRole);
+        }
     }
-    if (!local.isEmpty())
-        m_modelBox->insertSeparator(m_modelBox->count());
 
-    const int firstClaude = m_modelBox->count();
-    m_modelBox->addItem("Claude Code · its default model", QStringList{"claude", QString()});
-    for (const ClaudeModel &m : claude::models())
-        m_modelBox->addItem(QStringLiteral("Claude %1").arg(QLatin1String(m.name)),
-                            QStringList{"claude", QString::fromLatin1(m.id)});
-    if (claudeNow && !shown.claudeModel.isEmpty() && claude::name(shown.claudeModel).isEmpty())
-        m_modelBox->addItem(shown.shortModel(), QStringList{"claude", shown.claudeModel});
-    // Without the claude CLI its models can be seen but not chosen.
-    if (commands::findClaude().isEmpty() && !claudeNow)
-        if (auto *items = qobject_cast<QStandardItemModel *>(m_modelBox->model()))
-            for (int i = firstClaude; i < m_modelBox->count(); ++i) {
-                items->item(i)->setEnabled(false);
-                items->item(i)->setToolTip("The claude command was not found: install Claude Code, or choose it in Settings.");
-            }
-
-    const QStringList current{claudeNow ? "claude" : "local", claudeNow ? shown.claudeModel : shown.model};
+    const QStringList current{shown.provider, claudeNow ? shown.claudeModel : shown.model};
     m_modelBox->setCurrentIndex(m_modelBox->findData(current));
 
     m_effort->setBackend(shown.backend);
@@ -594,7 +613,7 @@ void ChatPage::syncControls() {
 
 void ChatPage::requestSettings(LaunchConfig config) {
     config.effort = effort::clamp(config.effort, config.backend);   // "off" means nothing to Claude, "max" nothing locally
-    const bool same = config.backend == m_config.backend && config.model == m_config.model &&
+    const bool same = config.provider == m_config.provider && config.model == m_config.model &&
                       config.claudeModel == m_config.claudeModel && config.effort == m_config.effort;
     if (same || !m_ready || m_turnActive || m_configuring) {
         syncControls();
@@ -607,7 +626,7 @@ void ChatPage::requestSettings(LaunchConfig config) {
 }
 
 void ChatPage::applySettings(const LaunchConfig &config, bool waitForServer) {
-    if (!m_ready || m_turnActive || m_configuring || config.backend != m_config.backend) {
+    if (!m_ready || m_turnActive || m_configuring || config.provider != m_config.provider) {
         syncControls();
         return;
     }
@@ -653,7 +672,8 @@ void ChatPage::handleEvent(const QJsonObject &ev) {
     if (type == "ready") {
         m_ready = true;
         const int n = ev["tools"].toArray().size();
-        m_readyStatus = n ? QStringLiteral("ready · %1 tools").arg(n) : QStringLiteral("ready · no tools");
+        m_readyStatus = n == 1 ? QStringLiteral("ready · 1 tool")
+                      : n    ? QStringLiteral("ready · %1 tools").arg(n) : QStringLiteral("ready · no tools");
         m_status->setText(m_readyStatus);
         addNote(m_replayed ? QStringLiteral("Continuing with: %1").arg(m_config.summary())
                            : QStringLiteral("Session started: %1").arg(m_config.summary()));
@@ -671,7 +691,8 @@ void ChatPage::handleEvent(const QJsonObject &ev) {
         m_configuring = false;
         m_header->setText(QStringLiteral("<b>Chat</b> — %1").arg(m_config.summary().toHtmlEscaped()));
         const int n = ev["tools"].toArray().size();
-        m_readyStatus = n ? QStringLiteral("ready · %1 tools").arg(n) : QStringLiteral("ready · no tools");
+        m_readyStatus = n == 1 ? QStringLiteral("ready · 1 tool")
+                      : n    ? QStringLiteral("ready · %1 tools").arg(n) : QStringLiteral("ready · no tools");
         m_status->setText(m_readyStatus);
         if (!changed.isEmpty())
             addNote(QStringLiteral("Changed — %1").arg(changed.join(" · ")));

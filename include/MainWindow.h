@@ -44,6 +44,9 @@ public:
     // the app quits; safe to call more than once.
     void shutdown();
 
+    // The setup window: the first time the app starts, and from Settings.
+    void runSetup();
+
 protected:
     void closeEvent(QCloseEvent *event) override;
 
@@ -75,7 +78,6 @@ private:
     QListWidget    *m_sessions  = nullptr;
     QStackedWidget *m_pages     = nullptr;
     LaunchPage     *m_launch    = nullptr;
-    ProcessPage    *m_server    = nullptr;
     ChatPage       *m_chat      = nullptr;
     ProcessPage    *m_scriptGen = nullptr;
     ProcessPage    *m_scriptRun = nullptr;
@@ -85,7 +87,14 @@ private:
     SessionRecord m_chatRecord;     // the open chat (invalid = none)
     SessionRecord m_scriptRecord;   // the script run shown on m_scriptRun (invalid = none)
 
-    QString m_serverModel;            // the model the server page's command was last started with
-    bool    m_serverStarted = false;  // "Start server" ran here at least once (so the stop command applies)
+    // One model server page per provider that has one ("Start server").
+    struct ServerRun {
+        ProcessPage *page = nullptr;
+        QString      model;            // the model its command was last started with
+        bool         started = false;  // "Start server" ran here at least once (so the stop command applies)
+    };
+    QHash<QString, ServerRun> m_servers;    // key: ProviderConfig::id
+    ProcessPage *serverPage(const QString &providerId);
+    bool anyServerRunning() const;
     bool    m_shutDown      = false;
 };

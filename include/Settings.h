@@ -1,4 +1,5 @@
 #pragma once
+#include "Paths.h"
 #include <QDir>
 #include <QFile>
 #include <QJsonArray>
@@ -9,47 +10,67 @@
 #include <QStandardPaths>
 #include <QString>
 #include <QStringList>
+#include <algorithm>
 
 #define AI_CONSOLE_VERSION "0.1.0"
 
 // ---------------------------------------------------------------------------
-// What differs from one machine to the next: which model server is used and
-// how it is started, and where a few programs are. Edited in the app
-// (SettingsDialog) and kept in settings.json in the app's data folder, next to
-// mcp_servers.json; nothing here is ever read from the project folder.
+// What differs from one machine to the next: which providers answer (Claude
+// Code, OpenAI, a local model server, ...), and where a few programs are.
+// Edited in the app (the setup window on first run, then SettingsDialog) and
+// kept in settings.json in the app's data folder, next to mcp_servers.json;
+// nothing here is ever read from the project folder.
 //
 // A missing file, or a missing key, means the default, so the app works before
 // anything has been set.
 // ---------------------------------------------------------------------------
 
-// A model server the Settings dialog can fill in for you. These are starting
-// points: every field can be edited afterwards.
-struct Provider {
+// A kind of OpenAI-compatible API the app can fill in for you: a cloud service,
+// or a model server on this Mac. These are starting points: every field of the
+// provider made from one can be edited afterwards.
+struct ProviderPreset {
     QString id;
-    QString name;           // shown in the dropdown
+    QString name;           // shown in lists
     QString baseUrl;        // its OpenAI-compatible API
     QString startCommand;   // what "Start server" runs; {model}, {port} and {host} are filled in. Empty = never started from here
     QString model;          // a model id in the form this server expects (may be empty)
-    QString note;           // one line shown under the dropdown
+    QString note;           // one line shown with it
     QString stopCommand;    // run when the app closes, for a server that outlives its start command (usually empty)
+    QString keyUrl;         // where to get an API key (cloud services only)
+    bool cloud() const { return !keyUrl.isEmpty(); }
+};
+
+// One provider the user has set up. Claude Code is the `claude` CLI with its
+// own login; every other provider is an OpenAI-compatible chat API, answered
+// through python/agent.py.
+struct ProviderConfig {
+    QString     id;             // unique and stable: "claude-code", "openai", "local", ...
+    QString     kind;           // "claude-code" or "api"
+    QString     preset;         // the ProviderPreset it was made from (api only)
+    QString     name;           // shown in the app
+    QString     baseUrl;
+    QString     apiKey;         // sent as a Bearer token (empty = none)
+    QString     startCommand;   // "Start server"; empty = it runs elsewhere, the app only connects
+    QString     stopCommand;
+    QStringList models;         // offered for this provider (anything else can be typed)
+    bool isClaudeCode() const { return kind == QLatin1String("claude-code"); }
+    bool isApi() const { return !isClaudeCode(); }
 };
 
 struct AppSettings {
-    QString     provider;       // Provider::id the fields below were last filled in from
-    QString     baseUrl;
-    QString     startCommand;
-    QString     stopCommand;    // run when the app closes, if "Start server" was used (empty = stopping the start command is enough)
-    QStringList models;         // offered in the Model box on the start page (anything else can be typed)
-    QString     apiKey;         // sent as a Bearer token, for a server that wants one (empty = none)
-    QString     python;         // interpreter that runs python/*.py and scripts ("python3" = first on the PATH)
+    QList<ProviderConfig> providers;   // in the order they are shown
+    QString     python;         // interpreter that runs python/*.py and scripts ("python3" = the default)
     QString     claude;         // the claude CLI (empty = searched for)
     QString     scriptsDir;     // where generated scripts go (empty = Documents/AI Console/scripts)
+    QString     theme;          // a style::themes() id (Style.h); unknown = the first theme
+    QString     appearance;     // "system" (follow macOS), "light" or "dark"
+    bool        setupDone = false;   // the first-run setup window was finished (or skipped)
 };
 
 namespace settings {
 
-inline const QList<Provider> &providers() {
-    static const QList<Provider> list = {
+inline const QList<ProviderPreset> &presets() {
+    static const QList<ProviderPreset> list = {
         {"vllm-mlx", "vllm-mlx (Apple Silicon)", "http://127.0.0.1:8000/v1",
          "vllm-mlx serve {model} --enable-auto-tool-choice --tool-call-parser auto --port {port}",
          "mlx-community/Qwen3.5-9B-MLX-4bit",
@@ -66,72 +87,162 @@ inline const QList<Provider> &providers() {
         {"lmstudio", "LM Studio", "http://127.0.0.1:1234/v1",
          "lms server start --port {port}",
          "",
-         "Load a model in LM Studio. The Model box on the start page lists what the running server offers.",
+         "Load a model in LM Studio. The model list shows what the running server offers.",
          "lms server stop"},
         {"llama.cpp", "llama.cpp (llama-server)", "http://127.0.0.1:8080/v1",
          "llama-server -hf {model} --jinja --port {port}",
          "ggml-org/gemma-3-4b-it-GGUF",
          "The model is a Hugging Face GGUF repository. --jinja is what makes tool calls work."},
-        {"other", "Other OpenAI-compatible server", "http://127.0.0.1:8000/v1",
+        {"openai", "OpenAI", "https://api.openai.com/v1",
+         "", "",
+         "Needs an API key. Use “Get models” to list the models your key can use.",
+         "", "https://platform.openai.com/api-keys"},
+        {"anthropic", "Claude API", "https://api.anthropic.com/v1",
+         "", "claude-sonnet-5-5",
+         "Claude through Anthropic’s OpenAI-compatible endpoint, with a Developer API key (billed per use). "
+         "Anthropic offers it for trying and comparing models; Claude Code is the fuller way to use Claude here.",
+         "", "https://platform.claude.com/keys/api-keys"},
+        {"other", "Other OpenAI-compatible API", "http://127.0.0.1:8000/v1",
          "",
          "",
-         "For a server that is started elsewhere (also on another machine): the app only connects to it. "
-         "Give an API key below if it wants one."},
+         "Any server or service with an OpenAI-compatible chat API, started elsewhere (also on another machine): "
+         "the app only connects to it. Give an API key if it wants one."},
     };
     return list;
 }
 
-inline const Provider &provider(const QString &id) {
-    for (const Provider &p : providers())
+inline const ProviderPreset &preset(const QString &id) {
+    for (const ProviderPreset &p : presets())
         if (p.id == id)
             return p;
-    return providers().first();
+    return presets().last();                  // "other"
 }
 
+inline ProviderConfig claudeCodeProvider() {
+    ProviderConfig p;
+    p.id   = QStringLiteral("claude-code");
+    p.kind = QStringLiteral("claude-code");
+    p.name = QStringLiteral("Claude Code");
+    return p;
+}
+
+// A provider filled in from a preset, with the given id.
+inline ProviderConfig fromPreset(const QString &presetId, const QString &id) {
+    const ProviderPreset &pre = preset(presetId);
+    ProviderConfig p;
+    p.id           = id;
+    p.kind         = QStringLiteral("api");
+    p.preset       = pre.id;
+    p.name         = pre.name.section(QStringLiteral(" ("), 0, 0);   // "vllm-mlx (Apple Silicon)" -> "vllm-mlx"
+    p.baseUrl      = pre.baseUrl;
+    p.startCommand = pre.startCommand;
+    p.stopCommand  = pre.stopCommand;
+    if (!pre.model.isEmpty())
+        p.models << pre.model;
+    return p;
+}
+
+// An id not used by any of `taken`, based on `wanted`.
+inline QString freeId(const QString &wanted, const QList<ProviderConfig> &taken) {
+    const auto used = [&](const QString &id) {
+        return std::any_of(taken.cbegin(), taken.cend(), [&](const ProviderConfig &p) { return p.id == id; });
+    };
+    QString id = wanted;
+    for (int n = 2; used(id); ++n)
+        id = QStringLiteral("%1-%2").arg(wanted).arg(n);
+    return id;
+}
+
+// Before anything is set up: Claude Code and a local model server, as earlier
+// versions had.
 inline AppSettings defaults() {
-    const Provider &p = providers().first();
     AppSettings s;
-    s.provider     = p.id;
-    s.baseUrl      = p.baseUrl;
-    s.startCommand = p.startCommand;
-    s.stopCommand  = p.stopCommand;
-    s.models       = QStringList{p.model};
-    s.python       = QStringLiteral("python3");
+    s.providers  = {claudeCodeProvider(), fromPreset(QStringLiteral("vllm-mlx"), QStringLiteral("local"))};
+    s.python     = QStringLiteral("python3");
+    s.theme      = QStringLiteral("indigo");
+    s.appearance = QStringLiteral("system");
     return s;
 }
 
-inline QString path() {
-    const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
-    QDir().mkpath(dir);
-    return dir + "/settings.json";
+inline QString path() { return paths::dataDir() + "/settings.json"; }
+
+inline QJsonObject toJson(const ProviderConfig &p) {
+    QJsonObject o{{"id", p.id}, {"kind", p.kind}, {"name", p.name}};
+    if (p.isApi()) {
+        o["preset"]       = p.preset;
+        o["baseUrl"]      = p.baseUrl;
+        o["apiKey"]       = p.apiKey;
+        o["startCommand"] = p.startCommand;
+        o["stopCommand"]  = p.stopCommand;
+        o["models"]       = QJsonArray::fromStringList(p.models);
+    }
+    return o;
+}
+
+inline ProviderConfig providerFromJson(const QJsonObject &o) {
+    ProviderConfig p;
+    p.id           = o["id"].toString().trimmed();
+    p.kind         = o["kind"].toString() == QLatin1String("claude-code") ? QStringLiteral("claude-code")
+                                                                         : QStringLiteral("api");
+    p.preset       = o["preset"].toString();
+    p.name         = o["name"].toString().trimmed();
+    p.baseUrl      = o["baseUrl"].toString().trimmed();
+    p.apiKey       = o["apiKey"].toString().trimmed();
+    p.startCommand = o["startCommand"].toString().trimmed();
+    p.stopCommand  = o["stopCommand"].toString().trimmed();
+    for (const QJsonValue &v : o["models"].toArray())
+        if (!v.toString().trimmed().isEmpty())
+            p.models << v.toString().trimmed();
+    if (p.name.isEmpty())
+        p.name = p.isClaudeCode() ? QStringLiteral("Claude Code") : p.id;
+    return p;
 }
 
 inline AppSettings load() {
     AppSettings s = defaults();
     QFile f(path());
     if (!f.open(QIODevice::ReadOnly))
-        return s;
+        return s;                             // nothing set up yet: the setup window opens
     const QJsonObject o = QJsonDocument::fromJson(f.readAll()).object();
     const auto text = [&o](const char *key, QString *into) {
         if (o.contains(QLatin1String(key)))
             *into = o[QLatin1String(key)].toString().trimmed();
     };
-    text("provider", &s.provider);
-    text("baseUrl", &s.baseUrl);
-    text("startCommand", &s.startCommand);
-    text("stopCommand", &s.stopCommand);
-    text("apiKey", &s.apiKey);
     text("python", &s.python);
     text("claude", &s.claude);
     text("scriptsDir", &s.scriptsDir);
-    if (o.contains("models")) {
-        s.models.clear();
-        for (const QJsonValue &v : o["models"].toArray())
-            if (!v.toString().trimmed().isEmpty())
-                s.models << v.toString().trimmed();
+    text("theme", &s.theme);
+    text("appearance", &s.appearance);
+    if (o.contains("providers")) {
+        s.providers.clear();
+        for (const QJsonValue &v : o["providers"].toArray()) {
+            ProviderConfig p = providerFromJson(v.toObject());
+            if (!p.id.isEmpty() && std::none_of(s.providers.cbegin(), s.providers.cend(),
+                                                [&](const ProviderConfig &q) { return q.id == p.id; }))
+                s.providers << p;
+        }
+        s.setupDone = o["setupDone"].toBool();
+    } else if (o.contains("baseUrl") || o.contains("provider") || o.contains("startCommand")) {
+        // settings.json from an earlier version: one model server. It becomes
+        // the "local" provider next to Claude Code, and setup counts as done.
+        ProviderConfig local = fromPreset(o["provider"].toString(), QStringLiteral("local"));
+        text("baseUrl", &local.baseUrl);
+        text("startCommand", &local.startCommand);
+        text("stopCommand", &local.stopCommand);
+        text("apiKey", &local.apiKey);
+        if (o.contains("models")) {
+            local.models.clear();
+            for (const QJsonValue &v : o["models"].toArray())
+                if (!v.toString().trimmed().isEmpty())
+                    local.models << v.toString().trimmed();
+        }
+        if (local.baseUrl.isEmpty())
+            local.baseUrl = preset(local.preset).baseUrl;
+        s.providers = {claudeCodeProvider(), local};
+        s.setupDone = true;
+    } else {
+        s.setupDone = o["setupDone"].toBool();
     }
-    if (s.baseUrl.isEmpty())
-        s.baseUrl = defaults().baseUrl;
     if (s.python.isEmpty())
         s.python = defaults().python;
     return s;
@@ -144,23 +255,41 @@ inline AppSettings &current() {
 }
 
 inline bool save(const AppSettings &s, QString *error = nullptr) {
-    const QJsonObject o{{"provider", s.provider},
-                        {"baseUrl", s.baseUrl},
-                        {"startCommand", s.startCommand},
-                        {"stopCommand", s.stopCommand},
-                        {"models", QJsonArray::fromStringList(s.models)},
-                        {"apiKey", s.apiKey},
+    QJsonArray providers;
+    for (const ProviderConfig &p : s.providers)
+        providers.append(toJson(p));
+    const QJsonObject o{{"providers", providers},
                         {"python", s.python},
                         {"claude", s.claude},
-                        {"scriptsDir", s.scriptsDir}};
+                        {"scriptsDir", s.scriptsDir},
+                        {"theme", s.theme},
+                        {"appearance", s.appearance},
+                        {"setupDone", s.setupDone}};
     QSaveFile f(path());
+    // API keys are in this file: readable by you only.
     if (!f.open(QIODevice::WriteOnly) || f.write(QJsonDocument(o).toJson(QJsonDocument::Indented)) < 0 || !f.commit()) {
         if (error)
             *error = f.errorString();
         return false;
     }
+    QFile::setPermissions(path(), QFileDevice::ReadOwner | QFileDevice::WriteOwner);
     current() = s;
     return true;
+}
+
+// ---- looking providers up ----------------------------------------------------
+inline const ProviderConfig *findProvider(const QString &id) {
+    for (const ProviderConfig &p : current().providers)
+        if (p.id == id)
+            return &p;
+    return nullptr;
+}
+
+inline const ProviderConfig *firstApiProvider() {
+    for (const ProviderConfig &p : current().providers)
+        if (p.isApi())
+            return &p;
+    return nullptr;
 }
 
 } // namespace settings

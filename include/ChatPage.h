@@ -62,8 +62,8 @@ public:
     // the file dialog; also the headless-testable entry point).
     void addFiles(const QStringList &paths);
 
-    // The local models the model picker offers (Claude's are always listed).
-    void setLocalModels(const QStringList &models);
+    // The models the picker offers for each API provider (Claude Code's are always listed).
+    void setProviderModels(const QHash<QString, QStringList> &models);
     // Hand the running agent another model and/or effort level. `waitForServer`:
     // the model server is being restarted for it, so the next message waits.
     void applySettings(const LaunchConfig &config, bool waitForServer = false);
@@ -115,7 +115,7 @@ private:
     bool         m_configuring = false;       // between applySettings() and the agent's "configured"
     LaunchConfig m_pendingConfig;             // what applySettings() asked for
     bool         m_pendingWait = false;       // ...and whether the model server is being restarted for it
-    QStringList  m_localModels;
+    QHash<QString, QStringList> m_providerModels;   // API provider id -> its models
 
     QLabel         *m_header = nullptr;
     QLabel         *m_status = nullptr;

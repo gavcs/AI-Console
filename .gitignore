@@ -15,5 +15,8 @@ venv/
 /.claude/
 .idea/
 
+# GhidrAssist local databases (created when Ghidra runs in this folder)
+ghidrassist_*.db
+
 # macOS
 .DS_Store

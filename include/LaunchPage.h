@@ -3,6 +3,7 @@
 #include <QTimer>
 #include <QWidget>
 #include "LaunchConfig.h"
+#include "Settings.h"
 
 struct ServerConfig;
 
@@ -19,9 +20,11 @@ class QVBoxLayout;
 class QWidget;
 class EffortScale;
 
-// First screen: model, MCP tools (and which location of each to use), and how
-// to prompt. Polls the model server and, for each tool, the health URL of the
-// location currently selected in its dropdown.
+// First screen: who answers (a provider from the settings and one of its
+// models), the workers it may hand tasks to, MCP tools (and which location of
+// each to use), and how to prompt. Checks the chosen provider (polls a local
+// model server) and, for each tool, the health URL of the location currently
+// selected in its dropdown.
 class LaunchPage : public QWidget {
     Q_OBJECT
 public:
@@ -34,11 +37,11 @@ public:
     // The chat that is currently open (empty title = none). While there is one,
     // a second button offers to continue it with the settings shown here.
     void setOpenConversation(bool open, const QString &title = QString());
-    // The app's settings were edited: show the new model list and server address.
+    // The app's settings were edited: show the new providers and their models.
     void settingsChanged();
-    // The local models on offer: the ones in the settings, what the running
-    // server reports, and whatever was typed.
-    QStringList localModels() const;
+    // The models on offer for each API provider: the ones in the settings, what
+    // a running local server reports, and whatever was typed.
+    QHash<QString, QStringList> providerModels() const;
 
 signals:
     void startRequested(const LaunchConfig &config);
@@ -71,32 +74,49 @@ private:
     void importServers();
     void applyServers(const QList<ServerConfig> &servers);
     void probeAll();
-    void setServerStatus(bool up, const QStringList &models);
+    void setProviderStatus(const QString &providerId, bool up, const QStringList &models, const QString &error);
+    void showProviderStatus();
     void setToolStatus(const QString &name, bool up);
     void probeTool(const QString &name);
     void toolLocationChanged(const QString &name);
     QString toolLocationId(const QString &name) const;
     void updateScriptWidgets();
-    void updateBackendWidgets();
+    void fillProviders();               // the provider dropdown, from the settings
+    void providerChanged();             // another provider picked: its models, status and effort levels
+    ProviderConfig currentProvider() const;
+    QString modelId() const;            // the model box's text, as the id the provider takes
+    void    showModel(const QString &id);
+    void addWorkerRow(const WorkerChoice &w);
+    void fillWorkerModels(int row, const QString &keep);
+    QList<WorkerChoice> workerChoices() const;
+    void setWorkers(const QList<WorkerChoice> &workers);
+    void updateWorkersBox();
     void checkSetup();        // look for what would stop a session from working
     void updateSetupNote();
     bool validate(const LaunchConfig &c, QString *why) const;
     bool confirmStart(const LaunchConfig &c);   // validate, warn about services that are down, remember the choices
 
-    // who answers: the local model server or Claude Code
-    QRadioButton *m_localBackend  = nullptr;
-    QRadioButton *m_claudeBackend = nullptr;
-    QComboBox    *m_claudeModel   = nullptr;   // itemData: the model id; other text = typed as is
-    QLabel       *m_claudeStatus  = nullptr;
-    EffortScale  *m_effort        = nullptr;   // how hard the model thinks (levels follow the backend)
-    QString claudeModelId() const;
-    void    showClaudeModel(const QString &id);
+    // who answers: a provider and one of its models
+    QComboBox    *m_provider       = nullptr;   // itemData: ProviderConfig::id
+    QComboBox    *m_model          = nullptr;   // itemData: the model id; other text = typed as is
+    QLabel       *m_providerStatus = nullptr;
+    QPushButton  *m_serverButton   = nullptr;   // Start server / Server log (local servers only)
+    EffortScale  *m_effort         = nullptr;   // how hard the model thinks (levels follow the provider's kind)
+    QHash<QString, bool>        m_up;           // provider id -> answered the last check
+    QHash<QString, QStringList> m_served;       // provider id -> the models it reported
+    QHash<QString, QString>     m_problem;      // provider id -> why it did not answer
+    QString                     m_shownProvider;
 
-    // model + server
-    QComboBox   *m_model        = nullptr;
-    QLabel      *m_serverStatus = nullptr;
-    QPushButton *m_serverButton = nullptr;
-    bool         m_serverUp     = false;
+    // workers: models the session's model may hand tasks to
+    struct WorkerRow {
+        QWidget   *row      = nullptr;
+        QComboBox *provider = nullptr;
+        QComboBox *model    = nullptr;
+    };
+    QList<WorkerRow> m_workerRows;
+    QVBoxLayout     *m_workerLayout = nullptr;
+    QLabel          *m_workerNote   = nullptr;
+    QPushButton     *m_addWorker    = nullptr;
 
     // tools: rows are rebuilt from mcp_servers.json whenever it is edited
     QHash<QString, ToolRow> m_tools;
@@ -122,6 +142,6 @@ private:
 
     // probing
     QNetworkAccessManager            *m_net = nullptr;
-    QHash<QString, QNetworkReply *>   m_probes;   // key: "server" or "<tool>/<location id>"
+    QHash<QString, QNetworkReply *>   m_probes;   // key: "provider/<id>" or "<tool>/<location id>"
     QTimer                            m_probeTimer;
 };

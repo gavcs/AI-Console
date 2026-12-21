@@ -18,6 +18,7 @@
 #include <QStackedWidget>
 #include <QStatusBar>
 #include <QVBoxLayout>
+#include <algorithm>
 
 #include "ChatPage.h"
 #include "Commands.h"
@@ -25,6 +26,8 @@
 #include "McpServers.h"
 #include "ProcessPage.h"
 #include "SettingsDialog.h"
+#include "SetupDialog.h"
+#include "Style.h"
 
 namespace {
 // "14:05" for today, "Nov 12" for earlier this year, "Nov 12 2025" before that.
@@ -42,23 +45,26 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     restoreGeometry(QSettings().value("window/geometry").toByteArray());   // where it was last time
 
     m_launch    = new LaunchPage;
-    m_server    = new ProcessPage;
     m_chat      = new ChatPage;
     m_scriptGen = new ProcessPage;
     m_scriptRun = new ProcessPage;
 
-    m_server->setStopOnBack(false);      // the server outlives the log view
     m_scriptGen->setStopOnBack(true);
     m_scriptGen->setNextAction("Run script");
     m_scriptRun->setStopOnBack(true);
 
     m_pages = new QStackedWidget;
-    for (QWidget *w : std::initializer_list<QWidget *>{m_launch, m_server, m_chat, m_scriptGen, m_scriptRun})
+    for (QWidget *w : std::initializer_list<QWidget *>{m_launch, m_chat, m_scriptGen, m_scriptRun})
         m_pages->addWidget(w);
 
     // ---- sidebar: saved sessions ------------------------------------------
     auto *appTitle = new QLabel("AI Console");
     appTitle->setObjectName("appTitle");
+    auto *titleRow = new QHBoxLayout;
+    titleRow->setContentsMargins(4, 2, 4, 8);
+    titleRow->setSpacing(9);
+    titleRow->addWidget(new style::LogoLabel(26));
+    titleRow->addWidget(appTitle, 1);
     auto *newSession = new QPushButton("＋  New session");
     newSession->setToolTip("Back to the start page, to start a new chat or script run");
     connect(newSession, &QPushButton::clicked, this, &MainWindow::showLaunchPage);
@@ -86,7 +92,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     sidebar->setFixedWidth(250);
     auto *sideLayout = new QVBoxLayout(sidebar);
     sideLayout->setContentsMargins(10, 12, 10, 8);
-    sideLayout->addWidget(appTitle);
+    sideLayout->addLayout(titleRow);
     sideLayout->addWidget(newSession);
     sideLayout->addWidget(saved);
     sideLayout->addWidget(m_filter);
@@ -135,7 +141,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
             }
         }
     });
-    for (ProcessPage *p : {m_server, m_scriptGen, m_scriptRun})
+    for (ProcessPage *p : {m_scriptGen, m_scriptRun})
         connect(p, &ProcessPage::backRequested, this, &MainWindow::showLaunchPage);
     connect(m_chat, &ChatPage::backRequested, this, &MainWindow::showLaunchPage);
     connect(m_chat, &ChatPage::settingsChangeRequested, this, &MainWindow::changeChatSettings);
@@ -143,7 +149,6 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
         statusBar()->showMessage(config.summary());
         refreshSessions();
     });
-    connect(m_server, &ProcessPage::started, this, [this] { m_serverStarted = true; });
     connect(qApp, &QCoreApplication::aboutToQuit, this, &MainWindow::shutdown);
     connect(m_scriptGen, &ProcessPage::nextActionRequested, this, [this] { runScript(m_pending); });
 
@@ -203,11 +208,27 @@ void MainWindow::openSettings() {
         return;
     QString error;
     if (!settings::save(dialog.settings(), &error)) {
+        style::showSaved();
         QMessageBox::warning(this, "Settings", QStringLiteral("Could not write %1:\n%2").arg(settings::path(), error));
         return;
     }
+    style::showSaved();
     m_launch->settingsChanged();
     statusBar()->showMessage("Settings saved — they apply to sessions started from now on", 6000);
+    if (dialog.setupRequested())
+        runSetup();
+}
+
+// The setup window: on the first start, and from Settings. Closing it counts
+// as "later": it does not come back by itself, Settings has it.
+void MainWindow::runSetup() {
+    SetupDialog dialog(settings::current(), this);
+    AppSettings result = dialog.exec() == QDialog::Accepted ? dialog.result() : settings::current();
+    result.setupDone = true;
+    QString error;
+    if (!settings::save(result, &error))
+        QMessageBox::warning(this, "Setup", QStringLiteral("Could not write %1:\n%2").arg(settings::path(), error));
+    m_launch->settingsChanged();
 }
 
 void MainWindow::showAbout() {
@@ -265,35 +286,56 @@ void MainWindow::shutdown() {
         page->stop();
     }
 
-    m_server->stop();
-    // A server that runs outside the command that started it (LM Studio's
-    // "lms server start" returns at once) has a command of its own to stop it.
-    const QStringList stopCommand = QProcess::splitCommand(settings::current().stopCommand);
-    if (m_serverStarted && !stopCommand.isEmpty()) {
-        const QProcessEnvironment env = commands::environment();
-        QProcess stopper;
-        stopper.setProcessEnvironment(env);
-        stopper.start(commands::resolveProgram(stopCommand.first(), env), stopCommand.mid(1));
-        if (!stopper.waitForFinished(10000))
-            stopper.kill();
+    for (auto it = m_servers.cbegin(); it != m_servers.cend(); ++it) {
+        it->page->stop();
+        // A server that runs outside the command that started it (LM Studio's
+        // "lms server start" returns at once) has a command of its own to stop it.
+        const ProviderConfig *p = settings::findProvider(it.key());
+        const QStringList stopCommand = p ? QProcess::splitCommand(p->stopCommand) : QStringList();
+        if (it->started && !stopCommand.isEmpty()) {
+            const QProcessEnvironment env = commands::environment();
+            QProcess stopper;
+            stopper.setProcessEnvironment(env);
+            stopper.start(commands::resolveProgram(stopCommand.first(), env), stopCommand.mid(1));
+            if (!stopper.waitForFinished(10000))
+                stopper.kill();
+        }
     }
+}
+
+ProcessPage *MainWindow::serverPage(const QString &providerId) {
+    ServerRun &run = m_servers[providerId];
+    if (!run.page) {
+        run.page = new ProcessPage;
+        run.page->setStopOnBack(false);      // the server outlives the log view
+        m_pages->addWidget(run.page);
+        connect(run.page, &ProcessPage::backRequested, this, &MainWindow::showLaunchPage);
+        connect(run.page, &ProcessPage::started, this, [this, providerId] { m_servers[providerId].started = true; });
+    }
+    return run.page;
+}
+
+bool MainWindow::anyServerRunning() const {
+    return std::any_of(m_servers.cbegin(), m_servers.cend(), [](const ServerRun &r) { return r.page->isRunning(); });
 }
 
 void MainWindow::showServerPage(const LaunchConfig &config, bool alreadyUp) {
     // Only launch if nothing is serving — neither our own process nor one
     // started from a terminal (which we can see but don't own).
-    const QString header = QStringLiteral("<b>Server</b> — %1").arg(config.model.section('/', -1));
-    if (!m_server->isRunning()) {
+    const ProviderConfig provider = commands::providerFor(config);
+    ProcessPage *page = serverPage(provider.id);
+    const QString header = QStringLiteral("<b>%1</b> — %2").arg(provider.name.toHtmlEscaped(), config.model.section('/', -1));
+    if (!page->isRunning()) {
         if (!alreadyUp) {
-            m_serverModel = config.model;
-            m_server->begin(header, commands::serverCommand(config), commands::environment());
-        } else if (!m_server->hasContent()) {
-            m_server->showIdle(header, commands::serverCommand(config), commands::environment(),
-                               QStringLiteral("[A server already answers at %1, but it was not started from this app, "
-                                              "so there is no log to show here.]").arg(commands::serverBaseUrl()));
+            m_servers[provider.id].model = config.model;
+            page->begin(header, commands::serverCommand(config), commands::environment());
+        } else if (!page->hasContent()) {
+            page->showIdle(header, commands::serverCommand(config), commands::environment(),
+                           QStringLiteral("[A server already answers at %1, but it was not started from this app, "
+                                          "so there is no log to show here.]").arg(commands::serverBaseUrl(provider)));
         }
     }
-    m_pages->setCurrentWidget(m_server);
+    m_pages->setCurrentWidget(page);
     statusBar()->showMessage(QStringLiteral("Server — %1").arg(config.model));
 }
 
@@ -401,12 +443,13 @@ void MainWindow::changeChatSettings(const LaunchConfig &config) {
 // one model. When the chat moves to another local model, start it again with
 // the new one (the chat's next message waits for it; see agent.py).
 bool MainWindow::restartServerFor(const LaunchConfig &config) {
-    if (config.backend != LaunchConfig::Backend::LocalModel || config.model.isEmpty() ||
-        !m_server->isRunning() || config.model == m_serverModel ||
-        !settings::current().startCommand.contains(QLatin1String("{model}")))
+    const ProviderConfig provider = commands::providerFor(config);
+    const auto it = m_servers.constFind(provider.id);
+    if (provider.isClaudeCode() || config.model.isEmpty() || it == m_servers.cend() || !it->page->isRunning() ||
+        config.model == it->model || !provider.startCommand.contains(QLatin1String("{model}")))
         return false;
-    m_serverModel = config.model;
-    m_server->begin(QStringLiteral("<b>Server</b> — %1").arg(config.model.section('/', -1)),
+    m_servers[provider.id].model = config.model;
+    it->page->begin(QStringLiteral("<b>%1</b> — %2").arg(provider.name.toHtmlEscaped(), config.model.section('/', -1)),
                     commands::serverCommand(config), commands::environment());
     return true;
 }
@@ -451,7 +494,7 @@ void MainWindow::startChat(bool waitForServer) {
     const QString messages   = history::messagesPath(m_chatRecord);
     const QString configPath = commands::writeSessionConfig(config, messages, waitForServer);
     const bool claude = config.backend == LaunchConfig::Backend::ClaudeCode;
-    m_chat->setLocalModels(m_launch->localModels());
+    m_chat->setProviderModels(m_launch->providerModels());
     m_chat->begin(config,
                   claude ? commands::claudeChatCommand(configPath, config) : commands::agentChatCommand(configPath),
                   commands::sessionEnvironment(configPath, config), messages);
@@ -460,7 +503,7 @@ void MainWindow::startChat(bool waitForServer) {
 }
 
 void MainWindow::showChat() {
-    m_chat->setLocalModels(m_launch->localModels());   // the server may have reported more since
+    m_chat->setProviderModels(m_launch->providerModels());   // a server may have reported more since
     m_pages->setCurrentWidget(m_chat);
     statusBar()->showMessage(m_chatRecord.config.summary());
     refreshSessions();
@@ -510,7 +553,7 @@ void MainWindow::saveScriptRun(bool finished, int exitCode) {
 
 void MainWindow::showLaunchPage() {
     m_pages->setCurrentWidget(m_launch);
-    statusBar()->showMessage(m_server->isRunning() ? "Ready — server running (started here)" : "Ready");
+    statusBar()->showMessage(anyServerRunning() ? "Ready — server running (started here)" : "Ready");
     refreshSessions();
 }
 

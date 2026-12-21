@@ -3,6 +3,7 @@
 /obj/
 /moc/
 /build/
+/dist/
 
 # Python
 __pycache__/

@@ -78,9 +78,7 @@ struct ServerConfig {
 namespace mcp {
 
 inline QString configPath() {
-    const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
-    QDir().mkpath(dir);
-    return dir + QStringLiteral("/mcp_servers.json");
+    return paths::dataDir() + QStringLiteral("/mcp_servers.json");
 }
 
 // Ready-made entries shipped with the project (presets/*.json), offered in the
@@ -447,14 +445,56 @@ inline const McpTool *findTool(const QString &name) {
 // only) is where the backend keeps the conversation: see History.h.
 // `waitForServer`: the model server was just (re)started, so the first message
 // should wait for it to answer instead of failing.
+// The delegate MCP server (python/mcp_delegate.py) for a session with
+// workers: its config file (with the workers' API keys, so readable by you
+// only) and the server entry for the session. Workers get the same MCP
+// servers as the session's own model.
+inline QJsonObject delegateServer(const LaunchConfig &c, const QJsonArray &servers) {
+    QJsonArray workers;
+    QStringList names;
+    for (const WorkerChoice &w : c.workers) {
+        const ProviderConfig *p = settings::findProvider(w.provider);
+        if (!p || !p->isApi() || w.model.isEmpty())
+            continue;
+        QString name = w.model.section('/', -1);
+        if (names.contains(name))
+            name = p->id + '/' + name;
+        names << name;
+        workers.append(QJsonObject{{"name", name},
+                                   {"label", QStringLiteral("%1 · %2").arg(p->name, w.model)},
+                                   {"base_url", serverBaseUrl(*p)},
+                                   {"api_key", p->apiKey},
+                                   {"model", w.model},
+                                   {"effort", QString()}});
+    }
+    if (workers.isEmpty())
+        return {};
+    const bool chat = c.mode == LaunchConfig::PromptMode::Chat;
+    const QString path = paths::dataDir() + (chat ? "/delegate.json" : "/script_delegate.json");
+    QFile f(path);
+    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+        f.write(QJsonDocument(QJsonObject{{"workers", workers}, {"mcp_servers", servers}, {"max_jobs", 4}})
+                    .toJson(QJsonDocument::Indented));
+    }
+    return QJsonObject{{"name", "delegate"},
+                       {"transport", "stdio"},
+                       {"command", pythonProgram()},
+                       {"args", QJsonArray{pythonDir() + "/mcp_delegate.py", "--config", path}}};
+}
+
 inline QString writeSessionConfig(const LaunchConfig &c, const QString &historyPath = QString(),
                                   bool waitForServer = false) {
+    const ProviderConfig provider = providerFor(c);
     QJsonArray servers;
     for (const ToolChoice &choice : c.tools)
         if (const McpTool *t = findTool(choice.name))
             if (const ToolLocation *l = t->location(choice.location))
                 servers.append(l->mcpServer);
-    QJsonObject cfg{{"base_url", serverBaseUrl()},
+    const QJsonObject delegate = delegateServer(c, servers);
+    if (!delegate.isEmpty())
+        servers.append(delegate);
+    QJsonObject cfg{{"base_url", serverBaseUrl(provider)},
                     {"model", c.model},
                     {"label", c.shortModel()},
                     {"mcp_servers", servers}};
@@ -464,12 +504,14 @@ inline QString writeSessionConfig(const LaunchConfig &c, const QString &historyP
         cfg["wait_for_server"] = true;
     if (!historyPath.isEmpty())
         cfg["history"] = historyPath;
-    if (!settings::current().apiKey.isEmpty())
-        cfg["api_key"] = settings::current().apiKey;
+    if (provider.isApi() && !provider.apiKey.isEmpty())
+        cfg["api_key"] = provider.apiKey;
     const QString path = sessionConfigPath(c.mode == LaunchConfig::PromptMode::Chat);
     QFile f(path);
-    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate))
+    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);   // it may hold an API key
         f.write(QJsonDocument(cfg).toJson(QJsonDocument::Indented));
+    }
     return path;
 }
 

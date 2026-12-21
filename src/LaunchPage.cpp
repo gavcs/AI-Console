@@ -23,6 +23,8 @@
 #include <QPushButton>
 #include <QRadioButton>
 #include <QSettings>
+#include <QSignalBlocker>
+#include <QToolButton>
 #include <QVBoxLayout>
 #include <algorithm>
 
@@ -30,6 +32,7 @@
 #include "EffortScale.h"
 #include "McpServers.h"
 #include "ServerDialog.h"
+#include "Style.h"
 
 namespace {
 constexpr int     kProbeIntervalMs = 2000;
@@ -53,49 +56,27 @@ LaunchPage::LaunchPage(QWidget *parent)
     m_setupNote->hide();
     connect(m_setupNote, &QLabel::linkActivated, this, &LaunchPage::settingsRequested);
 
+    // Who answers: one of the providers set up in the settings, and one of
+    // its models. Only that provider's models are offered.
+    m_provider = new QComboBox;
+    m_provider->setObjectName("providerPicker");
+    m_provider->setToolTip("Who answers: Claude Code, or one of the APIs and model servers set up in Settings.");
     m_model = new QComboBox;
-    m_model->addItems(settings::current().models);
-    m_model->setEditable(true);   // any model id can be typed in
-    m_model->setCurrentText(settings.value("model", settings::current().models.value(0)).toString());
-
-    m_serverStatus = new QLabel;
+    m_model->setObjectName("modelPicker");
+    m_model->setEditable(true);               // any model id can be typed in
+    m_model->setInsertPolicy(QComboBox::NoInsert);
+    m_model->setMinimumWidth(260);
+    m_providerStatus = new QLabel;
+    m_providerStatus->setObjectName("providerStatus");
     m_serverButton = new QPushButton;
-    connect(m_serverButton, &QPushButton::clicked, this,
-            [this] { emit serverPageRequested(config(), m_serverUp); });
-    auto *serverRow = new QHBoxLayout;
-    serverRow->addWidget(m_serverStatus, 1);
-    serverRow->addWidget(m_serverButton);
-
-    // ---- who answers ------------------------------------------------------
-    m_localBackend  = new QRadioButton("Local model");
-    m_claudeBackend = new QRadioButton("Claude Code");
-    m_claudeBackend->setToolTip("Chat with Claude through the claude CLI, using your Claude Code login. "
-                                "It gets the MCP servers ticked below and nothing else.");
-    auto *backendGroup = new QButtonGroup(this);   // separate from the "Prompt via" radios
-    backendGroup->addButton(m_localBackend);
-    backendGroup->addButton(m_claudeBackend);
-    (settings.value("backend").toString() == "claude" ? m_claudeBackend : m_localBackend)->setChecked(true);
-    auto *backendRow = new QHBoxLayout;
-    backendRow->addWidget(m_localBackend);
-    backendRow->addWidget(m_claudeBackend);
-    backendRow->addStretch(1);
-
-    // The current models by name and number; any other model name or alias can be typed.
-    m_claudeModel = new QComboBox;
-    m_claudeModel->setEditable(true);
-    m_claudeModel->setInsertPolicy(QComboBox::NoInsert);
-    m_claudeModel->addItem(QString(), QString());  // empty = Claude Code's own default
-    for (const ClaudeModel &m : claude::models())
-        m_claudeModel->addItem(QString::fromLatin1(m.name), QString::fromLatin1(m.id));
-    m_claudeModel->lineEdit()->setPlaceholderText("Claude Code's default");
-    m_claudeModel->setToolTip("Which Claude answers. Pick one by name, type any other model name or alias, "
-                              "or leave it empty for Claude Code's own default.");
-    showClaudeModel(settings.value("claudeModel").toString());
-    m_claudeModel->setMinimumWidth(220);           // room for the placeholder text
-    m_claudeStatus = new QLabel;
-    auto *claudeRow = new QHBoxLayout;
-    claudeRow->addWidget(m_claudeModel);
-    claudeRow->addWidget(m_claudeStatus, 1);
+    connect(m_serverButton, &QPushButton::clicked, this, [this] {
+        emit serverPageRequested(config(), m_up.value(currentProvider().id));
+    });
+    auto *providerRow = new QHBoxLayout;
+    providerRow->setSpacing(10);
+    providerRow->addWidget(m_provider);
+    providerRow->addWidget(m_providerStatus, 1);
+    providerRow->addWidget(m_serverButton);
 
     m_effort = new EffortScale(false);
     auto *effortRow = new QHBoxLayout;
@@ -103,16 +84,42 @@ LaunchPage::LaunchPage(QWidget *parent)
     effortRow->addStretch(1);
 
     auto *form = new QFormLayout;
-    form->addRow("Run with:", backendRow);
-    form->addRow("Model:",  m_model);
-    form->addRow("Server:", serverRow);
-    form->addRow("Claude model:", claudeRow);
+    form->setVerticalSpacing(10);
+    form->addRow("Provider:", providerRow);
+    form->addRow("Model:", m_model);
     form->addRow("Effort:", effortRow);
-    connect(m_claudeBackend, &QRadioButton::toggled, this, &LaunchPage::updateBackendWidgets);
-    updateBackendWidgets();
+    fillProviders();
+    const int saved = m_provider->findData(settings.value("provider").toString());
+    m_provider->setCurrentIndex(qMax(0, saved));
+    providerChanged();
+    connect(m_provider, &QComboBox::currentIndexChanged, this, &LaunchPage::providerChanged);
     m_effort->setLevel(effort::clamp(settings.value("effort").toString(),
-                                     m_claudeBackend->isChecked() ? LaunchConfig::Backend::ClaudeCode
-                                                                  : LaunchConfig::Backend::LocalModel));
+                                     currentProvider().isClaudeCode() ? LaunchConfig::Backend::ClaudeCode
+                                                                      : LaunchConfig::Backend::LocalModel));
+
+    // ---- workers ------------------------------------------------------------
+    // Other models the session's model may hand tasks to (python/mcp_delegate.py).
+    auto *workerBox = new QGroupBox("Workers");
+    m_workerLayout = new QVBoxLayout(workerBox);
+    m_workerNote = new QLabel;
+    m_workerNote->setObjectName("subtle");
+    m_workerNote->setWordWrap(true);
+    m_addWorker = new QPushButton("Add worker");
+    m_addWorker->setToolTip("Another model the one above can hand tasks to. It gets a delegate tool, and the "
+                            "worker runs the task with the same MCP servers.");
+    connect(m_addWorker, &QPushButton::clicked, this, [this] {
+        const ProviderConfig *p = settings::firstApiProvider();
+        addWorkerRow({p ? p->id : QString(), QString()});
+        updateWorkersBox();
+    });
+    auto *workerButtons = new QHBoxLayout;
+    workerButtons->addWidget(m_workerNote, 1);
+    workerButtons->addWidget(m_addWorker, 0, Qt::AlignTop);
+    m_workerLayout->addLayout(workerButtons);
+    QList<WorkerChoice> savedWorkers;
+    for (const QJsonValue &v : QJsonDocument::fromJson(settings.value("workers").toByteArray()).array())
+        savedWorkers.append({v.toObject()["provider"].toString(), v.toObject()["model"].toString()});
+    setWorkers(savedWorkers);
 
     // ---- tools ------------------------------------------------------------
     // Rows come from the user's mcp_servers.json; nothing is built in.
@@ -215,6 +222,7 @@ LaunchPage::LaunchPage(QWidget *parent)
     auto *modelBox = new QGroupBox("Model");
     modelBox->setLayout(form);
     cardLayout->addWidget(modelBox);
+    cardLayout->addWidget(workerBox);
     cardLayout->addWidget(toolBox);
     cardLayout->addWidget(modeBox);
     cardLayout->addLayout(startRow);
@@ -231,48 +239,204 @@ LaunchPage::LaunchPage(QWidget *parent)
 
     m_probeTimer.setInterval(kProbeIntervalMs);
     connect(&m_probeTimer, &QTimer::timeout, this, &LaunchPage::probeAll);
-    setServerStatus(false, {});
+    showProviderStatus();
     checkSetup();
 }
 
-// What the Claude model box says, as the id the claude CLI takes: a listed
+// ---- provider and model ------------------------------------------------------------
+
+void LaunchPage::fillProviders() {
+    const QSignalBlocker block(m_provider);
+    const QString was = m_provider->currentData().toString();
+    m_provider->clear();
+    for (const ProviderConfig &p : settings::current().providers)
+        m_provider->addItem(p.name, p.id);
+    if (m_provider->findData(was) >= 0)
+        m_provider->setCurrentIndex(m_provider->findData(was));
+}
+
+ProviderConfig LaunchPage::currentProvider() const {
+    LaunchConfig c;
+    c.provider = m_provider->currentData().toString();
+    return commands::providerFor(c);
+}
+
+// The model box's text as the id the provider takes: for Claude Code a listed
 // name ("Opus 5.5") or bare alias ("opus") is its numbered model.
-QString LaunchPage::claudeModelId() const {
-    return claude::idFor(m_claudeModel->currentText());
-}
-
-void LaunchPage::showClaudeModel(const QString &id) {
-    const int listed = id.isEmpty() ? 0 : m_claudeModel->findData(claude::idFor(id));
-    if (listed >= 0)
-        m_claudeModel->setCurrentIndex(listed);
-    else
-        m_claudeModel->setEditText(id);
-}
-
-QStringList LaunchPage::localModels() const {
-    QStringList models;
-    for (int i = 0; i < m_model->count(); ++i)
-        models << m_model->itemText(i);
+QString LaunchPage::modelId() const {
+    const int i = m_model->currentIndex();
+    if (i >= 0 && m_model->itemText(i) == m_model->currentText())
+        return m_model->itemData(i).toString();
     const QString typed = m_model->currentText().trimmed();
-    if (!typed.isEmpty() && !models.contains(typed))
-        models.prepend(typed);
-    models.removeAll(QString());
-    return models;
+    return currentProvider().isClaudeCode() ? claude::idFor(typed) : typed;
+}
+
+void LaunchPage::showModel(const QString &id) {
+    const int listed = m_model->findData(currentProvider().isClaudeCode() ? claude::idFor(id) : id);
+    if (listed >= 0)
+        m_model->setCurrentIndex(listed);
+    else
+        m_model->setEditText(id);
+}
+
+// Another provider: only its models, its status, and the effort levels its kind has.
+void LaunchPage::providerChanged() {
+    const ProviderConfig p = currentProvider();
+    QSettings settings;
+    if (!m_shownProvider.isEmpty() && m_shownProvider != p.id)   // remember the model chosen for the one we leave
+        settings.setValue("model/" + m_shownProvider, m_model->currentText().trimmed());
+    m_shownProvider = p.id;
+
+    const QSignalBlocker block(m_model);
+    m_model->clear();
+    if (p.isClaudeCode()) {
+        m_model->addItem(QString(), QString());   // empty = Claude Code's own default
+        for (const ClaudeModel &m : claude::models())
+            m_model->addItem(QString::fromLatin1(m.name), QString::fromLatin1(m.id));
+        m_model->lineEdit()->setPlaceholderText("Claude Code's default");
+        m_model->setToolTip("Which Claude answers. Pick one by name, type any other model name or alias, "
+                            "or leave it empty for Claude Code's own default.");
+    } else {
+        QStringList ids = p.models;
+        for (const QString &id : m_served.value(p.id))
+            if (!ids.contains(id))
+                ids << id;
+        for (const QString &id : ids)
+            m_model->addItem(id, id);
+        m_model->lineEdit()->setPlaceholderText(ids.isEmpty() ? "type a model id, or add some in Settings" : QString());
+        m_model->setToolTip(QStringLiteral("A model %1 serves. Any other model id can be typed.").arg(p.name));
+    }
+    const QString remembered = settings.value("model/" + p.id).toString();
+    if (!remembered.isEmpty() || p.isClaudeCode())
+        showModel(remembered);
+    else if (m_model->count())
+        m_model->setCurrentIndex(0);
+    if (m_effort)
+        m_effort->setBackend(p.isClaudeCode() ? LaunchConfig::Backend::ClaudeCode : LaunchConfig::Backend::LocalModel);
+    showProviderStatus();
+    if (!m_start)                         // still being built: the constructor does the rest
+        return;
+    updateSetupNote();
+    probeAll();
+}
+
+QHash<QString, QStringList> LaunchPage::providerModels() const {
+    QHash<QString, QStringList> all;
+    for (const ProviderConfig &p : settings::current().providers) {
+        if (!p.isApi())
+            continue;
+        QStringList ids = p.models;
+        for (const QString &id : m_served.value(p.id))
+            if (!ids.contains(id))
+                ids << id;
+        all.insert(p.id, ids);
+    }
+    const ProviderConfig now = currentProvider();
+    const QString typed = m_model->currentText().trimmed();
+    if (now.isApi() && !typed.isEmpty() && !all[now.id].contains(typed))
+        all[now.id].prepend(typed);
+    return all;
 }
 
 void LaunchPage::settingsChanged() {
-    const QString chosen = m_model->currentText();
-    m_model->clear();
-    m_model->addItems(settings::current().models);
-    // Keep what was selected if it still makes sense, else take the first of the new list.
-    m_model->setCurrentText(settings::current().models.isEmpty() || settings::current().models.contains(chosen)
-                                ? chosen : settings::current().models.first());
-    if (QNetworkReply *inFlight = m_probes.take("server"))   // an answer from the old address
+    for (QNetworkReply *inFlight : std::as_const(m_probes))   // answers from old addresses or keys
         inFlight->abort();
-    setServerStatus(false, {});
-    updateBackendWidgets();
+    m_up.clear();
+    m_served.clear();
+    m_problem.clear();
+    const QList<WorkerChoice> workers = workerChoices();
+    fillProviders();
+    m_shownProvider.clear();
+    providerChanged();
+    setWorkers(workers);
     checkSetup();
-    probeAll();
+}
+
+// ---- workers ---------------------------------------------------------------------------
+
+void LaunchPage::addWorkerRow(const WorkerChoice &w) {
+    WorkerRow r;
+    r.row = new QWidget;
+    auto *h = new QHBoxLayout(r.row);
+    h->setContentsMargins(0, 0, 0, 0);
+    r.provider = new QComboBox;
+    for (const ProviderConfig &p : settings::current().providers)
+        if (p.isApi())
+            r.provider->addItem(p.name, p.id);
+    r.provider->setCurrentIndex(qMax(0, r.provider->findData(w.provider)));
+    r.model = new QComboBox;
+    r.model->setEditable(true);
+    r.model->setInsertPolicy(QComboBox::NoInsert);
+    r.model->setMinimumWidth(240);
+    auto *remove = new QToolButton;
+    remove->setText("✕");
+    remove->setToolTip("Remove this worker");
+    h->addWidget(r.provider);
+    h->addWidget(r.model, 1);
+    h->addWidget(remove);
+    m_workerLayout->insertWidget(m_workerRows.size(), r.row);
+    m_workerRows.append(r);
+    const int index = m_workerRows.size() - 1;
+    fillWorkerModels(index, w.model);
+    QWidget *rowWidget = r.row;
+    connect(r.provider, &QComboBox::currentIndexChanged, this, [this, rowWidget] {
+        for (int i = 0; i < m_workerRows.size(); ++i)
+            if (m_workerRows[i].row == rowWidget)
+                fillWorkerModels(i, QString());
+    });
+    connect(remove, &QToolButton::clicked, this, [this, rowWidget] {
+        for (int i = 0; i < m_workerRows.size(); ++i)
+            if (m_workerRows[i].row == rowWidget) {
+                m_workerRows.removeAt(i);
+                break;
+            }
+        rowWidget->hide();
+        rowWidget->deleteLater();
+        updateWorkersBox();
+    });
+}
+
+void LaunchPage::fillWorkerModels(int row, const QString &keep) {
+    WorkerRow &r = m_workerRows[row];
+    const QStringList ids = providerModels().value(r.provider->currentData().toString());
+    r.model->clear();
+    r.model->addItems(ids);
+    if (!keep.isEmpty())
+        r.model->setCurrentText(keep);
+}
+
+QList<WorkerChoice> LaunchPage::workerChoices() const {
+    QList<WorkerChoice> list;
+    for (const WorkerRow &r : m_workerRows) {
+        const WorkerChoice w{r.provider->currentData().toString(), r.model->currentText().trimmed()};
+        if (!w.provider.isEmpty() && !w.model.isEmpty() && !list.contains(w))
+            list.append(w);
+    }
+    return list;
+}
+
+void LaunchPage::setWorkers(const QList<WorkerChoice> &workers) {
+    for (const WorkerRow &r : std::as_const(m_workerRows)) {
+        r.row->hide();
+        r.row->deleteLater();
+    }
+    m_workerRows.clear();
+    for (const WorkerChoice &w : workers)
+        if (const ProviderConfig *p = settings::findProvider(w.provider); p && p->isApi())
+            addWorkerRow(w);
+    updateWorkersBox();
+}
+
+void LaunchPage::updateWorkersBox() {
+    const bool any = settings::firstApiProvider() != nullptr;
+    m_addWorker->setEnabled(any);
+    if (!any)
+        m_workerNote->setText("Workers are models from an API provider (OpenAI, a local server, …). Set one up in "
+                              "Settings to let the model above hand tasks to it.");
+    else if (m_workerRows.isEmpty())
+        m_workerNote->setText("Let the model above hand tasks to other models.");
+    else
+        m_workerNote->setText("The model above can hand tasks to these, with the same MCP servers.");
 }
 
 // Things a new user is likely to be missing, said in plain words on the start
@@ -307,14 +471,14 @@ void LaunchPage::updateSetupNote() {
     QStringList problems;
     if (!m_pythonProblem.isEmpty())
         problems << m_pythonProblem;
-    // The server's start command, unless a server is answering anyway.
+    // The provider's server start command, unless a server is answering anyway.
     const Command server = commands::serverCommand(config());
-    if (server.isValid() && !m_serverUp) {
+    if (server.isValid() && !m_up.value(currentProvider().id)) {
         const QString resolved = commands::resolveProgram(server.program, commands::environment());
         if (!QFileInfo(resolved).isExecutable())
             problems << QStringLiteral("The model server command <b>%1</b> is not installed (or not on the PATH), so "
-                                       "“Start server” can’t work. Install it, or choose another provider in "
-                                       "<a href='settings'>Settings</a>. Claude Code chats don’t need it.")
+                                       "“Start server” can’t work. Install it, or change this provider in "
+                                       "<a href='settings'>Settings</a>.")
                             .arg(server.program.toHtmlEscaped());
     }
     m_setupNote->setText(problems.join("<br><br>"));
@@ -446,10 +610,15 @@ void LaunchPage::applyServers(const QList<ServerConfig> &servers) {
 
 LaunchConfig LaunchPage::config() const {
     LaunchConfig c;
-    c.model = m_model->currentText().trimmed();
-    c.backend     = m_claudeBackend->isChecked() ? LaunchConfig::Backend::ClaudeCode : LaunchConfig::Backend::LocalModel;
-    c.claudeModel = claudeModelId();
-    c.effort      = effort::clamp(m_effort->level(), c.backend);
+    const ProviderConfig p = currentProvider();
+    c.provider = p.id;
+    c.backend  = p.isClaudeCode() ? LaunchConfig::Backend::ClaudeCode : LaunchConfig::Backend::LocalModel;
+    if (p.isClaudeCode())
+        c.claudeModel = modelId();
+    else
+        c.model = modelId();
+    c.effort  = effort::clamp(m_effort->level(), c.backend);
+    c.workers = workerChoices();
     c.mode  = m_scriptMode->isChecked() ? LaunchConfig::PromptMode::Script : LaunchConfig::PromptMode::Chat;
     for (auto it = m_tools.cbegin(); it != m_tools.cend(); ++it)
         if (it->enabled->isChecked())
@@ -488,22 +657,26 @@ bool LaunchPage::confirmStart(const LaunchConfig &c) {
                               "\n\nIts tools will be missing from this session. Start anyway?") != QMessageBox::Yes)
         return false;
     QSettings s;
-    s.setValue("model", m_model->currentText().trimmed());
-    s.setValue("backend", m_claudeBackend->isChecked() ? "claude" : "local");
-    s.setValue("claudeModel", claudeModelId());
+    s.setValue("provider", c.provider);
+    s.setValue("model/" + c.provider, m_model->currentText().trimmed());
     s.setValue("effort", m_effort->level());
+    QJsonArray workers;
+    for (const WorkerChoice &w : c.workers)
+        workers.append(QJsonObject{{"provider", w.provider}, {"model", w.model}});
+    s.setValue("workers", QJsonDocument(workers).toJson(QJsonDocument::Compact));
     s.setValue("scriptPath", m_scriptPath->text());
     s.setValue("scriptPrompt", m_scriptPrompt->toPlainText());
     return true;
 }
 
-void LaunchPage::setConfig(const LaunchConfig &c) {
-    (c.backend == LaunchConfig::Backend::ClaudeCode ? m_claudeBackend : m_localBackend)->setChecked(true);
-    if (!c.model.isEmpty())
-        m_model->setCurrentText(c.model);
-    showClaudeModel(c.claudeModel);
+void LaunchPage::setConfig(const LaunchConfig &config) {
+    const LaunchConfig c = commands::resolved(config);
+    if (m_provider->findData(c.provider) >= 0 && m_provider->currentData().toString() != c.provider)
+        m_provider->setCurrentIndex(m_provider->findData(c.provider));   // fills its models
+    showModel(c.backend == LaunchConfig::Backend::ClaudeCode ? c.claudeModel : c.model);
     m_effort->setBackend(c.backend);
     m_effort->setLevel(c.effort);
+    setWorkers(c.workers);
     for (auto it = m_tools.begin(); it != m_tools.end(); ++it) {
         const auto chosen = std::find_if(c.tools.cbegin(), c.tools.cend(),
                                          [&](const ToolChoice &t) { return t.name == it.key(); });
@@ -523,15 +696,21 @@ void LaunchPage::setOpenConversation(bool open, const QString &title) {
 bool LaunchPage::validate(const LaunchConfig &c, QString *why) const {
     const bool claude = c.backend == LaunchConfig::Backend::ClaudeCode;
     if (claude && c.mode == LaunchConfig::PromptMode::Script) {
-        *why = "Scripts run against the local model. Choose \"Local model\" to run a script, "
-               "or \"Chat\" to talk to Claude Code.";
+        *why = "Scripts run against an API provider (a local server, OpenAI, …). Pick one of those to run a "
+               "script, or \"Chat\" to talk to Claude Code.";
         return false;
     }
+    for (const WorkerChoice &w : c.workers)
+        if (!settings::findProvider(w.provider)) {
+            *why = "A worker uses a provider that is no longer set up. Remove it, or set the provider up again in "
+                   "Settings.";
+            return false;
+        }
     if (claude && commands::findClaude().isEmpty()) {
         *why = "The claude command was not found. Install Claude Code, or choose it in Settings.";
         return false;
     }
-    if (!claude && c.model.isEmpty()) { *why = "Pick or type a model id."; return false; }
+    if (!claude && c.model.isEmpty()) { *why = "Pick or type a model."; return false; }
     if (c.mode == LaunchConfig::PromptMode::Script) {
         if (c.scriptSource == LaunchConfig::ScriptSource::ExistingFile && !QFile::exists(c.scriptPath)) {
             *why = c.scriptPath.isEmpty() ? "Choose the script to run." : "Script not found:\n" + c.scriptPath;
@@ -547,26 +726,11 @@ bool LaunchPage::validate(const LaunchConfig &c, QString *why) const {
 
 void LaunchPage::updateScriptWidgets() {
     const bool script = m_scriptMode->isChecked();
-    m_scriptBox->setEnabled(script);
+    m_scriptBox->setVisible(script);          // only what the chosen way of prompting needs
     const bool gen = m_scriptGen->isChecked();
     m_scriptPath->setEnabled(!gen);
     m_browse->setEnabled(!gen);
     m_scriptPrompt->setEnabled(gen);
-}
-
-// The rows that belong to the other backend are greyed out, not hidden, so
-// the local server can still be seen (and its log opened) either way.
-void LaunchPage::updateBackendWidgets() {
-    const bool claude = m_claudeBackend->isChecked();
-    m_model->setEnabled(!claude);
-    m_claudeModel->setEnabled(claude);
-    const QString path = commands::findClaude();
-    m_claudeStatus->setText(path.isEmpty() ? QStringLiteral("%1 claude command not found").arg(kRedDot)
-                                           : QStringLiteral("%1 claude command found").arg(kGreenDot));
-    m_claudeStatus->setToolTip(path);   // the path can be long (e.g. inside a VS Code extension)
-    m_claudeStatus->setEnabled(claude);
-    if (m_effort)                       // each backend has its own levels (LaunchConfig.h)
-        m_effort->setBackend(claude ? LaunchConfig::Backend::ClaudeCode : LaunchConfig::Backend::LocalModel);
 }
 
 // ---- probing ------------------------------------------------------------------
@@ -583,13 +747,13 @@ void LaunchPage::hideEvent(QHideEvent *event) {
 }
 
 void LaunchPage::probeAll() {
-    auto probe = [this](const QString &key, const QString &url, auto onDone) {
+    auto probe = [this](const QString &key, const QString &url, const QString &apiKey, auto onDone) {
         if (m_probes.contains(key))   // previous probe still in flight
             return;
         QNetworkRequest req{QUrl(url)};
-        req.setTransferTimeout(1500);
-        if (!settings::current().apiKey.isEmpty())
-            req.setRawHeader("Authorization", "Bearer " + settings::current().apiKey.toUtf8());
+        req.setTransferTimeout(url.startsWith(QLatin1String("https")) ? 8000 : 1500);
+        if (!apiKey.isEmpty())
+            req.setRawHeader("Authorization", "Bearer " + apiKey.toUtf8());
         QNetworkReply *reply = m_net->get(req);
         m_probes.insert(key, reply);
         connect(reply, &QNetworkReply::finished, this, [this, key, reply, onDone] {
@@ -600,16 +764,29 @@ void LaunchPage::probeAll() {
         });
     };
 
-    probe("server", commands::serverBaseUrl() + "/models", [this](QNetworkReply *r) {
-        if (r->error() == QNetworkReply::OperationCanceledError)   // the address changed meanwhile
-            return;
-        if (r->error() != QNetworkReply::NoError) { setServerStatus(false, {}); return; }
-        QStringList ids;
-        const QJsonArray data = QJsonDocument::fromJson(r->readAll()).object()["data"].toArray();
-        for (const QJsonValue &v : data)
-            ids << v.toObject()["id"].toString();
-        setServerStatus(true, ids);
-    });
+    // The chosen provider: a local server is watched all the time (it may be
+    // started or stopped at any moment); a service elsewhere is asked once.
+    const ProviderConfig p = currentProvider();
+    if (p.isApi() && (commands::isLocal(p) || !m_up.contains(p.id))) {
+        const QString id = p.id, key = p.apiKey;
+        probe("provider/" + id, commands::serverBaseUrl(p) + "/models", key, [this, id](QNetworkReply *r) {
+            if (r->error() == QNetworkReply::OperationCanceledError)   // the settings changed meanwhile
+                return;
+            const int http = r->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            if (r->error() != QNetworkReply::NoError) {
+                const QString why = http == 401 || http == 403 ? QStringLiteral("the API key was not accepted")
+                                  : http ? QStringLiteral("it answered with HTTP %1").arg(http)
+                                         : r->errorString();
+                setProviderStatus(id, false, {}, why);
+                return;
+            }
+            QStringList ids;
+            const QJsonArray data = QJsonDocument::fromJson(r->readAll()).object()["data"].toArray();
+            for (const QJsonValue &v : data)
+                ids << v.toObject()["id"].toString();
+            setProviderStatus(id, true, ids, {});
+        });
+    }
 
     for (const McpTool &tool : commands::allTools())
         probeTool(tool.name);
@@ -656,32 +833,66 @@ void LaunchPage::toolLocationChanged(const QString &name) {
     probeTool(name);
 }
 
-void LaunchPage::setServerStatus(bool up, const QStringList &models) {
-    QString where = QStringLiteral("%1:%2").arg(commands::serverHost()).arg(commands::serverPort());
+void LaunchPage::setProviderStatus(const QString &providerId, bool up, const QStringList &models,
+                                   const QString &error) {
+    const bool was = m_up.value(providerId);
+    const bool known = m_up.contains(providerId);
+    m_up[providerId] = up;
+    m_problem[providerId] = error;
     if (up) {
+        m_served[providerId] = models;
+        const ProviderConfig p = currentProvider();
+        // down→up: a local server's models go into the list (a cloud service's
+        // can be many: Settings > Get models picks the ones to show).
+        if (p.id == providerId && (!was || !known) && (commands::isLocal(p) || p.models.isEmpty())) {
+            const QSignalBlocker block(m_model);
+            const QString typed = m_model->currentText().trimmed();
+            for (const QString &id : models)
+                if (m_model->findData(id) < 0)
+                    m_model->addItem(id, id);
+            if (commands::isLocal(p) && !models.isEmpty() && !models.contains(typed))
+                showModel(models.first());
+        }
+    }
+    if (providerId == currentProvider().id)
+        showProviderStatus();
+    if (was != up || !known)
+        updateSetupNote();
+}
+
+void LaunchPage::showProviderStatus() {
+    const ProviderConfig p = currentProvider();
+    if (p.isClaudeCode()) {
+        const QString path = commands::findClaude();
+        m_providerStatus->setText(path.isEmpty() ? QStringLiteral("%1 claude command not found").arg(kRedDot)
+                                                 : QStringLiteral("%1 claude command found").arg(kGreenDot));
+        m_providerStatus->setToolTip(path);   // the path can be long (e.g. inside a VS Code extension)
+        m_serverButton->hide();
+        return;
+    }
+    const bool local = commands::isLocal(p);
+    const QString where = local ? QStringLiteral("%1:%2").arg(commands::serverHost(p)).arg(commands::serverPort(p))
+                                : commands::serverHost(p);
+    const QStringList models = m_served.value(p.id);
+    if (!m_up.contains(p.id)) {
+        m_providerStatus->setText(QStringLiteral("<span style='color:%1'>●</span> checking %2…")
+                                      .arg(style::subtleColor(), where));
+    } else if (m_up.value(p.id)) {
         // Some servers serve one model, others list everything they have.
         const QString serving = models.size() <= 2 ? models.join(", ") : QStringLiteral("%1 models").arg(models.size());
-        m_serverStatus->setText(QStringLiteral("%1 running on %2 — %3").arg(kGreenDot, where, serving));
-        m_serverStatus->setToolTip(models.join('\n'));
-        m_serverButton->setText("Server log");
-        if (!m_serverUp) {   // down→up: offer what is actually served
-            for (const QString &id : models)
-                if (m_model->findText(id) < 0)
-                    m_model->addItem(id);
-            if (!models.isEmpty() && !models.contains(m_model->currentText().trimmed()))
-                m_model->setCurrentText(models.first());
-        }
+        m_providerStatus->setText(local ? QStringLiteral("%1 running on %2 — %3").arg(kGreenDot, where, serving)
+                                        : QStringLiteral("%1 connected to %2 · %3").arg(kGreenDot, where, serving));
+    } else if (local) {
+        m_providerStatus->setText(QStringLiteral("%1 not running on %2").arg(kRedDot, where));
     } else {
-        m_serverStatus->setText(QStringLiteral("%1 not running on %2").arg(kRedDot, where));
-        m_serverStatus->setToolTip(QString());
-        m_serverButton->setText("Start server");
+        m_providerStatus->setText(QStringLiteral("%1 can’t reach %2: %3")
+                                      .arg(kRedDot, where, m_problem.value(p.id).toHtmlEscaped()));
     }
-    const bool changed = m_serverUp != up;
-    m_serverUp = up;
-    // With no start command in the settings there is nothing to start from here.
-    m_serverButton->setVisible(up || !settings::current().startCommand.trimmed().isEmpty());
-    if (changed)
-        updateSetupNote();
+    m_providerStatus->setToolTip(models.join('\n'));
+    const bool up = m_up.value(p.id);
+    m_serverButton->setText(up ? "Server log" : "Start server");
+    // Nothing to start for a service elsewhere, or without a start command.
+    m_serverButton->setVisible(local && (up || !p.startCommand.trimmed().isEmpty()));
 }
 
 void LaunchPage::setToolStatus(const QString &name, bool up) {

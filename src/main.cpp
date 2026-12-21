@@ -1,5 +1,6 @@
 #include <QApplication>
 #include <QSocketNotifier>
+#include <QTimer>
 #include "MainWindow.h"
 #include "Settings.h"
 #include "Style.h"
@@ -40,15 +41,18 @@ static void quitOnSignals(QApplication &) {}
 
 int main(int argc, char *argv[]) {
     QApplication app(argc, argv);
-    QCoreApplication::setOrganizationName("AI Console");   // QSettings location
-    QCoreApplication::setApplicationName("AI Console");
+    paths::setIdentity();                     // where QSettings and the data folder are (Paths.h)
+    QGuiApplication::setApplicationDisplayName("AI Console");
     QCoreApplication::setApplicationVersion(AI_CONSOLE_VERSION);
+    paths::migrateOldData();                  // before anything reads the settings
 
     style::apply(app);
     quitOnSignals(app);
 
     MainWindow window;
     window.show();
+    if (!settings::current().setupDone)       // the first start: choose providers, fetch what is needed
+        QTimer::singleShot(0, &window, &MainWindow::runSetup);
 
     return app.exec();
 }

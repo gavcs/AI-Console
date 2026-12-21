@@ -1,4 +1,5 @@
 #pragma once
+#include "Paths.h"
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -50,7 +51,7 @@ inline QString rootDir() {
     const QByteArray override = qgetenv("AI_CONSOLE_HISTORY_DIR");   // for tests
     const QString dir = !override.isEmpty()
                             ? QString::fromLocal8Bit(override)
-                            : QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + "/history";
+                            : paths::dataDir() + "/history";
     QDir().mkpath(dir);
     return dir;
 }
@@ -63,7 +64,12 @@ inline QJsonObject configToJson(const LaunchConfig &c) {
     QJsonArray tools;
     for (const ToolChoice &t : c.tools)
         tools.append(QJsonObject{{"name", t.name}, {"location", t.location}});
+    QJsonArray workers;
+    for (const WorkerChoice &w : c.workers)
+        workers.append(QJsonObject{{"provider", w.provider}, {"model", w.model}});
     return {{"backend", c.backend == LaunchConfig::Backend::ClaudeCode ? "claude" : "local"},
+            {"provider", c.provider},
+            {"workers", workers},
             {"model", c.model},
             {"claudeModel", c.claudeModel},
             {"effort", c.effort},
@@ -75,6 +81,7 @@ inline LaunchConfig configFromJson(const QJsonObject &o, bool chat) {
     LaunchConfig c;
     c.backend     = o["backend"].toString() == "claude" ? LaunchConfig::Backend::ClaudeCode
                                                         : LaunchConfig::Backend::LocalModel;
+    c.provider    = o["provider"].toString();   // absent in sessions saved before providers: resolved when used
     c.model       = o["model"].toString();
     c.claudeModel = o["claudeModel"].toString();
     c.effort      = effort::clamp(o["effort"].toString(), c.backend);
@@ -82,6 +89,8 @@ inline LaunchConfig configFromJson(const QJsonObject &o, bool chat) {
     c.mode        = chat ? LaunchConfig::PromptMode::Chat : LaunchConfig::PromptMode::Script;
     for (const QJsonValue &v : o["tools"].toArray())
         c.tools.append({v.toObject()["name"].toString(), v.toObject()["location"].toString()});
+    for (const QJsonValue &v : o["workers"].toArray())
+        c.workers.append({v.toObject()["provider"].toString(), v.toObject()["model"].toString()});
     return c;
 }
 
@@ -93,8 +102,9 @@ inline bool sameSettings(const LaunchConfig &a, const LaunchConfig &b) {
     return x == y;
 }
 
-// Same backend and tools, whatever the model and the effort? Then a running
-// agent can be handed the change; otherwise another one has to be started.
+// Same provider, tools and workers, whatever the model and the effort? Then a
+// running agent can be handed the change; otherwise another one has to be
+// started (it takes the conversation over).
 inline bool sameBackendAndTools(const LaunchConfig &a, const LaunchConfig &b) {
     QJsonObject x = configToJson(a), y = configToJson(b);
     for (const char *key : {"scriptPath", "model", "claudeModel", "effort"}) {

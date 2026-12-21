@@ -12,6 +12,7 @@
 //   AI_CONSOLE_SERVER_PORT   port of tests/fake_model.py (instead of the model server)
 //   AI_CONSOLE_CLAUDE        tests/fake_claude.py (instead of the claude CLI)
 //   AI_CONSOLE_HISTORY_DIR   where the sessions are saved (a temp folder)
+//   AI_CONSOLE_DATA_DIR      the app's data folder (a temp folder)
 //   AI_CONSOLE_PYTHON_DIR    the project's python/ folder
 // and settings go to a separate "AI Console Test" organisation.
 //
@@ -29,6 +30,8 @@
 #include "ProcessPage.h"
 #include "SettingsDialog.h"
 #include "Style.h"
+#include "ProvidersPanel.h"
+#include "SetupDialog.h"
 
 #include <QApplication>
 #include <QComboBox>
@@ -40,6 +43,11 @@
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QRadioButton>
+#include <QCheckBox>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <algorithm>
 #include <QSettings>
 #include <QSlider>
 #include <QStackedWidget>
@@ -124,6 +132,12 @@ static int notes(ChatPage *chat, const QString &text) {
     return n;
 }
 
+// Choose a provider on the start page, as a click on it would.
+static void pickProvider(LaunchPage *launch, const QString &id) {
+    auto *box = launch->findChild<QComboBox *>("providerPicker");
+    box->setCurrentIndex(box->findData(id));
+}
+
 // Choose an entry of the chat page's model picker, as a click on it would.
 static bool pickModel(ChatPage *chat, const QString &backend, const QString &model) {
     auto *box = chat->findChild<QComboBox *>("chatModel");
@@ -162,6 +176,8 @@ static bool listening(int port) {
 
 // ---- closing the app: nothing it started is left behind -----------------------
 
+static ProviderConfig &localProvider();
+
 static void checkShutdown() {
     fprintf(stderr, "closing the window\n");
     const QList<ServerConfig> before = commands::servers();
@@ -180,7 +196,7 @@ static void checkShutdown() {
     QProcess already;
     already.start("python3", {"-m", "http.server", QString::number(keptPort), "--bind", "127.0.0.1"});
     // A "model server" that is a shell with a worker of its own: stopping the shell must stop the worker.
-    settings::current().startCommand =
+    localProvider().startCommand =
         QStringLiteral("sh -c \"python3 -m http.server %1 --bind 127.0.0.1 & wait\"").arg(workerPort);
     check(waitFor([&] { return listening(keptPort); }, 8000), "a service is already running before the app starts");
     {
@@ -192,6 +208,7 @@ static void checkShutdown() {
         for (ProcessPage *page : window.findChildren<ProcessPage *>())      // the page of "kept" was only shown idle
             if (page->output().contains("already answers"))
                 byText<QPushButton>(page, "Run again")->click();
+        pickProvider(launch, "local");
         emit launch->serverPageRequested(launch->config(), false);
         check(waitFor([&] { return listening(servicePort); }, 15000), "the service is started from the app");
         check(waitFor([&] { return listening(workerPort); }, 15000), "the model server is started, and starts its worker");
@@ -218,22 +235,41 @@ static void checkShutdown() {
 
 // ---- settings: no window needed ---------------------------------------------
 
+// The "local" API provider of the settings in use (the defaults have one).
+static ProviderConfig &localProvider() {
+    for (ProviderConfig &p : settings::current().providers)
+        if (p.id == "local")
+            return p;
+    settings::current().providers.append(settings::fromPreset("vllm-mlx", "local"));
+    return settings::current().providers.last();
+}
+
+static QJsonObject readJson(const QString &path) {
+    QFile f(path);
+    return f.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(f.readAll()).object() : QJsonObject();
+}
+
 static void checkSettings() {
     fprintf(stderr, "settings\n");
     const AppSettings saved = settings::current();
     const AppSettings d = settings::defaults();
-    check(d.provider == "vllm-mlx" && d.baseUrl == "http://127.0.0.1:8000/v1" && d.python == "python3" &&
-              d.startCommand.startsWith("vllm-mlx serve {model}") && d.models == QStringList{"mlx-community/Qwen3.5-9B-MLX-4bit"},
-          "with nothing saved, the settings are what the app always used");
+    check(d.providers.size() == 2 && d.providers[0].isClaudeCode() && d.providers[1].id == "local" &&
+              d.providers[1].preset == "vllm-mlx" && d.providers[1].baseUrl == "http://127.0.0.1:8000/v1" &&
+              d.providers[1].startCommand.startsWith("vllm-mlx serve {model}") &&
+              d.providers[1].models == QStringList{"mlx-community/Qwen3.5-9B-MLX-4bit"} && d.python == "python3" &&
+              !d.setupDone,
+          "with nothing saved: Claude Code and a local server, and the setup window still to come");
 
     LaunchConfig c;
+    c.provider = "local";
     c.model = "org/some model";                  // a space must not split the argument
-    settings::current().startCommand = settings::provider("llama.cpp").startCommand;
+    localProvider().startCommand = settings::preset("llama.cpp").startCommand;
     const Command llama = commands::serverCommand(c);
     check(llama.program == "llama-server" &&
-              llama.args == QStringList({"-hf", "org/some model", "--jinja", "--port", QString::number(commands::serverPort())}),
+              llama.args == QStringList({"-hf", "org/some model", "--jinja", "--port",
+                                         QString::number(commands::serverPort(localProvider()))}),
           "start command: {model} and {port} filled in, one argument each");
-    settings::current().startCommand.clear();
+    localProvider().startCommand.clear();
     check(!commands::serverCommand(c).isValid(), "no start command: nothing to start");
     settings::current().python = "/opt/venv/bin/python";
     check(commands::agentChatCommand("x.json").program == "/opt/venv/bin/python" &&
@@ -241,18 +277,184 @@ static void checkSettings() {
           "the chosen Python runs the agent and scripts");
     settings::current() = saved;
 
-    // The dialog: choosing a provider fills in its address and command.
+    // Install folders are added to the PATH before the system ones, never
+    // ahead of a virtual environment (or CI's Python) that is already on it.
+    const QStringList finder = commands::withInstallDirs({"/usr/bin", "/bin", "/usr/sbin", "/sbin"}, "/h");
+    const QStringList venv = commands::withInstallDirs({"/v/bin", "/opt/homebrew/bin", "/usr/bin", "/bin"}, "/h");
+    check(finder == QStringList({"/h/.local/bin", "/usr/local/bin", "/opt/homebrew/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"}) &&
+              venv == QStringList({"/v/bin", "/opt/homebrew/bin", "/h/.local/bin", "/usr/local/bin", "/usr/bin", "/bin"}) &&
+              commands::withInstallDirs({"/v/bin"}, "/h").first() == "/v/bin",
+          "PATH: install folders go before the system ones, after a virtual environment");
+    check(commands::withInstallDirs({"/v/bin", "/usr/bin"}, "/h", "/App/runtime/bin") ==
+              QStringList({"/v/bin", "/App/runtime/bin", "/h/.local/bin", "/usr/local/bin", "/opt/homebrew/bin", "/usr/bin"}),
+          "PATH: the packaged app's Python comes before the install folders");
+    settings::current().python = "python3";
+    const QString bundled = commands::bundledPythonBin();   // set when the driver runs inside a built app
+    check(commands::pythonProgram() == (bundled.isEmpty() ? QStringLiteral("python3") : bundled + "/python3"),
+          bundled.isEmpty() ? "a development build uses the python3 on the PATH"
+                            : "the packaged app uses the Python it carries");
+    settings::current() = saved;
+
+    // Sessions saved before there were providers still find theirs.
+    LaunchConfig old;
+    old.backend = LaunchConfig::Backend::LocalModel;
+    check(commands::resolved(old).provider == "local", "an older local-model session uses the first API provider");
+    old.backend = LaunchConfig::Backend::ClaudeCode;
+    check(commands::resolved(old).provider == "claude-code", "an older Claude Code session uses Claude Code");
+
+    // settings.json from before providers: one model server becomes the "local" provider.
+    {
+        QFile f(settings::path());
+        f.open(QIODevice::WriteOnly | QIODevice::Truncate);
+        f.write(R"({"provider": "ollama", "baseUrl": "http://127.0.0.1:11434/v1", "startCommand": "ollama serve",
+                    "models": ["qwen3:8b"], "apiKey": "k1", "python": "/x/python", "theme": "rose"})");
+        f.close();
+        const AppSettings migrated = settings::load();
+        QFile::remove(settings::path());
+        check(migrated.providers.size() == 2 && migrated.providers[0].isClaudeCode() &&
+                  migrated.providers[1].id == "local" && migrated.providers[1].preset == "ollama" &&
+                  migrated.providers[1].apiKey == "k1" && migrated.providers[1].models == QStringList{"qwen3:8b"} &&
+                  migrated.python == "/x/python" && migrated.theme == "rose" && migrated.setupDone,
+              "settings from an earlier version: its server becomes a provider, nothing is asked again");
+    }
+
+    // Workers: the session gets the delegate MCP server, with the workers' keys in a file only you can read.
+    {
+        AppSettings withCloud = settings::current();
+        ProviderConfig cloud = settings::fromPreset("openai", "openai");
+        cloud.apiKey = "sk-worker";
+        withCloud.providers.append(cloud);
+        settings::current() = withCloud;
+        LaunchConfig w;
+        w.provider = "claude-code";
+        w.backend  = LaunchConfig::Backend::ClaudeCode;
+        w.workers  = {{"openai", "gpt-x"}, {"local", "test-model"}};
+        const QJsonObject cfg = readJson(commands::writeSessionConfig(w));
+        const QJsonArray servers = cfg["mcp_servers"].toArray();
+        const QJsonObject delegate = servers.isEmpty() ? QJsonObject() : servers.last().toObject();
+        const QString path = delegate["args"].toArray().last().toString();
+        const QJsonObject dcfg = readJson(path);
+        const QJsonArray workers = dcfg["workers"].toArray();
+        check(delegate["name"] == "delegate" && delegate["args"].toArray().first().toString().endsWith("mcp_delegate.py") &&
+                  workers.size() == 2 && workers[0].toObject()["api_key"] == "sk-worker" &&
+                  workers[0].toObject()["base_url"] == "https://api.openai.com/v1" &&
+                  workers[1].toObject()["model"] == "test-model" &&
+                  QFile::permissions(path) == (QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ReadUser |
+                                               QFileDevice::WriteUser),
+              "workers: the delegate MCP server is added, with each worker's address and key (file readable by you only)");
+        check(!QJsonDocument(cfg).toJson().contains("sk-worker"), "...and the session config itself has no worker key");
+        settings::current() = saved;
+    }
+
+    // The dialog: a provider added from a preset gets its address, command and a model.
     SettingsDialog dialog(d);
-    auto *provider = dialog.findChild<QComboBox *>();
-    const int ollama = provider->findData("ollama");
-    provider->setCurrentIndex(ollama);
-    emit provider->activated(ollama);
+    auto *panel = dialog.findChild<ProvidersPanel *>();
+    panel->addFromPreset("ollama");
     static_cast<QDialog &>(dialog).accept();
     const AppSettings picked = dialog.settings();
-    check(picked.provider == "ollama" && picked.baseUrl == "http://127.0.0.1:11434/v1" &&
-              picked.startCommand == "ollama serve" && picked.models == QStringList{"qwen3:8b"} && picked.python == "python3",
-          "Settings dialog: choosing Ollama fills in its address, command and a model");
-    check(provider->count() == settings::providers().size() && provider->count() >= 5, "several providers offered");
+    const ProviderConfig added = picked.providers.value(2);
+    check(picked.providers.size() == 3 && added.preset == "ollama" && added.id == "local-2" &&
+              added.baseUrl == "http://127.0.0.1:11434/v1" && added.startCommand == "ollama serve" &&
+              added.models == QStringList{"qwen3:8b"} && picked.python == "python3",
+          "Settings: a provider added from a preset (Ollama) gets its address, command and a model");
+    check(settings::presets().size() >= 7 && settings::preset("openai").cloud() && settings::preset("anthropic").cloud(),
+          "presets for cloud APIs and local servers");
+
+    // First start: the setup window. Pick OpenAI with a key, use this Python.
+    {
+        SetupDialog setup(d);
+        byText<QPushButton>(&setup, "Next")->click();
+        setup.findChild<QCheckBox *>("use-openai")->setChecked(true);
+        setup.findChild<QLineEdit *>("key-openai")->setText("sk-setup");
+        setup.findChild<QCheckBox *>("use-local")->setChecked(false);
+        byText<QPushButton>(&setup, "Next")->click();
+        if (auto *own = setup.findChild<QRadioButton *>("ownPython"); own && own->isVisible())
+            own->setChecked(true);
+        byText<QPushButton>(&setup, "Next")->click();
+        QPushButton *finish = byText<QPushButton>(&setup, "Start using");
+        if (finish)
+            finish->click();
+        const AppSettings r = setup.result();
+        const ProviderConfig *openai = nullptr;
+        for (const ProviderConfig &p : r.providers)
+            if (p.preset == "openai")
+                openai = &p;
+        check(finish && setup.result().setupDone && openai && openai->apiKey == "sk-setup" &&
+                  openai->baseUrl == "https://api.openai.com/v1" &&
+                  std::none_of(r.providers.cbegin(), r.providers.cend(), [](const ProviderConfig &p) { return p.id == "local"; }),
+              "setup window: the providers ticked, with their keys; the others left out");
+    }
+
+    // The look: a theme is shown as soon as it is picked, kept on OK, put back on Cancel.
+    const auto swatch = [](SettingsDialog &dlg, const char *id) -> QPushButton * {
+        for (QPushButton *b : dlg.findChildren<QPushButton *>("themeSwatch"))
+            if (b->property("themeId").toString() == QLatin1String(id))
+                return b;
+        return nullptr;
+    };
+    check(style::themes().size() >= 5 && QString(style::theme("no such theme").id) == style::themes().first().id,
+          "several themes; an unknown one falls back to the first");
+    const QString before = QString::fromLatin1(style::colors().accent);
+    {
+        SettingsDialog look(d);
+        swatch(look, "forest")->click();
+        auto *mode = look.findChild<QComboBox *>("appearance");
+        mode->setCurrentIndex(mode->findData("dark"));
+        check(style::isDark() && QString(style::colors().accent) == style::theme("forest").dark.accent &&
+                  qApp->styleSheet().contains(style::theme("forest").dark.accent),
+              "a theme picked in Settings is shown at once, in the light or dark chosen");
+        static_cast<QDialog &>(look).reject();
+        check(QString(style::colors().accent) == before, "Cancel puts the saved theme back");
+    }
+    {
+        SettingsDialog look(d);
+        swatch(look, "rose")->click();
+        auto *mode = look.findChild<QComboBox *>("appearance");
+        mode->setCurrentIndex(mode->findData("light"));
+        static_cast<QDialog &>(look).accept();
+        check(look.settings().theme == "rose" && look.settings().appearance == "light", "OK keeps the theme picked");
+        style::showSaved();
+    }
+    check(QString(style::colors().accent) == before, "the saved theme is shown again");
+    // Data from earlier builds moves to the new data folder, without overwriting anything there.
+    {
+        const QString t = QDir::tempPath() + "/ai_console_migrate_" + QString::number(QCoreApplication::applicationPid());
+        QDir(t).removeRecursively();
+        const QString oldParent = t + "/AI Console", old = oldParent + "/AI Console", now = t + "/new";
+        const auto write = [](const QString &file, const QByteArray &text) {
+            QDir().mkpath(QFileInfo(file).absolutePath());
+            QFile f(file);
+            return f.open(QIODevice::WriteOnly) && f.write(text) == text.size();
+        };
+        const auto read = [](const QString &file) {
+            QFile f(file);
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+        };
+        write(old + "/settings.json", "old settings");
+        write(old + "/history/abc/meta.json", "a session");
+        write(now + "/mcp_servers.json", "already there");
+        write(old + "/mcp_servers.json", "older servers");
+        paths::moveFolder(old, now, oldParent);
+        check(read(now + "/settings.json") == "old settings" && read(now + "/history/abc/meta.json") == "a session" &&
+                  read(now + "/mcp_servers.json") == "already there" && read(old + "/mcp_servers.json") == "older servers",
+              "old data moves to the new folder; what is already there is kept, the old copy left in place");
+        QFile::remove(old + "/mcp_servers.json");
+        paths::moveFolder(old, now, oldParent);
+        check(!QFileInfo::exists(oldParent), "the old folder goes once it is empty");
+
+        QSettings before(t + "/before.ini", QSettings::IniFormat), after(t + "/after.ini", QSettings::IniFormat);
+        before.setValue("window/geometry", "here");
+        before.setValue("tool/files/enabled", true);
+        paths::moveSettings(before, after);
+        check(after.value("window/geometry").toString() == "here" && after.value("tool/files/enabled").toBool() &&
+                  before.allKeys().isEmpty(),
+              "the start page's choices and the window size come along");
+        QDir(t).removeRecursively();
+    }
+    const QPixmap mark = style::logo(64, style::theme("indigo").light);
+    check(!mark.isNull() && mark.toImage().pixelColor(32, 32).alpha() == 255 &&
+              mark.toImage().pixelColor(0, 0).alpha() == 0,
+          "the :3 logo is drawn on a rounded tile");
 }
 
 int main(int argc, char **argv) {
@@ -270,8 +472,8 @@ int main(int argc, char **argv) {
     QTimer::singleShot(170000, [] { fprintf(stderr, "session_driver: timed out\n"); _exit(3); });
 
     // Choices an earlier run left behind would change what this one starts with.
-    for (const char *key : {"effort", "claudeModel"})
-        QSettings().remove(key);
+    for (const char *key : {"effort", "claudeModel", "backend", "model", "provider", "workers"})
+        QSettings().remove(key);                  // "model" is also a group: model/<provider>
 
     checkSettings();
     checkShutdown();
@@ -287,7 +489,7 @@ int main(int argc, char **argv) {
         shot(window, "1-start");
 
         fprintf(stderr, "new chat, local model\n");
-        byText<QRadioButton>(launch, "Local model")->click();
+        pickProvider(launch, "local");
         byText<QRadioButton>(launch, "Chat")->click();
         check(!byText<QPushButton>(launch, "Continue")->isVisibleTo(launch), "no Continue button before a chat is open");
         startButton(launch)->click();
@@ -306,7 +508,7 @@ int main(int argc, char **argv) {
         cont->click();
         check(pages->currentWidget() == chat && speakers(chat) == 2, "Continue with nothing changed returns to the same chat");
         byText<QPushButton>(chat, "← Back")->click();
-        byText<QRadioButton>(launch, "Claude Code")->click();
+        pickProvider(launch, "claude-code");
         cont->click();
         check(pages->currentWidget() == chat, "chat page shown again");
         check(speakers(chat) == 2, "earlier turn shown again after the restart");
@@ -317,7 +519,7 @@ int main(int argc, char **argv) {
 
         fprintf(stderr, "another Claude model, from the chat page\n");
         auto *input = chat->findChild<QPlainTextEdit *>("chatInput");
-        check(pickModel(chat, "claude", "claude-opus-5-5"), "Claude models are listed by name and number");
+        check(pickModel(chat, "claude-code", "claude-opus-5-5"), "Claude models are listed by name and number");
         check(waitFor([&] { return input->isEnabled(); }) && header(chat).contains("Claude Opus 5.5") &&
                   notes(chat, "Changed — now answering: Claude Opus 5.5") == 1 && speakers(chat) == 4,
               "the model changes in the running chat, with the conversation as it was");

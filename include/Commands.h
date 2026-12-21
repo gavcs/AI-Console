@@ -14,6 +14,7 @@
 #include <QStringList>
 #include <QUrl>
 #include "LaunchConfig.h"
+#include "Runtime.h"
 #include "Settings.h"
 
 // ---------------------------------------------------------------------------
@@ -63,32 +64,68 @@ struct McpTool {
 
 namespace commands {
 
-// ---- model server ---------------------------------------------------------
-// Where the OpenAI-compatible API is (Settings > Address).
-inline QUrl serverUrl() {
-    const int testPort = qEnvironmentVariableIntValue("AI_CONSOLE_SERVER_PORT");   // tests: a fake server
-    if (testPort > 0)
-        return QUrl(QStringLiteral("http://127.0.0.1:%1/v1").arg(testPort));
-    return QUrl(settings::current().baseUrl);
+// ---- providers --------------------------------------------------------------
+// The provider a session uses: the one it names, or (for a session saved
+// before there were several) Claude Code or the first API provider.
+inline ProviderConfig providerFor(const LaunchConfig &c) {
+    if (const ProviderConfig *p = settings::findProvider(c.provider))
+        return *p;
+    if (c.backend == LaunchConfig::Backend::ClaudeCode) {
+        for (const ProviderConfig &p : settings::current().providers)
+            if (p.isClaudeCode())
+                return p;
+        return settings::claudeCodeProvider();
+    }
+    if (const ProviderConfig *p = settings::firstApiProvider())
+        return *p;
+    return settings::fromPreset(QStringLiteral("vllm-mlx"), QStringLiteral("local"));
 }
-inline QString serverHost() { return serverUrl().host(); }
-inline int     serverPort() { return serverUrl().port(serverUrl().scheme() == QLatin1String("https") ? 443 : 80); }
-inline QString serverBaseUrl() {
-    QString url = serverUrl().toString();
+
+// `c` with its provider filled in and its backend matching that provider's kind.
+inline LaunchConfig resolved(LaunchConfig c) {
+    const ProviderConfig p = providerFor(c);
+    c.provider = p.id;
+    c.backend  = p.isClaudeCode() ? LaunchConfig::Backend::ClaudeCode : LaunchConfig::Backend::LocalModel;
+    return c;
+}
+
+// Where a provider's OpenAI-compatible API is.
+inline QUrl serverUrl(const ProviderConfig &p) {
+    // Tests: a fake server stands in for the model servers on this Mac (not for cloud services).
+    const int testPort = qEnvironmentVariableIntValue("AI_CONSOLE_SERVER_PORT");
+    const QString host = QUrl(p.baseUrl).host();
+    if (testPort > 0 && p.isApi() &&
+        (host == QLatin1String("localhost") || host == QLatin1String("::1") || host.startsWith(QLatin1String("127."))))
+        return QUrl(QStringLiteral("http://127.0.0.1:%1/v1").arg(testPort));
+    return QUrl(p.baseUrl);
+}
+inline QString serverHost(const ProviderConfig &p) { return serverUrl(p).host(); }
+inline int     serverPort(const ProviderConfig &p) {
+    return serverUrl(p).port(serverUrl(p).scheme() == QLatin1String("https") ? 443 : 80);
+}
+inline QString serverBaseUrl(const ProviderConfig &p) {
+    QString url = serverUrl(p).toString();
     while (url.endsWith('/'))
         url.chop(1);
     return url;
 }
+// On this Mac (where "Start server" makes sense), not a service elsewhere.
+inline bool isLocal(const ProviderConfig &p) {
+    const QString host = serverHost(p);
+    return host == QLatin1String("localhost") || host == QLatin1String("::1") || host.startsWith(QLatin1String("127."));
+}
 
 // ---- paths ----------------------------------------------------------------
-// The project's python/ directory (agent.py, gen_script.py). The binary lives
-// in <project>/bin (make) or <project>/build (cmake); look upward from there.
+// The project's python/ directory (agent.py, gen_script.py). In the packaged
+// app it is AI Console.app/Contents/Resources/python (see packaging/); a
+// development build lives in <project>/bin (make) or <project>/build (cmake),
+// so look upward from there.
 inline QString pythonDir() {
     const QByteArray override = qgetenv("AI_CONSOLE_PYTHON_DIR");   // for tests / unusual layouts
     if (!override.isEmpty())
         return QString::fromLocal8Bit(override);
     const QDir app(QCoreApplication::applicationDirPath());
-    for (const char *rel : {"../python", "../../python", "python"}) {
+    for (const char *rel : {"../Resources/python", "../python", "../../python", "python"}) {
         const QString p = QDir::cleanPath(app.filePath(QString::fromLatin1(rel)));
         if (QFile::exists(p + "/agent.py"))
             return p;
@@ -105,38 +142,75 @@ inline QString scriptsDir() {
     return chosen.isEmpty() ? defaultScriptsDir() : chosen;
 }
 
-// The interpreter for python/*.py and for scripts (Settings > Python).
+// The app's own Python, with mcp and httpx installed: carried inside the app
+// (Contents/Resources/runtime, an offline build), or fetched into the data
+// folder on first run (Runtime.h; see packaging/make_app.sh). Empty when there
+// is neither, e.g. in a development build, which uses the python3 on the PATH.
+inline QString bundledPythonBin() {
+    const QString bin = QDir::cleanPath(QCoreApplication::applicationDirPath() + "/../Resources/runtime/bin");
+    if (QFileInfo(bin + "/python3").isExecutable())
+        return bin;
+    return runtime::pythonBin();
+}
+
+// The interpreter for python/*.py and for scripts (Settings > Python). Left at
+// "python3" (the default), the packaged app uses the Python it carries.
 inline QString pythonProgram() {
     const QString chosen = settings::current().python;
-    return chosen.isEmpty() ? QStringLiteral("python3") : chosen;
+    if (chosen.isEmpty() || chosen == QLatin1String("python3")) {
+        const QString bundled = bundledPythonBin();
+        return bundled.isEmpty() ? QStringLiteral("python3") : bundled + "/python3";
+    }
+    return chosen;
 }
 
 // The chat and a script run each have their own config file, so that starting
 // one never changes what the other (possibly still running) was started with.
 inline QString sessionConfigPath(bool chat = true) {
-    const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
-    QDir().mkpath(dir);
-    return dir + (chat ? "/session.json" : "/script_session.json");
+    return paths::dataDir() + (chat ? "/session.json" : "/script_session.json");
 }
 
 // ---- environment ----------------------------------------------------------
 // What every child process gets. An app started from Finder only has
 // /usr/bin:/bin:/usr/sbin:/sbin on its PATH, not what your shell profile adds,
-// so the usual install locations are added when they are missing. A folder
-// that is already on the PATH keeps its place: started from a terminal (or
-// with a virtual environment active), the app finds the same programs your
-// shell does. python/ goes on PYTHONPATH so that scripts can
+// so the usual install locations are added when they are missing. They go just
+// before the system folders, so that Homebrew's python3 wins over
+// /usr/bin/python3, but after everything else: started from a terminal (or
+// with a virtual environment active, or on CI), the app finds the same
+// programs your shell does, and a python3 in /usr/local/bin never shadows the
+// one you chose. The packaged app's own Python goes first among them, so that
+// "python3" in an MCP server's command (the presets use it) is the one that has
+// mcp installed. python/ goes on PYTHONPATH so that scripts can
 // `from agent import Agent`.
-inline QProcessEnvironment environment() {
-    auto env = QProcessEnvironment::systemEnvironment();
-    const QStringList path = env.value(QStringLiteral("PATH")).split(':', Qt::SkipEmptyParts);
+inline QStringList withInstallDirs(QStringList path, const QString &home, const QString &bundledBin = QString()) {
     QStringList missing;
-    for (const QString &dir : {QDir::homePath() + QStringLiteral("/.local/bin"),
+    if (!bundledBin.isEmpty() && !path.contains(bundledBin))
+        missing << bundledBin;
+    for (const QString &dir : {home + QStringLiteral("/.local/bin"),
                                QStringLiteral("/usr/local/bin"),
                                QStringLiteral("/opt/homebrew/bin")})
         if (!path.contains(dir))
             missing << dir;
-    env.insert(QStringLiteral("PATH"), (missing + path).join(':'));
+    qsizetype at = path.size();
+    for (const QString &sys : {QStringLiteral("/usr/bin"), QStringLiteral("/bin"),
+                               QStringLiteral("/usr/sbin"), QStringLiteral("/sbin")}) {
+        const qsizetype i = path.indexOf(sys);
+        if (i >= 0 && i < at)
+            at = i;
+    }
+    for (qsizetype i = 0; i < missing.size(); ++i)
+        path.insert(at + i, missing[i]);
+    return path;
+}
+
+inline QProcessEnvironment environment() {
+    auto env = QProcessEnvironment::systemEnvironment();
+    const QString bundled = bundledPythonBin();
+    const QStringList path = withInstallDirs(env.value(QStringLiteral("PATH")).split(':', Qt::SkipEmptyParts),
+                                             QDir::homePath(), bundled);
+    env.insert(QStringLiteral("PATH"), path.join(':'));
+    if (!bundled.isEmpty())     // the app is signed as a whole: never write __pycache__ into it
+        env.insert(QStringLiteral("PYTHONDONTWRITEBYTECODE"), QStringLiteral("1"));
     const QString pp = env.value(QStringLiteral("PYTHONPATH"));
     env.insert(QStringLiteral("PYTHONPATH"), pp.isEmpty() ? pythonDir() : pythonDir() + ':' + pp);
     env.insert(QStringLiteral("PYTHONUNBUFFERED"), QStringLiteral("1"));
@@ -156,8 +230,9 @@ inline QString resolveProgram(const QString &program, const QProcessEnvironment 
 inline QProcessEnvironment sessionEnvironment(const QString &configPath, const LaunchConfig &c) {
     auto env = environment();
     env.insert(QStringLiteral("AI_CONSOLE_CONFIG"), configPath);
-    env.insert(QStringLiteral("OPENAI_BASE_URL"),   serverBaseUrl());
-    const QString key = settings::current().apiKey;
+    const ProviderConfig p = providerFor(c);
+    env.insert(QStringLiteral("OPENAI_BASE_URL"),   serverBaseUrl(p));
+    const QString key = p.isApi() ? p.apiKey : QString();
     env.insert(QStringLiteral("OPENAI_API_KEY"),    key.isEmpty() ? QStringLiteral("not-needed") : key);
     env.insert(QStringLiteral("MODEL"),             c.model);
     if (!settings::current().claude.isEmpty())     // python/claude_agent.py's own search honours this
@@ -166,21 +241,22 @@ inline QProcessEnvironment sessionEnvironment(const QString &configPath, const L
 }
 
 // ---- the model server -----------------------------------------------------
-// What "Start server" runs: the start command from the settings, with {model},
-// {port} and {host} filled in. Invalid (nothing to run) if the settings have no
-// start command, i.e. the server is started somewhere else.
+// What "Start server" runs: the provider's start command, with {model},
+// {port} and {host} filled in. Invalid (nothing to run) if it has no start
+// command, i.e. the server is started somewhere else (or is a cloud service).
 //
 // The command is run as you, never with sudo: nobody can answer a password
 // prompt from here. If a server only works with sudo in a terminal, its files
 // are probably owned by root (see Troubleshooting in the README).
 inline Command serverCommand(const LaunchConfig &c) {
-    QStringList parts = QProcess::splitCommand(settings::current().startCommand);
+    const ProviderConfig p = providerFor(c);
+    QStringList parts = p.isApi() ? QProcess::splitCommand(p.startCommand) : QStringList();
     if (parts.isEmpty())
         return {};
     for (QString &part : parts) {   // after splitting, so a model id with a space stays one argument
         part.replace(QLatin1String("{model}"), c.model);
-        part.replace(QLatin1String("{port}"), QString::number(serverPort()));
-        part.replace(QLatin1String("{host}"), serverHost());
+        part.replace(QLatin1String("{port}"), QString::number(serverPort(p)));
+        part.replace(QLatin1String("{host}"), serverHost(p));
     }
     const QString program = parts.takeFirst();
     return {program, parts, {}};

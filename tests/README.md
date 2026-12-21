@@ -35,14 +35,27 @@ Requires the same toolchain as the app (Qt 6 via Homebrew, `clang++`) plus a
   Code, pick another Claude model and then the local model again in the chat's
   model picker, move the effort scale, stop a reply half-way, run a script,
   filter the session list, then create a second window (an app restart) and
-  reopen both sessions. It also checks the settings (the defaults, the provider
-  presets, how the server command is built from them) and, with throwaway
+  reopen both sessions. It also checks the settings (the default providers,
+  reading a settings.json from before providers, the presets, how the server
+  command is built), the delegate server added for workers, the setup window,
+  the Appearance tab, moving data from older builds, and, with throwaway
   services on free ports, that closing the window stops what the app started.
   Flags: `--script <file>`, `--shots <dir>`.
 - **`backend_checks.py`** — starts `agent.py` and `claude_agent.py` the way the
   app does (JSON lines on stdin/stdout) and checks stopping a reply, how
   reasoning is reported, changing the model and the effort level between
   messages, and what ends up in the saved conversation.
+- **`delegate_checks.py`** — drives `python/mcp_delegate.py` (the workers' MCP
+  server) over stdio against two fake model servers: listing workers,
+  delegating a task and reading its result, a slow job seen running and then
+  done, the job limit, cancelling, errors (unknown worker, unreachable worker),
+  and that no worker's API key ever shows up in a result or the log.
+- **`runtime_driver.cpp`**, **`runtime_checks.sh`** — the Python runtime the app
+  downloads on first run (`Runtime.h`), against a local web server: a good
+  install, reinstalling over one (through a redirect), a wrong checksum, a 404
+  or refused connection, a Python that can't import the packages, a broken
+  archive, cancelling, and that a failure leaves no files and the old install
+  in place.
 - **`fake_model.py`** — a stand-in for an OpenAI-compatible model server. It
   answers `/v1/models` and streams a reply to `/v1/chat/completions`, writing
   the request body (and its headers) to a capture file. A message containing
@@ -64,6 +77,7 @@ Requires the same toolchain as the app (Qt 6 via Homebrew, `clang++`) plus a
 | `AI_CONSOLE_SERVER_PORT` | Talk to a model server on this local port instead of the one in Settings. |
 | `AI_CONSOLE_CLAUDE` | The `claude` program to run. |
 | `AI_CONSOLE_HISTORY_DIR` | Where sessions are saved. |
+| `AI_CONSOLE_DATA_DIR` | The app's data folder (settings, MCP servers, working files); `run_tests.sh` points it at a temp folder. |
 
 ## Coverage
 
@@ -93,10 +107,17 @@ Requires the same toolchain as the app (Qt 6 via Homebrew, `clang++`) plus a
   private keys from the model); the walk-through; that Claude Code is handed
   the local model's turns and the local model is handed Claude's, tool call
   included; that a script run's output and exit code are saved.
-- **Settings**: defaults equal the app's original behaviour; provider presets
-  fill the dialog; `{model}` and `{port}` are substituted one argument each;
-  the chosen Python runs the agent and scripts; an API key is sent as a Bearer
-  token.
+- **Settings**: the defaults (Claude Code and a local server); an older
+  settings.json becomes providers; a provider added from a preset gets its
+  address, command and model; `{model}` and `{port}` are substituted one
+  argument each; the chosen Python runs the agent and scripts; an API key is
+  sent as a Bearer token; sessions saved before providers find theirs.
+- **Providers and workers**: the walk-through moves a chat between providers
+  (a local server, Claude Code) from both pages; with workers, the session gets
+  the delegate MCP server and the workers' keys go to a file only you can read,
+  never into the session config.
+- **First run**: the setup window keeps the providers ticked, with their keys;
+  the runtime download is checked as above.
 
 ## Extending
 

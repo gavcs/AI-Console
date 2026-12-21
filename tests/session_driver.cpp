@@ -241,6 +241,15 @@ static void checkSettings() {
           "the chosen Python runs the agent and scripts");
     settings::current() = saved;
 
+    // Install folders are added to the PATH before the system ones, never
+    // ahead of a virtual environment (or CI's Python) that is already on it.
+    const QStringList finder = commands::withInstallDirs({"/usr/bin", "/bin", "/usr/sbin", "/sbin"}, "/h");
+    const QStringList venv = commands::withInstallDirs({"/v/bin", "/opt/homebrew/bin", "/usr/bin", "/bin"}, "/h");
+    check(finder == QStringList({"/h/.local/bin", "/usr/local/bin", "/opt/homebrew/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"}) &&
+              venv == QStringList({"/v/bin", "/opt/homebrew/bin", "/h/.local/bin", "/usr/local/bin", "/usr/bin", "/bin"}) &&
+              commands::withInstallDirs({"/v/bin"}, "/h").first() == "/v/bin",
+          "PATH: install folders go before the system ones, after a virtual environment");
+
     // The dialog: choosing a provider fills in its address and command.
     SettingsDialog dialog(d);
     auto *provider = dialog.findChild<QComboBox *>();

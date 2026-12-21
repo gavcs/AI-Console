@@ -49,6 +49,22 @@ PY
 
 free_port() { "$PYTHON" -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()'; }
 
+# wait_port <port>: wait for the fake model server; say so (once) if it never answers.
+wait_port() {
+    for _ in $(seq 1 40); do
+        "$PYTHON" -c "import socket;socket.create_connection(('127.0.0.1',$1),0.2).close()" 2>/dev/null && return 0
+        sleep 0.1
+    done
+    echo "  (the fake model server on 127.0.0.1:$1 did not answer: $("$PYTHON" -c "
+import socket
+try: socket.create_connection(('127.0.0.1',$1),3).close(); print('it does now')
+except OSError as e: print(type(e).__name__, e)"))"
+    return 1
+}
+
+# show_log <file>: the end of a log, indented, so a failure on CI says why.
+show_log() { [ -s "$1" ] && tail -n "${2:-15}" "$1" | sed 's/^/      | /'; }
+
 # run_driver <capture_out> <attach-args...> ; prompt is fixed.
 run_driver() {
     local cap="$1"; shift
@@ -56,10 +72,7 @@ run_driver() {
     rm -f "$cap"
     "$PYTHON" "$TESTS/fake_model.py" "$port" "$cap" & SRV=$!
     # wait for the fake server to accept connections
-    for _ in $(seq 1 40); do
-        "$PYTHON" -c "import socket,sys;socket.create_connection(('127.0.0.1',$port),0.2).close()" 2>/dev/null && break
-        sleep 0.1
-    done
+    wait_port "$port"
     printf '{ "base_url": "http://127.0.0.1:%s/v1", "model": "test-model", "mcp_servers": [] }\n' "$port" > "$TMP/session.json"
     QT_QPA_PLATFORM=offscreen AI_CONSOLE_PYTHON_DIR="$ROOT/python" \
         "$DRIVER" --cfg "$TMP/session.json" --shot "$TMP/shot.png" "$@" >/dev/null 2>>"$TMP/driver.log"
@@ -123,7 +136,7 @@ assert isinstance(uc, list), "image message should be a parts array"
 iu = [p for p in uc if p["type"]=="image_url"][0]["image_url"]["url"]
 fmt, w, h = img_dims(iu)
 assert (fmt, w, h) == ("png", 8, 8), (fmt, w, h)
-' | grep -q ASSERTS_OK; then ok "8x8 image sent unchanged (8x8 png)"; else bad "small image unchanged"; fi
+' | grep -q ASSERTS_OK; then ok "8x8 image sent unchanged (8x8 png)"; else bad "small image unchanged"; show_log "$TMP/driver.log"; fi
 
 echo "== e2e: large image (downscaled) =="
 run_driver "$TMP/cap.json" --attach "$TMP/big.png"
@@ -132,7 +145,7 @@ iu = [p for p in uc if p["type"]=="image_url"][0]["image_url"]["url"]
 fmt, w, h = img_dims(iu)
 assert max(w, h) == 1568, "long edge should be capped at 1568, got %r" % ((w, h),)
 assert (w, h) == (1568, 1045) or abs(w/h - 1.5) < 0.02, (w, h)
-' | grep -q ASSERTS_OK; then ok "2400x1600 image downscaled to long-edge 1568"; else bad "large image downscaled"; fi
+' | grep -q ASSERTS_OK; then ok "2400x1600 image downscaled to long-edge 1568"; else bad "large image downscaled"; show_log "$TMP/driver.log"; fi
 
 echo "== e2e: text + binary (no image -> single string) =="
 run_driver "$TMP/cap.json" --attach "$TMP/code.py" --attach "$TMP/blob.bin"
@@ -140,7 +153,7 @@ if check_capture "$TMP/cap.json" '
 assert isinstance(uc, str), "text-only message should be one string"
 assert "def add(a, b)" in uc, "text file not inlined"
 assert "blob.bin" in uc and "4096 bytes" in uc and "/blob.bin" in uc, "binary not referenced by path"
-' | grep -q ASSERTS_OK; then ok "text inlined + binary referenced, flattened to a string"; else bad "text+binary string"; fi
+' | grep -q ASSERTS_OK; then ok "text inlined + binary referenced, flattened to a string"; else bad "text+binary string"; show_log "$TMP/driver.log"; fi
 
 echo "== e2e: image + text (-> parts array) =="
 run_driver "$TMP/cap.json" --attach "$TMP/small.png" --attach "$TMP/code.py"
@@ -149,7 +162,7 @@ assert isinstance(uc, list), "should be a parts array when an image is present"
 kinds = [p["type"] for p in uc]
 assert kinds.count("image_url") == 1 and kinds.count("text") >= 2, kinds
 assert any("def add(a, b)" in p.get("text","") for p in uc if p["type"]=="text")
-' | grep -q ASSERTS_OK; then ok "image as image_url + text file as a text part"; else bad "image+text parts"; fi
+' | grep -q ASSERTS_OK; then ok "image as image_url + text file as a text part"; else bad "image+text parts"; show_log "$TMP/driver.log"; fi
 
 # ---- Claude Code backend ---------------------------------------------------
 # The real ChatPage and the real python/claude_agent.py; the `claude` CLI is
@@ -218,7 +231,7 @@ echo "== backends: stopping a reply, reasoning, API key =="
 mkdir -p "$TMP/checks"
 if "$PYTHON" "$TESTS/backend_checks.py" "$ROOT" "$TMP/checks" > "$TMP/backend_checks.log" 2>&1
 then ok "$(grep -c '^  ok' "$TMP/backend_checks.log") backend checks (stop keeps what was written; Claude's reasoning shown; key sent)"
-else bad "backend checks"; grep -E "FAILED|Error|error" "$TMP/backend_checks.log" | head -10; fi
+else bad "backend checks"; grep -E "FAILED|Error|error|did not answer" "$TMP/backend_checks.log" | head -10; fi
 
 # ---- saved sessions ---------------------------------------------------------
 echo "== unit: history.py =="
@@ -252,10 +265,7 @@ if [ ! -x "$SESSION_DRIVER" ]; then
 else
     port="$(free_port)"
     "$PYTHON" "$TESTS/fake_model.py" "$port" "$TMP/model_cap.json" & SRV=$!
-    for _ in $(seq 1 40); do
-        "$PYTHON" -c "import socket,sys;socket.create_connection(('127.0.0.1',$port),0.2).close()" 2>/dev/null && break
-        sleep 0.1
-    done
+    wait_port "$port"
     echo 'print("hello from the script")' > "$TMP/hello.py"
     mkdir -p "$TMP/history" "${SHOTS:-$TMP/shots}"
     CHAT_ID="$(QT_QPA_PLATFORM=offscreen AI_CONSOLE_PYTHON_DIR="$ROOT/python" \

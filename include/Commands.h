@@ -122,21 +122,37 @@ inline QString sessionConfigPath(bool chat = true) {
 // ---- environment ----------------------------------------------------------
 // What every child process gets. An app started from Finder only has
 // /usr/bin:/bin:/usr/sbin:/sbin on its PATH, not what your shell profile adds,
-// so the usual install locations are added when they are missing. A folder
-// that is already on the PATH keeps its place: started from a terminal (or
-// with a virtual environment active), the app finds the same programs your
-// shell does. python/ goes on PYTHONPATH so that scripts can
+// so the usual install locations are added when they are missing. They go just
+// before the system folders, so that Homebrew's python3 wins over
+// /usr/bin/python3, but after everything else: started from a terminal (or
+// with a virtual environment active, or on CI), the app finds the same
+// programs your shell does, and a python3 in /usr/local/bin never shadows the
+// one you chose. python/ goes on PYTHONPATH so that scripts can
 // `from agent import Agent`.
-inline QProcessEnvironment environment() {
-    auto env = QProcessEnvironment::systemEnvironment();
-    const QStringList path = env.value(QStringLiteral("PATH")).split(':', Qt::SkipEmptyParts);
+inline QStringList withInstallDirs(QStringList path, const QString &home) {
     QStringList missing;
-    for (const QString &dir : {QDir::homePath() + QStringLiteral("/.local/bin"),
+    for (const QString &dir : {home + QStringLiteral("/.local/bin"),
                                QStringLiteral("/usr/local/bin"),
                                QStringLiteral("/opt/homebrew/bin")})
         if (!path.contains(dir))
             missing << dir;
-    env.insert(QStringLiteral("PATH"), (missing + path).join(':'));
+    qsizetype at = path.size();
+    for (const QString &sys : {QStringLiteral("/usr/bin"), QStringLiteral("/bin"),
+                               QStringLiteral("/usr/sbin"), QStringLiteral("/sbin")}) {
+        const qsizetype i = path.indexOf(sys);
+        if (i >= 0 && i < at)
+            at = i;
+    }
+    for (qsizetype i = 0; i < missing.size(); ++i)
+        path.insert(at + i, missing[i]);
+    return path;
+}
+
+inline QProcessEnvironment environment() {
+    auto env = QProcessEnvironment::systemEnvironment();
+    const QStringList path = withInstallDirs(env.value(QStringLiteral("PATH")).split(':', Qt::SkipEmptyParts),
+                                             QDir::homePath());
+    env.insert(QStringLiteral("PATH"), path.join(':'));
     const QString pp = env.value(QStringLiteral("PYTHONPATH"));
     env.insert(QStringLiteral("PYTHONPATH"), pp.isEmpty() ? pythonDir() : pythonDir() + ':' + pp);
     env.insert(QStringLiteral("PYTHONUNBUFFERED"), QStringLiteral("1"));

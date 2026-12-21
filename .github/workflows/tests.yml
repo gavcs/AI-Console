@@ -16,6 +16,23 @@ jobs:
         run: brew install qt
       - name: Install Python requirements
         run: python3 -m pip install -r requirements.txt
+      # Information only (never fails the job): the local-model tests have timed
+      # out connecting to their fake server on 127.0.0.1 here but not on a Mac,
+      # so show what on this runner could get in the way.
+      - name: Loopback diagnostics
+        continue-on-error: true
+        run: |
+          echo "python3: $(command -v python3) ($(python3 -V 2>&1))"
+          env | grep -i proxy || echo "no proxy variables"
+          scutil --proxy | grep -E "Enable|Proxy|Exceptions" || true
+          /usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate || true
+          /usr/libexec/ApplicationFirewall/socketfilterfw --getstealthmode || true
+          python3 tests/fake_model.py 18765 "$RUNNER_TEMP/cap.json" & SRV=$!
+          sleep 2
+          python3 -c "import socket,time;t=time.time();socket.create_connection(('127.0.0.1',18765),10).close();print('socket connect ok in %.2fs'%(time.time()-t))" || true
+          python3 -c "import httpx,time;t=time.time();r=httpx.get('http://127.0.0.1:18765/v1/models',trust_env=False,timeout=10);print('httpx',r.status_code,'in %.2fs'%(time.time()-t))" || true
+          curl -sS --noproxy '*' -m 10 -o /dev/null -w "curl %{http_code} in %{time_total}s\n" http://127.0.0.1:18765/v1/models || true
+          kill $SRV
       # Headless: the drivers run under Qt's offscreen platform, against a fake
       # model server and a fake claude CLI (see tests/README.md).
       - name: Build and test

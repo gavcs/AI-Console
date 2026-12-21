@@ -121,6 +121,8 @@ try:
             break
         except OSError:
             time.sleep(0.1)
+    else:
+        print(f"  (the fake model server on 127.0.0.1:{port} did not answer; exit code {server.poll()})")
 
     print("local model")
     config, history = write_config("local", base_url=f"http://127.0.0.1:{port}/v1", model="test-model",

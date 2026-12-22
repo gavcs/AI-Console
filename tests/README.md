@@ -65,7 +65,10 @@ Requires the same toolchain as the app (Qt 6 via Homebrew, `clang++`) plus a
   package names, root and the network for the install only, kept in the
   chat's box (a layer in an Apple container, an image of its own in Docker)
   that later runs use as you without the network, refused in Seatbelt, and
-  asking even after Always. The chat page's cards (the
+  asking even after Always; the chat's shell (its folder and exported
+  variables kept, never the run's own marker); background jobs (output as it
+  comes, Stop, exit codes, a copy of the box, refused in Seatbelt); a box reset
+  told to the model. The chat page's cards (the
   permission lines, Always, Allow all, Ask again, an install's card, the box
   and Reset box, folding) are checked in
   `session_driver.cpp`. Docker and Apple containers are checked through

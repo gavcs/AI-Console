@@ -302,6 +302,216 @@ def install(manager: str, packages, workspace: str, box: str, *, backend: str = 
     return res
 
 
+# ---- the chat's shell: commands that keep their folder and exported variables -------
+
+SHELL_STATE = ".shell"            # in the workspace: cwd and env, from the last command
+# Not carried over: what each run sets itself (its sandbox's own), and the run's marker, which
+# must stay this run's own (it is how everything the run started is found and stopped).
+SHELL_SKIP = ("PWD", "OLDPWD", "SHLVL", "_", "HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "TERM",
+              "PYTHONUNBUFFERED", "PYTHONDONTWRITEBYTECODE", "HOSTNAME")
+
+
+def shell_script(command: str, save: bool = True) -> str:
+    """`command` as a bash program that starts where the last one ended (its folder, the
+    variables it exported) and leaves the same for the next (unless `save` is false: a job,
+    which must not move the shell while other commands run). The workspace is its HOME, in
+    every sandbox, so this needs no path of its own."""
+    skip = "|".join(SHELL_SKIP) + "|AI_CONSOLE_[A-Z_]*"
+    keep = f"""__save() {{ __rc=$?; pwd > "$__st/cwd"; export -p | grep -v -E '^declare -x ({skip})(=|$)' > "$__st/env"; exit $__rc; }}
+trap __save EXIT
+""" if save else ""
+    return f"""__st="$HOME/{SHELL_STATE}"; mkdir -p "$__st"
+if [ -f "$__st/cwd" ] && cd "$(cat "$__st/cwd")" 2>/dev/null; then :; else cd "$HOME"; fi
+[ -f "$__st/env" ] && . "$__st/env" 2>/dev/null
+{keep}{command}
+"""
+
+
+def shell_cwd(workspace: str) -> str:
+    """Where the chat's shell is now, as the commands see it ("~" for the workspace itself)."""
+    try:
+        cwd = (Path(workspace) / SHELL_STATE / "cwd").read_text(encoding="utf-8").strip()
+    except OSError:
+        return "~"
+    for root in (GUEST_WS, _real(workspace)):
+        if cwd == root:
+            return "~"
+        if cwd.startswith(root + "/"):
+            return "~" + cwd[len(root):]
+    return cwd
+
+
+# ---- long jobs: a command that runs in the background (a listener, a scan) -----------
+
+JOB_TIMEOUT = 30 * 60             # default, seconds
+MAX_JOB_TIMEOUT = 4 * 3600
+MAX_JOB_OUTPUT = 50 << 20         # bytes of output a job may write before it is stopped
+
+
+@dataclass
+class Job:
+    id: str
+    command: str
+    proc: subprocess.Popen
+    out: Path                      # its output, as it comes (stdout and stderr together)
+    status: Path                   # what the app reads: state, exit code, times
+    started: float
+    timeout: float
+    sandbox: str
+    cleanup: list = field(default_factory=list)   # files to remove when it ends (its copy of the box)
+    docker_name: str = ""
+    stopped: str = ""
+
+
+def _job_status(job: Job, state: str, **more) -> None:
+    info = {"id": job.id, "command": job.command, "state": state, "sandbox": job.sandbox,
+            "started": job.started, "timeout": job.timeout, "pid": job.proc.pid, **more}
+    tmp = job.status.with_name(job.status.name + ".tmp")
+    tmp.write_text(json.dumps(info), encoding="utf-8")
+    os.replace(tmp, job.status)
+
+
+def start_job(job_id: str, command: str, workspace: str, jobs_dir: str, *, box: str = "", backend: str = "auto",
+              network: bool = False, root: bool = False, powers=(), timeout: float = JOB_TIMEOUT,
+              memory_mb: int = MAX_MEMORY_MB) -> tuple[Job | None, str]:
+    """Start `command` (bash, in the chat's shell's folder) in the background, in a sandbox of its
+    own: (the job, "") or (None, why not). Only in an Apple container or Docker. In an Apple
+    container it gets a copy of the chat's box (an APFS clone: free until it writes), so other
+    runs in the box don't wait for it; what it changes there is not kept."""
+    use, why = choose(backend, "bash")
+    if use not in ("apple", "docker"):
+        return None, ("long jobs need an Apple container or Docker: this chat's runs use macOS Seatbelt"
+                      if use == "seatbelt" else why or "no sandbox for it")
+    powers, unknown = power_names(powers)
+    if unknown:
+        return None, f"unknown powers {', '.join(unknown)}"
+    ws = Path(workspace).expanduser()
+    ws.mkdir(parents=True, exist_ok=True)
+    ws = Path(_real(str(ws)))
+    jobs = Path(jobs_dir)
+    jobs.mkdir(parents=True, exist_ok=True)
+    image, program = DOCKER_IMAGES["bash"]
+    timeout = max(1.0, min(float(timeout or JOB_TIMEOUT), MAX_JOB_TIMEOUT))
+    as_root, caps = run_as(use, root, powers)
+    script = ws / f".job-{job_id}.sh"
+    script.write_text(shell_script(command, save=False), encoding="utf-8")
+    out = jobs / f"{job_id}.out"
+    cleanup = [script]
+    name = ""
+    if use == "apple":
+        k = vm_kernel()
+        cmd = [VM_HELPER, "run", "--root", str(Path(VM_DIR) / "store"), "--kernel", str(Path(VM_DIR) / k["file"]),
+               "--init", k["init_image"], "--image", f"docker.io/library/{image}",
+               "--workdir", GUEST_WS, "--workspace", str(ws),
+               "--uid", "0" if as_root else str(os.getuid()), "--gid", "0" if as_root else str(os.getgid()),
+               *[a for c in caps for a in ("--cap", c)], "--memory", str(memory_mb), "--cpus", "2",
+               "--timeout", f"{timeout:g}", "--status", str(jobs / f"{job_id}.vm.json"),
+               "--env", f"HOME={GUEST_WS}", "--env", "TMPDIR=/tmp", "--env", "LANG=C.UTF-8",
+               "--env", "PYTHONUNBUFFERED=1", "--env", "TERM=dumb"]
+        if network:
+            cmd += ["--network"]
+        layer = box_layer(box, image) if box else None
+        if layer and layer.exists():
+            copy = jobs / f"{job_id}.ext4"
+            if subprocess.run(["/bin/cp", "-c", str(layer), str(copy)], capture_output=True).returncode == 0:
+                cmd += ["--layer", str(copy)]
+                cleanup.append(copy)
+        cmd += ["--", program, _in_guest(script, ws)]
+        cleanup.append(jobs / f"{job_id}.vm.json")
+    else:
+        name = "aiconsole-job-" + uuid.uuid4().hex[:12]
+        tag = docker_box_tag(box, image) if box else ""
+        start_from = tag if tag and _docker_has(tag) else image
+        if not _docker_has(image) and start_from == image:
+            pulled = _docker("pull", image, timeout=900)
+            if pulled.returncode != 0:
+                return None, f"Docker could not get the image {image}"
+        cmd = [docker_cli() or "docker", "run", "--name", name, "--rm",
+               "--network", "bridge" if network else "none",
+               "--read-only", "--tmpfs", "/tmp:rw,size=256m",
+               "--user", "0:0" if as_root else f"{os.getuid()}:{os.getgid()}",
+               "--cap-drop", "ALL", *[a for c in caps for a in ("--cap-add", c)],
+               "--security-opt", "no-new-privileges", "--pids-limit", str(MAX_PROCESSES),
+               "--memory", f"{memory_mb}m", "--memory-swap", f"{memory_mb}m", "--cpus", "2",
+               "-v", f"{ws}:{GUEST_WS}", "-w", GUEST_WS,
+               "-e", f"HOME={GUEST_WS}", "-e", "TMPDIR=/tmp", "-e", "LANG=C.UTF-8", "-e", "TERM=dumb",
+               start_from, "timeout", "-s", "KILL", str(int(timeout)), program, _in_guest(script, ws)]
+    try:
+        with open(out, "wb") as sink:
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=sink, stderr=subprocess.STDOUT,
+                                    start_new_session=True)
+    except OSError as e:
+        return None, f"could not start it: {e}"
+    job = Job(job_id, command, proc, out, jobs / f"{job_id}.json", time.time(), timeout,
+              kind(backend, "bash"), cleanup, name)
+    _job_status(job, "running")
+    return job, ""
+
+
+def stop_job(job: Job, why: str = "stopped") -> None:
+    """Stop a job (it ends at once; finish_job() then says how)."""
+    if job.proc.poll() is not None:
+        return
+    job.stopped = job.stopped or why
+    if job.docker_name:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            _docker("kill", job.docker_name, timeout=20)
+    with contextlib.suppress(OSError):
+        os.killpg(job.proc.pid, signal.SIGTERM)        # the helper; its VM goes with it
+    try:
+        job.proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(OSError):
+            os.killpg(job.proc.pid, signal.SIGKILL)
+
+
+def finish_job(job: Job) -> dict:
+    """Once it has ended: its last state, written for the app, and its copy of the box removed."""
+    code = job.proc.wait()
+    vm = {}
+    with contextlib.suppress(OSError, ValueError):
+        vm = json.loads((job.status.parent / f"{job.id}.vm.json").read_text())
+    if "exit_code" in vm:
+        code = int(vm["exit_code"])
+    if vm.get("timed_out") and not job.stopped:
+        job.stopped = f"time limit ({job.timeout / 60:g} min)"
+    state = "stopped" if job.stopped else ("done" if code == 0 else "failed")
+    more = {"exit_code": code, "ended": time.time(), "seconds": round(time.time() - job.started, 1)}
+    if job.stopped:
+        more["why"] = job.stopped
+    if vm.get("error"):
+        more["error"] = str(vm["error"])[:300]
+    for f in job.cleanup:
+        with contextlib.suppress(OSError):
+            Path(f).unlink()
+    _job_status(job, state, **more)
+    return dict(more, state=state)
+
+
+def job_output(job: Job, lines: int = 100) -> str:
+    """The last `lines` lines it wrote (the helper's own lines left out)."""
+    try:
+        with open(job.out, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - 200_000))
+            text = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+    kept = [ln for ln in text.splitlines() if not ln.startswith("aiconsole-vm:")]
+    return "\n".join(kept[-max(1, min(int(lines or 100), 2000)):])
+
+
+def job_permissions(use: str, sandbox_name: str, *, network: bool, root: bool, powers, timeout: float) -> list[dict]:
+    """What a job asks for, one line each (as permissions(), plus how long it may run)."""
+    lines = permissions(use, sandbox_name, network=network, folder="", root=root, powers=powers, timeout=timeout)
+    for x in lines:
+        if x["label"] == "Limits":
+            x["value"] = f"runs in the background for up to {timeout / 60:g} min (Stop ends it), " \
+                         f"{MAX_MEMORY_MB} MB of memory"
+    return lines
+
+
 def available() -> bool:
     return sys.platform == "darwin" and os.access(SANDBOX_EXEC, os.X_OK)
 

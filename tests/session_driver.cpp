@@ -474,6 +474,8 @@ import json, os, sys, time
 def emit(o): print(json.dumps(o), flush=True)
 emit({"type": "ready", "model": "test-model", "tools": ["sandbox__run_code"]})
 for line in sys.stdin:
+    if os.environ.get("RUN_AGENT_LOG"):
+        open(os.environ["RUN_AGENT_LOG"], "a").write(line)
     if json.loads(line).get("type") != "user":
         continue
     emit({"type": "tool_call", "id": "call1", "name": "sandbox__run_code",
@@ -537,6 +539,8 @@ static void checkCodeRunner() {
     const QString go = dir + "/go";
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     env.insert("GO_FILE", go);
+    const QString agentLog = dir + "/agent_stdin.jsonl";
+    env.insert("RUN_AGENT_LOG", agentLog);
     chat.begin(c, Command{"python3", {"-c", kRunAgent}, {}, {}}, env, messages);
     auto *box = chat.findChild<QCheckBox *>("chatRunCode");
     check(box && box->isChecked() && QFileInfo(p.approvals).isDir(), "the Chat tab shows Run code ticked");
@@ -771,6 +775,76 @@ static void checkCodeRunner() {
           }, 5000) && !QFile::exists(p.approvals + "/r7.json"),
           "when the server that asked is gone, its card stops waiting and says why");
 
+    // A shell command: a card titled Shell, showing the command and where the shell starts.
+    writeRequest(p.approvals, "r12", {{"kind", "shell"}, {"language", "bash"}, {"code", "cd proj && make"},
+                                      {"cwd", "~/src"},
+                                      {"permissions", QJsonArray{
+                                          QJsonObject{{"label", "Sandbox"}, {"value", "Apple container · python:3.13-slim"}, {"warn", false}},
+                                          QJsonObject{{"label", "Starts in"}, {"value", "~/src (the shell's folder: where the last command ended)"}, {"warn", false}}}}});
+    waitFor([&] { return card(&chat, "r12") != nullptr; }, 5000);
+    {
+        QFrame *c12 = card(&chat, "r12");
+        bool shown = false, starts = false;
+        for (QTextBrowser *b : c12->findChildren<QTextBrowser *>())
+            shown |= b->toPlainText().contains("cd proj && make");
+        for (QLabel *l : c12->findChildren<QLabel *>())
+            starts |= l->property("permission").toString() == "Starts in" && l->text().startsWith("~/src");
+        check(c12->findChild<QLabel *>("runTitle")->text().contains("Shell") && shown && starts,
+              "a shell command gets a Shell card with the command and where the shell starts");
+        c12->findChild<QPushButton *>("approveDeny")->click();
+        QFile::remove(p.approvals + "/r12.json");
+        QFile::remove(p.approvals + "/r12.answer.json");
+    }
+
+    // A background job: once started, its card follows it (output, Stop) until it ends.
+    writeRequest(p.approvals, "r13", {{"kind", "job"}, {"language", "bash"}, {"code", "nc -l 4444"},
+                                      {"purpose", "listen for the callback"}});
+    waitFor([&] { return card(&chat, "r13") != nullptr; }, 5000);
+    {
+        QFrame *c13 = card(&chat, "r13");
+        check(c13->findChild<QLabel *>("runTitle")->text().contains("Background job"),
+              "a job asks on a card titled Background job");
+        c13->findChild<QPushButton *>("approveOnce")->click();
+        QFile::remove(p.approvals + "/r13.json");
+        QFile::remove(p.approvals + "/r13.answer.json");
+        QDir().mkpath(p.jobs);
+        auto put = [](const QString &file, const QByteArray &data) {
+            QFile f(file);
+            f.open(QIODevice::WriteOnly);
+            f.write(data);
+        };
+        put(p.jobs + "/job-abc123.json", QJsonDocument(QJsonObject{{"id", "job-abc123"}, {"state", "running"},
+            {"started", double(QDateTime::currentSecsSinceEpoch() - 3)}}).toJson());
+        put(p.jobs + "/job-abc123.out", "aiconsole-vm: starting\nlistening on 4444\n");
+        put(p.approvals + "/r13.result.json", QJsonDocument(QJsonObject{{"report",
+            "sandbox: Apple container · python:3.13-slim (no network, writes only to its workspace) · allowed once\n"
+            "JOB STARTED: job-abc123, running in the background for up to 30 min."}}).toJson());
+        auto shows = [c13](const QString &text) {
+            for (QTextBrowser *b : c13->findChildren<QTextBrowser *>("jobOutput"))
+                if (b->toPlainText().contains(text))
+                    return true;
+            return false;
+        };
+        QPushButton *stop = nullptr;
+        check(waitFor([&] {
+                  stop = c13->findChild<QPushButton *>("stopSandboxJob");
+                  return stop && shows("listening on 4444") &&
+                         c13->findChild<QLabel *>("runStatus")->text().startsWith("Running in the background");
+              }, 5000) && !shows("aiconsole-vm"),
+              "a started job's card shows it running, its output as it comes, and a Stop button");
+        const int stops = c13->findChildren<QPushButton *>("stopSandboxJob").size();
+        shot(chat, "coderunner-job");
+        stop->click();
+        check(QFileInfo::exists(p.jobs + "/job-abc123.stop") && stops == 1, "Stop asks the code runner to end it");
+        put(p.jobs + "/job-abc123.json", QJsonDocument(QJsonObject{{"id", "job-abc123"}, {"state", "stopped"},
+            {"why", "stopped by the user"}, {"exit_code", -15}, {"seconds", 7.0}}).toJson());
+        check(waitFor([&] {
+                  return c13->findChild<QLabel *>("runStatus")->text() == "Stopped: stopped by the user · 7 s" &&
+                         stop->isHidden();
+              }, 5000),
+              "once it has ended, the card says how, and Stop goes");
+    }
+
     // An install request: its own card, every line of what it asks for, the exact command, no Always.
     writeRequest(p.approvals, "r10", {{"kind", "install"}, {"manager", "apt"}, {"packages", QJsonArray{"nmap", "binwalk"}},
                                       {"code", "apt-get update -qq && apt-get install -y nmap binwalk"},
@@ -823,8 +897,10 @@ static void checkCodeRunner() {
                 box->button(QMessageBox::Yes)->click();
         });
         reset->click();
-        check(!QFileInfo::exists(p.box) && boxLine->isHidden() && reset->isHidden(),
-              "Reset box (once you say yes) deletes it");
+        check(!QFileInfo::exists(p.box) && boxLine->isHidden() && reset->isHidden() &&
+                  readJson(QFileInfo(p.box).absolutePath() + "/box_reset.json")["had"].toArray() ==
+                      QJsonArray({"nmap", "binwalk"}),
+              "Reset box (once you say yes) deletes it, and leaves word of it for the code runner");
         card(&chat, "r11")->findChild<QPushButton *>("approveDeny")->click();
         QFile::remove(p.approvals + "/r11.json");
         QFile::remove(p.approvals + "/r11.answer.json");
@@ -852,6 +928,17 @@ static void checkCodeRunner() {
               "a new prompt folds the earlier runs, but not one you opened, nor one waiting for you");
         check(waitFor([&] { return chat.findChildren<QToolButton *>("runToggle").size() == before + 1 && !chat.isBusy(); }, 8000),
               "the new prompt's run gets a card of its own, open");
+        {
+            QFile f(agentLog);
+            f.open(QIODevice::ReadOnly);
+            const QList<QByteArray> sent = f.readAll().trimmed().split('\n');
+            const QJsonObject last = QJsonDocument::fromJson(sent.last()).object();
+            const QJsonObject first = QJsonDocument::fromJson(sent.first()).object();
+            check(last["content"] == "run something again" && last["notes"].toArray().size() == 1 &&
+                      last["notes"][0].toString().contains("reset this chat's sandbox box") &&
+                      last["notes"][0].toString().contains("nmap, binwalk") && !first.contains("notes"),
+                  "after a reset, the next message carries a note for the model saying so (once)");
+        }
         shot(chat, "coderunner-folded");
         card(&chat, "r9")->findChild<QPushButton *>("approveDeny")->click();
         QFile::remove(p.approvals + "/r9.json");

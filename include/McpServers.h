@@ -561,12 +561,12 @@ inline QJsonObject delegateServer(const LaunchConfig &c, const QJsonArray &serve
 // The sandbox can write only the first of them.
 // `box` holds what installs put in the chat's sandbox system (python/sandbox.py).
 struct CodeRunnerPaths {
-    QString workspace, approvals, allowFile, box;
+    QString workspace, approvals, allowFile, box, jobs;
 };
 
 inline CodeRunnerPaths codeRunnerPaths(const QString &messagesPath) {
     const QString dir = QFileInfo(messagesPath).absolutePath();
-    return {dir + "/sandbox", dir + "/approvals", dir + "/sandbox_allow.json", dir + "/box"};
+    return {dir + "/sandbox", dir + "/approvals", dir + "/sandbox_allow.json", dir + "/box", dir + "/sandbox_jobs"};
 }
 
 inline QJsonObject codeRunnerServer(const QString &messagesPath) {

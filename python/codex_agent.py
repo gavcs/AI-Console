@@ -385,16 +385,16 @@ class CodexSession:
             with contextlib.suppress(ProcessLookupError):
                 self.proc.terminate()
 
-    async def ask(self, text: str, attachments: list[dict[str, Any]] | None) -> None:
+    async def ask(self, text: str, attachments: list[dict[str, Any]] | None, notes: list[str] | None = None) -> None:
         """Run one user turn, emitting chat protocol events up to and including "done"."""
         self._stopping = False
-        self.history.append(saved.user_message(text, attachments))
+        self.history.append(saved.user_message(text, attachments, notes))
         extras = {"_model": self.label}
         # Codex numbers a message's items from 1 again ("item_1") each time: made unique in this chat.
         turn = f"m{len(self.history.messages)}-"
         with tempfile.TemporaryDirectory(prefix="ai-console-codex-") as tmp:
             images, attached = write_images(attachments, tmp)
-            prompt = text + (("\n\n" + attached) if attached else "")
+            prompt = text + saved.notes_text(notes) + (("\n\n" + attached) if attached else "")
             if self.carry_over:
                 prompt = ("[This chat is being continued from a saved conversation. What was said so far:]\n\n"
                           + self.carry_over + "\n\n[End of the saved conversation. The user's new message follows.]\n\n"
@@ -501,7 +501,7 @@ async def chat_main(codex: str, cfg: dict[str, Any], config_path: str, model: st
 
     async def run_turn(msg: dict[str, Any]) -> None:
         try:
-            await session.ask(msg.get("content", ""), msg.get("attachments") or None)
+            await session.ask(msg.get("content", ""), msg.get("attachments") or None, msg.get("notes") or None)
         except Exception as e:  # noqa: BLE001
             emit({"type": "error", "message": f"{type(e).__name__}: {e}"})
             emit({"type": "done", "content": ""})

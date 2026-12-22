@@ -285,9 +285,14 @@ sent = history.for_model(again.messages)
 assert not any(k.startswith("_") for m in sent for k in m), sent
 text = history.transcript(again.messages)
 assert "User: hi" in text and "called the tool t" in text and "Tool result:" in text, text
+noted = history.user_message("hello", None, ["the box was reset"])
+said = noted["content"] if isinstance(noted["content"], str) else " ".join(p.get("text", "") for p in noted["content"])
+assert noted["_text"] == "hello" and "hello" in said and "[A note from AI Console, not written by the user: " \
+    "the box was reset]" in said and noted["_notes"] == ["the box was reset"], noted
+assert "_notes" not in history.user_message("hi", None)
 print("UNIT_OK")
 PY
-then ok "conversation saved, cut-off turn repaired, private keys kept from the model"
+then ok "conversation saved, cut-off turn repaired, private keys kept from the model, the app's notes for the model only"
 else bad "history.py unit checks"; fi
 
 echo "== chat formatting: code blocks, copying, selection, text shortcuts =="

@@ -613,8 +613,9 @@ class AsyncAgent:
     _attachment_text = staticmethod(saved.attachment_text)
     _user_content = staticmethod(saved.openai_user_content)
 
-    async def ask(self, text: str, attachments: list[dict[str, Any]] | None = None) -> str:
-        self._add(saved.user_message(text, attachments))
+    async def ask(self, text: str, attachments: list[dict[str, Any]] | None = None,
+                  notes: list[str] | None = None) -> str:
+        self._add(saved.user_message(text, attachments, notes))
         if self.cfg.wait_for_server:
             # The model server was (re)started for this model and may still be
             # loading it. Stopping the turn ends the wait like any other reply.
@@ -750,9 +751,9 @@ class Agent:
         assert self._agent is not None
         return self._agent.registry.names
 
-    def ask(self, text: str, attachments: list[dict[str, Any]] | None = None) -> str:
+    def ask(self, text: str, attachments: list[dict[str, Any]] | None = None, notes: list[str] | None = None) -> str:
         assert self._agent is not None
-        return asyncio.run_coroutine_threadsafe(self._agent.ask(text, attachments), self._loop).result()
+        return asyncio.run_coroutine_threadsafe(self._agent.ask(text, attachments, notes), self._loop).result()
 
     def reset(self) -> None:
         assert self._agent is not None
@@ -788,7 +789,7 @@ async def _chat_main(cfg: Config) -> None:
 
         async def run_turn(msg: dict[str, Any]) -> None:
             try:
-                await agent.ask(msg.get("content", ""), msg.get("attachments") or None)
+                await agent.ask(msg.get("content", ""), msg.get("attachments") or None, msg.get("notes") or None)
             except asyncio.CancelledError:
                 if closing:                   # the app went away: nothing to report to
                     raise

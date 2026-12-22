@@ -424,22 +424,22 @@ class ClaudeSession:
         self._stopping = True
         await self._send(self._request("interrupt")[1])
 
-    async def ask(self, text: str, attachments: list[dict[str, Any]] | None) -> None:
+    async def ask(self, text: str, attachments: list[dict[str, Any]] | None, notes: list[str] | None = None) -> None:
         """Run one user turn, emitting chat protocol events up to and including "done"."""
         self._in_turn, self._stopping = True, False
         try:
-            await self._turn(text, attachments)
+            await self._turn(text, attachments, notes)
         finally:
             self._in_turn = False
 
-    async def _turn(self, text: str, attachments: list[dict[str, Any]] | None) -> None:
-        content = user_content(text, attachments)
+    async def _turn(self, text: str, attachments: list[dict[str, Any]] | None, notes: list[str] | None = None) -> None:
+        content = user_content(text + saved.notes_text(notes), attachments)
         if self.carry_over:
             content.insert(0, {"type": "text", "text":
                                "[This chat is being continued from a saved conversation. What was said so far:]\n\n"
                                + self.carry_over + "\n\n[End of the saved conversation. The user's new message follows.]"})
             self.carry_over = ""
-        self.history.append(saved.user_message(text, attachments))
+        self.history.append(saved.user_message(text, attachments, notes))
         await self._send({"type": "user", "message": {"role": "user", "content": content}})
         tool_names: dict[str, str] = {}     # tool_use id -> display name
         # What to save (see history.py): text and reasoning collect, as they are
@@ -588,7 +588,7 @@ async def chat_main(claude: str, cfg: dict[str, Any], config_path: str, model: s
 
     async def run_turn(msg: dict[str, Any]) -> None:
         try:
-            await session.ask(msg.get("content", ""), msg.get("attachments") or None)
+            await session.ask(msg.get("content", ""), msg.get("attachments") or None, msg.get("notes") or None)
         except Exception as e:  # noqa: BLE001
             await fail(e)
 

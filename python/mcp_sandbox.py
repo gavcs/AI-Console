@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Code runner MCP server (stdio): runs a model's code in a sandbox, after you say yes.
 
-Tools: run_code, install_tools, list_files, read_file, recent_runs. The code runs in the chat's own
+Tools: run_code, run_shell, install_tools, start_job / job_output / stop_job / list_jobs,
+list_files, read_file, recent_runs. Jobs run in the background, each in a sandbox of
+its own; their output and state are in sandbox_jobs/ next to the workspace (<id>.out,
+<id>.json), where the app's Stop button leaves <id>.stop. The code runs in the chat's own
 workspace folder, inside macOS's Seatbelt sandbox (see sandbox.py): no
 network, nothing of yours readable, writes only to the workspace.
 
@@ -66,6 +69,11 @@ APPROVALS: Path | None = None
 ALLOW_FILE: Path | None = None
 WHO = ""                          # who asks, shown with the request (a worker's name)
 BOX = ""                          # the chat's box (what installs put in the system), see sandbox.py
+STARTED = time.time()
+JOBS_DIR = ""                     # where jobs' output and state go (next to the workspace)
+JOBS: dict[str, "sandbox.Job"] = {}
+_jobs_lock = threading.Lock()
+_reset_seen = 0.0                 # the last box reset this server told the model about
 BACKEND = "auto"                  # auto | apple | docker | seatbelt (sandbox.py choose())
 _pending: set[Path] = set()
 PARENT = os.getppid()             # whoever started it: if it is gone, nobody waits for an answer
@@ -82,7 +90,10 @@ mcp = FastMCP("sandbox", log_level="WARNING", instructions=(
     "and `root` gives root. Those need an Apple container or Docker, not Seatbelt. "
     "When a task needs a tool the image lacks (nmap, binwalk, a Python or npm package), ask for it with "
     "install_tools: the user approves it, and it stays in this chat's box for later runs (python, bash and "
-    "sh share one box; javascript has its own). Don't try to download tools from inside run_code. The user has no way to run code in this sandbox themselves: when they ask "
+    "sh share one box; javascript has its own). Don't try to download tools from inside run_code. "
+    "For step-by-step work use run_shell: each command starts in the folder the last one ended in, with "
+    "the variables it exported. For something long (a listener, a scan) use start_job, then job_output "
+    "to see how it is going, and stop_job when done. The user has no way to run code in this sandbox themselves: when they ask "
     "for something to run, test or try in it, run it with run_code (they will see it and approve it) "
     "instead of handing them the code. Always wait for run_code to return before you end your reply: the "
     "user may take a while to approve it. If a run's result never reached you, recent_runs has it."))
@@ -136,6 +147,10 @@ def pre_allowed(request: dict) -> str:
 
 
 def _cleanup():
+    for job in list(JOBS.values()):           # jobs end with the server (the chat's agent)
+        with contextlib.suppress(Exception):
+            sandbox.stop_job(job, "the chat's agent stopped")
+            sandbox.finish_job(job)
     for p in list(_pending):
         for f in (p, p.with_name(p.stem + ".answer.json")):
             try:
@@ -219,6 +234,30 @@ def run_code(language: str, code: str, purpose: str = "", files: dict[str, str] 
         SYN scans), net_admin (the box's own network), ptrace (gdb attaching, strace),
         net_bind_service (ports below 1024). In Docker these make the run root.
     """
+    return _run(language, code, purpose, files=files, stdin=stdin, timeout_seconds=timeout_seconds,
+                network=network, folder=folder, root=root, powers=powers)
+
+
+@mcp.tool()
+def run_shell(command: str, purpose: str = "", timeout_seconds: int = sandbox.DEFAULT_TIMEOUT,
+              network: bool = False, folder: str = "", root: bool = False, powers: list[str] | None = None) -> str:
+    """Run a bash command in this chat's shell, once the user approves it: it starts in the folder
+    the last one ended in, with the variables it exported (use `export`), so you can work step by
+    step (cd into a folder, set a variable, run a tool you installed). Each command still runs in
+    a sandbox of its own, with only what it is allowed; background processes end with it (use
+    start_job for long ones). Same options as run_code.
+    """
+    cwd = sandbox.shell_cwd(str(WORKSPACE))
+    return _run("bash", sandbox.shell_script(command), purpose, timeout_seconds=timeout_seconds, network=network,
+                folder=folder, root=root, powers=powers, shown=command, kind="shell", cwd=cwd)
+
+
+def _run(language: str, code: str, purpose: str = "", *, files: dict[str, str] | None = None, stdin: str = "",
+         timeout_seconds: int = sandbox.DEFAULT_TIMEOUT, network: bool = False, folder: str = "",
+         root: bool = False, powers: list[str] | None = None, shown: str | None = None, kind: str = "",
+         cwd: str = "") -> str:
+    """run_code and run_shell: ask, run, report. `shown`: what the user sees as the code (the
+    shell's command, not its wrapper)."""
     lang = sandbox.language_name(language)
     use, why = sandbox.choose(BACKEND, lang)
     if not use:
@@ -239,12 +278,19 @@ def run_code(language: str, code: str, purpose: str = "", files: dict[str, str] 
     if refused := sandbox.privileges_refused(use, root, names):
         return f"NOT RUN: {refused}"
     timeout = max(1, min(int(timeout_seconds or sandbox.DEFAULT_TIMEOUT), sandbox.MAX_TIMEOUT))
-    request = {"language": lang, "code": code[:CODE_SHOWN], "code_cut": len(code) > CODE_SHOWN,
+    shown = code if shown is None else shown
+    request = {"language": lang, "code": shown[:CODE_SHOWN], "code_cut": len(shown) > CODE_SHOWN,
                "purpose": purpose.strip()[:500], "files": sorted((files or {}).keys())[:50],
                "network": bool(network), "folder": folder, "root": root, "powers": names, "use": use,
                "timeout": timeout,
                "permissions": sandbox.permissions(use, sandbox.kind(BACKEND, lang), network=bool(network),
                                                   folder=folder, root=root, powers=names, timeout=timeout)}
+    if kind:
+        request["kind"] = kind
+    if kind == "shell":
+        request["cwd"] = cwd
+        request["permissions"].insert(1, {"label": "Starts in", "warn": False,
+                                          "value": f"{cwd} (the shell's folder: where the last command ended)"})
     allowed, how, rid = ask(request)
     if not allowed:
         report = f"sandbox: {sandbox.kind(BACKEND, lang)}\nNOT RUN: {how}"
@@ -254,13 +300,163 @@ def run_code(language: str, code: str, purpose: str = "", files: dict[str, str] 
                           box=BOX)
         report = sandbox.report(res, network=bool(network), folder=folder, note=how, root=root, powers=names)
     with _recent_lock:
-        RECENT.append({"when": time.strftime("%H:%M:%S"), "language": lang, "purpose": request["purpose"],
-                       "report": report})
+        RECENT.append({"when": time.strftime("%H:%M:%S"), "language": "shell" if kind == "shell" else lang,
+                       "purpose": request["purpose"], "report": report})
+    report = reset_note() + report
     if rid and APPROVALS is not None and allowed:
         # For the chat's card, in case nobody waits for this answer any more.
         with contextlib.suppress(OSError):
             _write_json(APPROVALS / f"{rid}.result.json", {"report": report})
     return report
+
+
+def _watch(job: "sandbox.Job") -> None:
+    """Until the job ends: stop it if it writes too much, or when the app asks (its Stop
+    button leaves <id>.stop); then write how it ended."""
+    stop_file = Path(JOBS_DIR) / f"{job.id}.stop"
+    while job.proc.poll() is None:
+        try:
+            if job.out.stat().st_size > sandbox.MAX_JOB_OUTPUT:
+                sandbox.stop_job(job, f"output limit ({sandbox.MAX_JOB_OUTPUT >> 20} MB)")
+        except OSError:
+            pass
+        if stop_file.exists():
+            sandbox.stop_job(job, "stopped by the user")
+        time.sleep(0.5)
+    sandbox.finish_job(job)
+    with contextlib.suppress(OSError):
+        stop_file.unlink()
+
+
+@mcp.tool()
+def start_job(command: str, purpose: str = "", timeout_minutes: int = 30, network: bool = False,
+              root: bool = False, powers: list[str] | None = None) -> str:
+    """Start a long bash command in the background, once the user approves it: a listener, a scan,
+    a build. Returns its job id at once; read its output with job_output, end it with stop_job.
+    It starts in the chat's shell's folder, with its exported variables, and sees what was
+    installed in the box. timeout_minutes: it is stopped after this long (at most 240). network,
+    root, powers: as for run_code. Only in an Apple container or Docker.
+    """
+    use, why = sandbox.choose(BACKEND, "bash")
+    if use not in ("apple", "docker"):
+        return ("NOT STARTED: long jobs need an Apple container or Docker; this chat's runs use macOS Seatbelt"
+                if use == "seatbelt" else f"NOT STARTED: {why}")
+    if isinstance(powers, str):
+        powers = powers.replace(",", " ").split()
+    names, unknown = sandbox.power_names(powers)
+    if unknown:
+        return f"NOT STARTED: unknown powers {', '.join(unknown)}. The ones there are: {', '.join(sandbox.POWERS)}"
+    timeout = max(60, min(int(timeout_minutes or 30) * 60, sandbox.MAX_JOB_TIMEOUT))
+    cwd = sandbox.shell_cwd(str(WORKSPACE))
+    name = sandbox.kind(BACKEND, "bash")
+    perms = sandbox.job_permissions(use, name, network=bool(network), root=bool(root), powers=names, timeout=timeout)
+    perms.insert(1, {"label": "Starts in", "value": f"{cwd} (the shell's folder)", "warn": False})
+    request = {"kind": "job", "language": "bash", "code": command[:CODE_SHOWN], "code_cut": len(command) > CODE_SHOWN,
+               "purpose": purpose.strip()[:500], "files": [], "network": bool(network), "folder": "",
+               "root": bool(root), "powers": names, "use": use, "timeout": timeout, "cwd": cwd,
+               "permissions": perms}
+    allowed, how, rid = ask(request)
+    if not allowed:
+        report = f"sandbox: {name}\nNOT STARTED: {how}"
+    else:
+        job_id = "job-" + uuid.uuid4().hex[:6]
+        job, why = sandbox.start_job(job_id, command, str(WORKSPACE), JOBS_DIR, box=BOX, backend=BACKEND,
+                                     network=bool(network), root=bool(root), powers=names, timeout=timeout)
+        if not job:
+            report = f"sandbox: {name}\nNOT STARTED: {why}"
+        else:
+            with _jobs_lock:
+                JOBS[job_id] = job
+            threading.Thread(target=_watch, args=(job,), daemon=True).start()
+            report = (f"sandbox: {name} ({sandbox.describe(bool(network), '', bool(root), names, use == 'docker')}) "
+                      f"· {how}\nJOB STARTED: {job_id}, running in the background for up to "
+                      f"{timeout // 60} min. Read it with job_output(\"{job_id}\"); stop it with stop_job.")
+            if rid and APPROVALS is not None:
+                with contextlib.suppress(OSError):
+                    _write_json(APPROVALS / f"{rid}.job", {"job": job_id})
+    report = reset_note() + report
+    if rid and APPROVALS is not None and allowed:
+        with contextlib.suppress(OSError):
+            _write_json(APPROVALS / f"{rid}.result.json", {"report": report})
+    return report
+
+
+def _find_job(job_id: str):
+    with _jobs_lock:
+        return JOBS.get((job_id or "").strip())
+
+
+@mcp.tool()
+def job_output(job_id: str, lines: int = 100) -> str:
+    """A job's state and the last `lines` lines it wrote. No approval needed."""
+    job = _find_job(job_id)
+    if not job:
+        return f"ERROR: no job {job_id!r}. Jobs: {', '.join(JOBS) or 'none'}"
+    try:
+        info = json.loads(job.status.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        info = {"state": "running"}
+    state = info.get("state", "running")
+    head = f"{job.id}: {state}"
+    if state != "running":
+        head += f" · exit code {info.get('exit_code')}" + (f" · {info['why']}" if info.get("why") else "")
+    head += f" · {round(time.time() - job.started) if state == 'running' else info.get('seconds')} s"
+    return head + "\n--- output (last lines) ---\n" + (sandbox.job_output(job, lines) or "(no output yet)")
+
+
+@mcp.tool()
+def stop_job(job_id: str) -> str:
+    """Stop a running job. No approval needed."""
+    job = _find_job(job_id)
+    if not job:
+        return f"ERROR: no job {job_id!r}"
+    if job.proc.poll() is None:
+        sandbox.stop_job(job, "stopped by the model")
+    for _ in range(40):                       # its watcher writes how it ended
+        if job.status.exists() and '"running"' not in job.status.read_text(encoding="utf-8"):
+            break
+        time.sleep(0.25)
+    return job_output(job_id, 20)
+
+
+@mcp.tool()
+def list_jobs() -> str:
+    """This chat's jobs (since its code runner started) and their states."""
+    with _jobs_lock:
+        jobs = list(JOBS.values())
+    if not jobs:
+        return "No jobs."
+    lines = []
+    for j in jobs:
+        try:
+            st = json.loads(j.status.read_text(encoding="utf-8")).get("state", "?")
+        except (OSError, ValueError):
+            st = "?"
+        lines.append(f"{j.id}: {st} · {j.command[:120]}")
+    return "\n".join(lines)
+
+
+def reset_note() -> str:
+    """A note for the model when the user reset the box since this server started (the app
+    writes box_reset.json next to the box): once. A reset before it started reached the model
+    with the user's next message."""
+    global _reset_seen
+    marker = Path(BOX).parent / "box_reset.json" if BOX else None
+    try:
+        when = marker.stat().st_mtime if marker else 0.0
+    except OSError:
+        return ""
+    if when <= max(STARTED, _reset_seen):
+        return ""
+    _reset_seen = when
+    try:
+        had = json.loads(marker.read_text(encoding="utf-8")).get("had") or []
+    except (OSError, ValueError, AttributeError):
+        had = []
+    gone = f" ({', '.join(had)})" if had else ""
+    return (f"NOTE: the user reset this chat's box at {time.strftime('%H:%M', time.localtime(when))}: what was "
+            f"installed in it{gone} is gone, and runs start from the plain image again. Ask with install_tools "
+            "if you need a tool again.\n")
 
 
 def _note_installed(manager: str, packages: list[str]) -> None:
@@ -319,6 +515,7 @@ def install_tools(manager: str, packages: list[str], purpose: str = "") -> str:
                 _note_installed(manager, packages)
             report += ("\n" + (f"INSTALLED ({what}) in this chat's box: later runs can use it."
                                if ok else f"THE INSTALL FAILED ({what}): see its output above."))
+    report = reset_note() + report
     with _recent_lock:
         RECENT.append({"when": time.strftime("%H:%M:%S"), "language": f"install ({manager})",
                        "purpose": request["purpose"], "report": report})
@@ -371,7 +568,7 @@ def read_file(path: str, offset: int = 0, limit: int = 400) -> str:
 
 
 def main(argv=None):
-    global WORKSPACE, APPROVALS, ALLOW_FILE, WHO, BACKEND, BOX
+    global WORKSPACE, APPROVALS, ALLOW_FILE, WHO, BACKEND, BOX, JOBS_DIR
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--workspace", required=True, help="the chat's workspace folder")
     ap.add_argument("--approvals", help="folder where requests wait for the app's answer")
@@ -392,6 +589,7 @@ def main(argv=None):
     ALLOW_FILE = Path(a.allow_file).expanduser() if a.allow_file else None
     WHO = a.who or os.environ.get("AI_CONSOLE_WORKER", "")
     BOX = str(Path(a.box).expanduser() if a.box else WORKSPACE.parent / "box")
+    JOBS_DIR = str(WORKSPACE.parent / "sandbox_jobs")
     BACKEND = a.sandbox
     if a.vm_helper:
         sandbox.VM_HELPER = a.vm_helper

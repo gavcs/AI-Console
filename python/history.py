@@ -69,9 +69,19 @@ def openai_user_content(text: str, attachments: list[dict[str, Any]] | None) -> 
     return parts
 
 
-def user_message(text: str, attachments: list[dict[str, Any]] | None) -> Message:
-    """The user's turn as it is stored (and, minus the "_" keys, sent to a local model)."""
-    msg: Message = {"role": "user", "content": openai_user_content(text, attachments), "_text": text}
+def notes_text(notes: list[str] | None) -> str:
+    """Notes from the app for the model (the user's box was reset, say), after the user's words:
+    marked as the app's, so the model doesn't take them for the user's."""
+    return "".join(f"\n\n[A note from AI Console, not written by the user: {n}]" for n in notes or [] if n)
+
+
+def user_message(text: str, attachments: list[dict[str, Any]] | None, notes: list[str] | None = None) -> Message:
+    """The user's turn as it is stored (and, minus the "_" keys, sent to a local model). `notes`
+    (the app's) go to the model with it, but not into `_text`, what the chat shows."""
+    msg: Message = {"role": "user", "content": openai_user_content(text + notes_text(notes), attachments),
+                    "_text": text}
+    if notes:
+        msg["_notes"] = list(notes)
     if attachments:
         msg["_attachments"] = [{"name": a.get("name", ""), "path": a.get("path", ""), "kind": a.get("kind", "")}
                                for a in attachments]

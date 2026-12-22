@@ -926,6 +926,10 @@ void ChatPage::submit() {
     QJsonObject msg{{"type", "user"}, {"content", text}};
     if (!m_pendingAttachments.isEmpty())
         msg["attachments"] = m_pendingAttachments;
+    if (!m_pendingNotes.isEmpty()) {          // the app's own, for the model only (see history.py)
+        msg["notes"] = QJsonArray::fromStringList(m_pendingNotes);
+        m_pendingNotes.clear();
+    }
     m_agent.write(QJsonDocument(msg).toJson(QJsonDocument::Compact) + '\n');
 
     m_pendingPaths.clear();
@@ -1469,7 +1473,8 @@ void ChatPage::replay(const QString &messagesPath) {
 // command, the file, the pattern ...); all of its arguments are in the tooltip.
 // The code runner's tool, as each backend names it ("sandbox__run_code", "mcp__sandbox__run_code").
 static bool isRunCode(const QString &name) {
-    return name.endsWith(QLatin1String("sandbox__run_code")) || name.endsWith(QLatin1String("sandbox__install_tools"));
+    return name.endsWith(QLatin1String("sandbox__run_code")) || name.endsWith(QLatin1String("sandbox__install_tools")) ||
+           name.endsWith(QLatin1String("sandbox__run_shell")) || name.endsWith(QLatin1String("sandbox__start_job"));
 }
 
 // "apt install nmap binwalk": an install, in a line (its card's code, and how a request finds its card).
@@ -1528,6 +1533,16 @@ void ChatPage::addToolCall(const QString &name, const QJsonValue &arguments, con
         QJsonObject shown = args;
         if (name.endsWith(QLatin1String("install_tools")))
             shown["kind"] = QStringLiteral("install");
+        if (name.endsWith(QLatin1String("start_job"))) {
+            shown["kind"] = QStringLiteral("job");
+            shown["code"] = args.value("command");
+            shown["language"] = QStringLiteral("bash");
+        }
+        if (name.endsWith(QLatin1String("run_shell"))) {   // its command is the code the card shows
+            shown["kind"] = QStringLiteral("shell");
+            shown["code"] = args.value("command");
+            shown["language"] = QStringLiteral("bash");
+        }
         Run &run = newRun(shown, QString());
         run.callId = id;
     }
@@ -1549,7 +1564,7 @@ void ChatPage::addToolResult(const QJsonValue &content, const QString &id) {
                 run = &*it;
     if (run) {
         // A sandbox run: its output is on the Runs tab; here, one line.
-        if (!run->done)
+        if (!run->done && run->jobId.isEmpty())   // (a job's start is on its card already)
             addRunResult(*run, text);
         addNote(QStringLiteral("↳ %1 (output on the Runs tab)").arg(run->status->text()), true);
         return;
@@ -1885,8 +1900,70 @@ static bool pidAlive(qint64 pid) {
     return pid > 0 && (::kill(pid_t(pid), 0) == 0 || errno == EPERM);
 }
 
+static QWidget *foldedCode(const QString &text, const QString &lang, const char *name);   // (below)
+
+// Background jobs (python/mcp_sandbox.py start_job): each running one's card shows its
+// latest output, and how it ended once it has.
+void ChatPage::refreshSandboxJobs() {
+    if (m_messagesPath.isEmpty())
+        return;
+    const QString dir = commands::codeRunnerPaths(m_messagesPath).jobs;
+    for (Run &r : m_runs) {
+        if (r.jobId.isEmpty() || r.jobEnded)
+            continue;
+        QFile st(dir + '/' + r.jobId + ".json");
+        const QJsonObject info = st.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(st.readAll()).object()
+                                                              : QJsonObject();
+        QFile out(dir + '/' + r.jobId + ".out");
+        QByteArray tail;
+        if (out.open(QIODevice::ReadOnly)) {
+            if (out.size() > 20000)
+                out.seek(out.size() - 20000);
+            tail = out.readAll();
+        }
+        QStringList shown;
+        for (const QString &ln : QString::fromUtf8(tail).split(QLatin1Char('\n')))
+            if (!ln.startsWith(QLatin1String("aiconsole-vm:")))
+                shown << ln;
+        while (shown.size() > 40)
+            shown.removeFirst();
+        const QString text = shown.join(QLatin1Char('\n')).trimmed();
+        if (text != r.jobShown) {
+            r.jobShown = text;
+            if (r.jobOutput) {
+                r.jobOutput->hide();
+                r.jobOutput->deleteLater();
+            }
+            r.jobOutput = text.isEmpty() ? nullptr : foldedCode(text, QStringLiteral("output"), "jobOutput");
+            if (r.jobOutput)
+                r.layout->insertWidget(r.layout->indexOf(r.jobStop), r.jobOutput);
+        }
+        const QString state = info.value("state").toString();
+        if (!state.isEmpty() && state != QLatin1String("running")) {
+            r.jobEnded = r.done = true;
+            const int secs = qRound(info.value("seconds").toDouble());
+            QString status = state == QLatin1String("stopped")
+                                 ? QStringLiteral("Stopped: %1 · %2 s").arg(info.value("why").toString()).arg(secs)
+                                 : QStringLiteral("Exit code %1 · %2 s").arg(info.value("exit_code").toInt()).arg(secs);
+            if (const QString err = info.value("error").toString(); !err.isEmpty())
+                status += QStringLiteral(" · ") + err;
+            r.status->setText(status);
+            r.status->setProperty("failed", state != QLatin1String("done"));
+            r.status->style()->unpolish(r.status);
+            r.status->style()->polish(r.status);
+            if (r.jobStop)
+                r.jobStop->hide();
+        } else if (state == QLatin1String("running")) {
+            const qint64 started = qint64(info.value("started").toDouble());
+            r.status->setText(QStringLiteral("Running in the background · %1 s")
+                                  .arg(QDateTime::currentSecsSinceEpoch() - started));
+        }
+    }
+}
+
 void ChatPage::refreshJobs() {
     checkApprovals();                         // (the folder watcher can miss a change)
+    refreshSandboxJobs();
     QFile f(commands::delegateStatusPath(true));
     QByteArray data;
     if (f.open(QIODevice::ReadOnly))
@@ -2305,6 +2382,8 @@ const char *languageName(const QString &lang) {
     if (lang == "ruby")       return "Ruby";
     if (lang == "perl")       return "Perl";
     if (lang == "install")    return "Install tools";
+    if (lang == "shell")      return "Shell";
+    if (lang == "job")        return "Background job";
     return nullptr;
 }
 
@@ -2522,7 +2601,31 @@ void ChatPage::resetBox() {
     if (!tags.isEmpty())
         if (const QString docker = commands::findDocker(); !docker.isEmpty())
             QProcess::startDetached(docker, QStringList{"rmi", "-f"} + tags);
+    // The model is told: with your next message, and (should it be mid-reply) with its next run's result.
+    QStringList had;
+    {
+        QFile inst(p.box + "/installed.json");
+        if (inst.open(QIODevice::ReadOnly))
+            for (const QJsonValue &v : QJsonDocument::fromJson(inst.readAll()).array())
+                for (const QJsonValue &pk : v.toObject().value("packages").toArray())
+                    if (!had.contains(pk.toString()))
+                        had << pk.toString();
+    }
     QDir(p.box).removeRecursively();
+    {
+        QSaveFile marker(QFileInfo(p.box).absolutePath() + "/box_reset.json");
+        if (marker.open(QIODevice::WriteOnly)) {
+            marker.write(QJsonDocument(QJsonObject{{"when", QDateTime::currentDateTime().toString(Qt::ISODate)},
+                                                   {"had", QJsonArray::fromStringList(had)}})
+                             .toJson(QJsonDocument::Compact));
+            marker.commit();
+        }
+    }
+    m_pendingNotes << QStringLiteral("The user reset this chat's sandbox box at %1: what was installed in it%2 is "
+                                     "gone, and runs start from the plain image again. Ask with install_tools if "
+                                     "you need a tool again.")
+                          .arg(QTime::currentTime().toString(QStringLiteral("HH:mm")),
+                               had.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(had.join(", ")));
     drawRunCode();
 }
 
@@ -2544,8 +2647,13 @@ void ChatPage::foldEarlierRuns() {
 ChatPage::Run &ChatPage::newRun(const QJsonObject &args, const QString &who) {
     Run run;
     const bool install = args.value("kind").toString() == QLatin1String("install");
+    const bool job = args.value("kind").toString() == QLatin1String("job");
+    const bool shell = job || args.value("kind").toString() == QLatin1String("shell");
     run.code = install ? installLine(args) : args.value("code").toString();
-    const QString lang = install ? QStringLiteral("install") : sandboxLanguage(args.value("language").toString());
+    const QString lang = install ? QStringLiteral("install")
+                       : job     ? QStringLiteral("job")
+                       : shell   ? QStringLiteral("shell")
+                                 : sandboxLanguage(args.value("language").toString());
     auto *card = new QFrame;
     card->setObjectName("runCard");
     run.card = card;
@@ -2643,7 +2751,8 @@ ChatPage::Run &ChatPage::newRun(const QJsonObject &args, const QString &who) {
     QString code = run.code;
     if (args.value("code_cut").toBool())
         code += QStringLiteral("\n… (cut short here; the full program runs)");
-    run.layout->addWidget(foldedCode(code, install ? QStringLiteral("sh") : lang, "runCode"));
+    run.layout->addWidget(foldedCode(code, install ? QStringLiteral("sh") : shell ? QStringLiteral("bash") : lang,
+                                     "runCode"));
     m_runsList->insertWidget(0, card);        // newest on top
     m_runs.append(run);
     drawRunCode();
@@ -2780,6 +2889,14 @@ void ChatPage::addRunApproval(Run &run, const QJsonObject &req) {
 void ChatPage::addRunResult(Run &run, const QString &result) {
     run.done = true;
     QStringList lines = result.split(QLatin1Char('\n'));
+    // The runner's notes for the model (the box was reset): on the card too, above the rest.
+    while (!lines.isEmpty() && lines.first().startsWith(QLatin1String("NOTE: "))) {
+        auto *note = new QLabel(lines.takeFirst().mid(6));
+        note->setObjectName("runNote");
+        note->setTextFormat(Qt::PlainText);
+        note->setWordWrap(true);
+        run.layout->insertWidget(run.layout->indexOf(run.perms) + 1, note);
+    }
     QString head = lines.isEmpty() ? QString() : lines.takeFirst();
     if (head.startsWith(QLatin1String("sandbox: "))) {
         // "Apple container · python:3.13-slim (no network, writes only to its workspace) · allowed once":
@@ -2797,6 +2914,33 @@ void ChatPage::addRunResult(Run &run, const QString &result) {
         status = QStringLiteral("Not run");
         run.access->setText(run.access->text() + QStringLiteral(" · ") + lines.first().mid(9));
         lines.clear();
+    } else if (!lines.isEmpty() && (lines.first().startsWith(QLatin1String("JOB STARTED: ")) ||
+                                    lines.first().startsWith(QLatin1String("NOT STARTED: ")))) {
+        if (lines.first().startsWith(QLatin1String("NOT STARTED: "))) {
+            run.status->setText(QStringLiteral("Not started"));
+            run.access->setText(run.access->text() + QStringLiteral(" · ") + lines.first().mid(13));
+            run.access->show();
+        } else if (run.jobId.isEmpty()) {     // (its report can come twice: the call's and the file's)
+            // It runs on: its card follows it (refreshSandboxJobs), with a Stop button.
+            run.jobId = lines.first().mid(13).section(QLatin1Char(','), 0, 0).trimmed();
+            run.done = false;
+            run.status->setText(QStringLiteral("Running in the background"));
+            auto *stop = new QPushButton(QStringLiteral("Stop"));
+            stop->setObjectName("stopSandboxJob");
+            const QString jobsDir = commands::codeRunnerPaths(m_messagesPath).jobs, id = run.jobId;
+            connect(stop, &QPushButton::clicked, this, [jobsDir, id, stop] {
+                QFile f(jobsDir + '/' + id + ".stop");
+                f.open(QIODevice::WriteOnly);
+                stop->setEnabled(false);
+                stop->setText(QStringLiteral("Stopping…"));
+            });
+            run.jobStop = stop;
+            run.layout->addWidget(stop, 0, Qt::AlignLeft);
+            refreshSandboxJobs();
+        }
+        if (run.waiting)
+            markApprovalGone(run.approvalId, QString());
+        return;
     } else if (!lines.isEmpty() && lines.first().startsWith(QLatin1String("NOT INSTALLED"))) {
         status = QStringLiteral("Not installed");
         run.access->setText(run.access->text() + QStringLiteral(" · ") + lines.first().section(QStringLiteral(": "), 1));
@@ -2836,10 +2980,10 @@ void ChatPage::checkApprovals() {
             const QString rid = name.chopped(12);
             if (rf.open(QIODevice::ReadOnly)) {
                 const QString report = QJsonDocument::fromJson(rf.readAll()).object()["report"].toString();
-                if (Run *r = findRun(QString(), rid); r && !r->done && !report.isEmpty())
+                if (Run *r = findRun(QString(), rid); r && !r->done && r->jobId.isEmpty() && !report.isEmpty())
                     addRunResult(*r, report);
             }
-            if (!findRun(QString(), rid) || findRun(QString(), rid)->done)
+            if (const Run *r = findRun(QString(), rid); !r || r->done || !r->jobId.isEmpty())
                 rf.remove();
             continue;
         }

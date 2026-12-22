@@ -120,6 +120,20 @@ def sandbox_checks():
     check(not alive and time.monotonic() - t < 6, "a process that left its group is stopped with the run")
     r = sandbox.run("cobol", "x", str(WS))
     check("can't run" in r.error, "an unknown language is refused")
+
+    # The chat's shell: each command starts where the last one ended.
+    sh_ws = TMP / "shell_ws"
+    out = []
+    for c in ("mkdir -p a/b && cd a/b && export TARGET=10.0.0.5 && plain=x",
+              "echo in $(pwd) $TARGET ${plain:-unset}; cd ..; false",
+              "pwd; env | grep -c AI_CONSOLE_SANDBOX_RUN"):
+        out.append(sandbox.run("bash", sandbox.shell_script(c), str(sh_ws)))
+    real = os.path.realpath(sh_ws)
+    check(out[1].stdout.split() == ["in", f"{real}/a/b", "10.0.0.5", "unset"] and out[1].exit_code == 1
+          and out[2].stdout.split()[0] == f"{real}/a" and sandbox.shell_cwd(str(sh_ws)) == "~/a",
+          "the shell keeps its folder and exported variables between commands (not plain ones), and exit codes")
+    check("AI_CONSOLE" not in (sh_ws / ".shell" / "env").read_text() and out[2].stdout.split()[1] == "1",
+          "...but never the run's own marker (each run's is its own, so all it started is stopped)")
     r = sandbox.run("python", "print(1)", str(WS), root=True)
     check(r.exit_code is None and "need an Apple container or Docker" in r.error,
           "root is refused in Seatbelt (it runs on the Mac itself)")
@@ -249,9 +263,23 @@ async def server_checks():
         out = await call(s, "run_code", language="sh", code="echo allnet", network=True)
         check(len(ap.seen) == n and "Allow all is on" in out, "Allow all: a network run goes ahead without asking")
         ALLOW.unlink()
+        n = len(ap.seen)
+        ap.answers = [{"decision": "allow"}]
+        out = await call(s, "run_shell", command="cd /tmp && echo shell-ok", purpose="a step")
+        req = ap.seen[-1]
+        starts = next((x for x in req.get("permissions", []) if x["label"] == "Starts in"), {})
+        check("shell-ok" in out and req.get("kind") == "shell" and req.get("code") == "cd /tmp && echo shell-ok"
+              and starts.get("value", "").startswith("~"),
+              "run_shell asks with the command itself (not its wrapper) and where the shell starts")
+        n = len(ap.seen)
         out = await call(s, "install_tools", manager="apt", packages=["nmap"], purpose="scan")
         check(out.startswith("NOT INSTALLED") and "Apple container or Docker" in out and len(ap.seen) == n,
               "install_tools in Seatbelt is refused without asking")
+        out = await call(s, "start_job", command="sleep 100")
+        check(out.startswith("NOT STARTED") and "Apple container or Docker" in out and len(ap.seen) == n,
+              "start_job in Seatbelt is refused without asking")
+        check((await call(s, "job_output", job_id="job-none")).startswith("ERROR: no job"),
+              "job_output of a job that isn't there says so")
         out = await call(s, "install_tools", manager="apt", packages=["http://x/y.deb"])
         check(out.startswith("NOT INSTALLED") and "not a plain apt package name" in out,
               "install_tools refuses what is not a plain package name")
@@ -265,13 +293,26 @@ async def server_checks():
         ALLOW.write_text(json.dumps({"mode": "all"}))
         every = mcp_sandbox.pre_allowed(inst)
         ALLOW.unlink()
+        # A reset since the server started: the next run's result says so, once.
+        mcp_sandbox.BOX = str(TMP / "reset_chat" / "box")
+        (TMP / "reset_chat").mkdir(exist_ok=True)
+        marker = TMP / "reset_chat" / "box_reset.json"
+        mcp_sandbox.STARTED = time.time() - 5
+        marker.write_text(json.dumps({"when": "now", "had": ["nmap", "binwalk"]}))
+        first, again = mcp_sandbox.reset_note(), mcp_sandbox.reset_note()
+        mcp_sandbox.STARTED = time.time() + 5        # (a reset before the server started: told with the message)
+        os.utime(marker)
+        before_start = mcp_sandbox.reset_note()
+        check(first.startswith("NOTE: the user reset this chat's box") and "(nmap, binwalk)" in first
+              and again == "" and before_start == "",
+              "a box reset during a reply is told to the model with its next run's result, once")
         check(like == "" and "Allow all" in every and mcp_sandbox.always_asks(dict(inst, use="docker")) != "",
               "an install asks even after Always (each is a new thing); Allow all lets it through, but not in Docker")
 
         listing = await call(s, "list_files")
         check("main.sh" in listing, "list_files shows the workspace")
         text = await call(s, "read_file", path="main.sh")
-        check("echo allnet" in text, "read_file reads from it")
+        check("echo shell-ok" in text, "read_file reads from it")
         check("ERROR" in await call(s, "read_file", path="../allow.json"), "read_file stays inside the workspace")
         recent = await call(s, "recent_runs", count=20)
         check("approved run" in recent and "echo second" not in recent and "second" in recent and "NOT RUN" in recent,
@@ -608,6 +649,29 @@ def apple_checks():
           and any(x["label"] == "Keeps it" for x in perms),
           "an install lists each package, where it comes from, root and the network for it, and that it stays")
     check(sandbox.box_size(str(box)) >= 0 and sandbox.box_size("") == 0, "a box's size can be read")
+
+    # Long jobs: in the background, each in a sandbox of its own, with a copy of the box.
+    jobs = TMP / "apple_jobs"
+    job, why = sandbox.start_job("j1", "for i in 1 2 3 4 5 6 7 8 9 10; do echo tick $i; sleep 0.3; done",
+                                 str(ws), str(jobs), box=str(box), backend="apple")
+    time.sleep(1.2)                       # (it starts in the background: its command line is logged then)
+    args = runs()[-1]
+    seen = sandbox.job_output(job)
+    running = json.loads((jobs / "j1.json").read_text())["state"]
+    check(job and running == "running" and "tick 1" in seen and job.proc.poll() is None
+          and args[args.index("--layer") + 1] == str(jobs / "j1.ext4") and "--network" not in args,
+          "a job runs in the background, its output readable as it comes, in its own copy of the box")
+    sandbox.stop_job(job, "stopped by the user")
+    end = sandbox.finish_job(job)
+    check(end["state"] == "stopped" and end["why"] == "stopped by the user" and job.proc.poll() is not None
+          and not (jobs / "j1.ext4").exists() and json.loads((jobs / "j1.json").read_text())["state"] == "stopped",
+          "Stop ends it at once and says so; its copy of the box goes")
+    job, _ = sandbox.start_job("j2", "echo done-quick; exit 3", str(ws), str(jobs), backend="apple")
+    end = sandbox.finish_job(job)
+    check(end["state"] == "failed" and end["exit_code"] == 3 and "done-quick" in sandbox.job_output(job),
+          "a job that ends by itself keeps its exit code and output")
+    check(sandbox.start_job("j3", "true", str(ws), str(jobs), backend="seatbelt")[0] is None,
+          "Seatbelt can't run long jobs")
     r = sandbox.run("python", "import time; time.sleep(30)", str(ws), backend="apple", timeout=1)
     check(r.stopped.startswith("time limit"), "the time limit stops it")
     os.environ["FAKE_VM_OOM"] = "1"

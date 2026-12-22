@@ -474,6 +474,26 @@ that power, and the card warns that root in Docker is a weaker wall: every
 container shares Docker's one Linux VM, which Docker Desktop shares your
 `/Users` folder with. That is why root in Docker always asks.
 
+**The chat's shell.** For step-by-step work the model uses `run_shell`: each
+command starts in the folder the last one ended in, with the variables it
+exported (kept in the workspace's `.shell/`), so it can `cd` into a project,
+set a target, and run a tool it installed, one approved command at a time.
+Its card is titled **Shell** and says where it starts. Each command is still
+a run of its own, in its own sandbox, with only what you allow it.
+
+**Long jobs.** For something that runs on (a listener, a scan, a build), the
+model uses `start_job`: once you allow it (its card, **Background job**, says
+how long it may run), it runs in the background in a sandbox of its own,
+starting in the shell's folder, while the model goes on; `job_output` shows
+it how it is going, and `stop_job` ends it. On the Runs tab its card shows
+its latest output as it comes, with a **Stop** button, and then how it ended.
+A job stops when it is done, at its time limit (30 minutes unless the model
+asks for more, at most 4 hours), when it has written 50 MB of output, when
+you or the model stop it, or when the chat's agent stops. In an Apple
+container it gets a copy of the box (an APFS clone, free until written to),
+so other runs don't wait for it; what it changes in the system is not kept.
+Apple containers and Docker only.
+
 **Installing tools: the chat's box.** When a task needs a tool the image
 lacks (nmap, binwalk, gdb, a Python or npm package), the model asks with
 `install_tools`: apt (Debian packages), pip or npm, and plain package names
@@ -493,6 +513,10 @@ own. The Chat tab says what the box has and what it takes on disk; **Reset
 box** deletes it (and the Docker images), and runs start from the plain image
 again. A chat that never installed anything has no box: each run starts
 fresh from the image, read-only. Seatbelt can't install anything.
+
+When you reset the box, the model is told: with your next message (a note
+marked as the app's, not shown in your message), and, if it is in the middle
+of a reply, with its next run's result.
 
 What a run can do:
 
@@ -745,7 +769,7 @@ folder the first time the app starts (nothing already there is overwritten).
 |---|---|
 | `settings.json` | The providers (with their API keys) and the rest of the Settings dialog. Readable by you only. |
 | `mcp_servers.json` | Your MCP servers. |
-| `history/<id>/` | One folder per saved session: `meta.json` (kind, title, dates, the model, effort and servers it last ran with), and for a chat `messages.json` (the conversation, in OpenAI chat format plus a few `_`-prefixed keys of the app's own that are never sent to a model; attached images are stored inside it) and `claude.json` (which Claude Code session holds it), or for a script run `output.log`. A chat that runs code also has `sandbox/` (its workspace), `approvals/` (runs waiting for your answer), `box/` (what was installed: `installed.json` and the box's disk) and `sandbox_allow.json` (you chose Always for this chat, with what it granted, or Allow all). Deleting a folder deletes the session. |
+| `history/<id>/` | One folder per saved session: `meta.json` (kind, title, dates, the model, effort and servers it last ran with), and for a chat `messages.json` (the conversation, in OpenAI chat format plus a few `_`-prefixed keys of the app's own that are never sent to a model; attached images are stored inside it) and `claude.json` (which Claude Code session holds it), or for a script run `output.log`. A chat that runs code also has `sandbox/` (its workspace), `approvals/` (runs waiting for your answer), `sandbox_jobs/` (background jobs' output and state), `box/` (what was installed: `installed.json` and the box's disk) and `sandbox_allow.json` (you chose Always for this chat, with what it granted, or Allow all). Deleting a folder deletes the session. |
 | `model_traits.json` | What the app has learned about how a model marks its reasoning. |
 | `vm/` | Apple containers: their kernel, and `store/` (the images they have fetched, and the init image unpacked). Delete it to free the space; Set up fetches the kernel again. |
 | `runtime/` | The Python the app downloaded on first run (with the MCP client). Delete it and the setup window can fetch it again. |

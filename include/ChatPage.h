@@ -171,6 +171,7 @@ private:
     void setRunOpen(Run &run, bool open);
     void foldEarlierRuns();
     void resetBox();
+    void refreshSandboxJobs();
     void checkApprovals();                    // new requests -> cards; gone ones -> "no longer waiting"
     enum class Grant { Once, LikeThis, All };
     void answerApproval(const QString &id, bool allow, Grant grant);
@@ -274,6 +275,7 @@ private:
     QPushButton    *m_openWorkspace = nullptr;
     QLabel         *m_boxLine      = nullptr; // what the chat's box has, and its size
     QPushButton    *m_resetBox     = nullptr;
+    QStringList     m_pendingNotes;           // for the model, with your next message (the box was reset)
     QLabel         *m_sandboxLine  = nullptr; // which sandbox runs use, and Docker's state
     QPushButton    *m_startDocker  = nullptr;
     QProcess       *m_dockerProbe  = nullptr; // `docker info`, now and then
@@ -298,6 +300,11 @@ private:
         QWidget     *body    = nullptr;       // all but the header: folds away
         QToolButton *toggle  = nullptr;       // ▾ / ▸
         bool         userOpened = false;      // you unfolded it: a new prompt doesn't fold it
+        QString      jobId;                   // a background job (start_job): its id, once started
+        bool         jobEnded = false;
+        QString      jobShown;                // its output as last shown
+        QWidget     *jobOutput = nullptr;
+        QPushButton *jobStop = nullptr;
         QJsonObject  request;                 // its request, once it asked
         QWidget     *buttons = nullptr;       // Allow once / Always / Deny
         QLabel      *state   = nullptr;       // what you answered

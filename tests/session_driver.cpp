@@ -1038,6 +1038,71 @@ int main(int argc, char **argv) {
                   !shownCards.join(" ").contains("job 1"),
               "Active lists the jobs running or waiting");
         shot(window, "4e-active-tab");
+
+        // While jobs run, the chat says so; a job's page shows its steps; Stop asks the delegate to stop it.
+        auto *jobsChip = chat->findChild<QPushButton *>("jobsChip");
+        check(jobsChip && jobsChip->isVisibleTo(chat) && jobsChip->text().contains("Claude Code · Opus 5.5 is working on a task")
+                  && jobsChip->text().contains("1 waiting"),
+              "the chat shows a line while worker jobs run or wait");
+        {
+            const QString dir = QDir::tempPath() + "/ai-console-test-jobs";
+            QDir(dir).removeRecursively();
+            QDir().mkpath(dir + "/jobs");
+            QFile d(dir + "/jobs/2.json");
+            d.open(QIODevice::WriteOnly);
+            d.write(QJsonDocument(QJsonObject{
+                {"id", 2}, {"label", "Claude Code · Opus 5.5"}, {"state", "running"},
+                {"task", "Design a rate limiter for the API"}, {"context", "The API is small."},
+                {"progress", QJsonArray{QJsonObject{{"kind", "text"}, {"text", "Looking at the code first."}},
+                                        QJsonObject{{"kind", "tool"}, {"text", "files__read_file  path: api.py"}},
+                                        QJsonObject{{"kind", "result"}, {"text", "def handler(): ..."}}}},
+                {"writing", "So far: a token bucket"}}).toJson());
+            d.close();
+            QJsonObject status = readJson(commands::delegateStatusPath(true));
+            status["details_dir"] = dir + "/jobs";
+            status["control_file"] = dir + "/control.json";
+            QFile f(commands::delegateStatusPath(true));
+            f.open(QIODevice::WriteOnly | QIODevice::Truncate);
+            f.write(QJsonDocument(status).toJson());
+            f.close();
+            waitFor([] { return false; }, 1200);
+            QPushButton *open = nullptr;
+            for (QFrame *b : chat->findChildren<QFrame *>("jobBox"))
+                if (b->property("job").toInt() == 2 && b->isVisibleTo(chat))
+                    open = b->findChild<QPushButton *>("jobDetails");
+            check(open && open->text() == "Progress and details", "a running job's card offers its progress and details");
+            if (open)
+                open->click();
+            waitFor([] { return false; }, 300);
+            QWidget *page = chat->findChild<QWidget *>("jobPage");
+            QStringList texts;
+            for (QTextBrowser *b : page->findChildren<QTextBrowser *>())
+                texts << b->toPlainText();
+            const QString all = texts.join(" | ");
+            check(page->isVisibleTo(chat) && all.contains("Design a rate limiter for the API") &&
+                      all.contains("Looking at the code first.") && all.contains("⚙ files · read_file  path: api.py") &&
+                      all.contains("↳ def handler()") && all.contains("So far: a token bucket"),
+                  "its page shows the whole task, each step so far, and what it is writing now");
+            shot(window, "4f-job-page");
+            auto *stop = page->findChild<QPushButton *>("jobStop");
+            check(stop != nullptr, "...with Stop while it runs");
+            if (stop)
+                stop->click();
+            check(readJson(dir + "/control.json")["cancel"].toArray().contains(2) &&
+                      page->findChild<QPushButton *>("jobStop") && !page->findChild<QPushButton *>("jobStop")->isEnabled(),
+                  "Stop asks the delegate server to stop that job, and says it is stopping");
+            page->findChild<QToolButton *>("jobBack")->click();
+            check(activeTab->isChecked() && !page->isVisibleTo(chat), "Back returns to the tab it was opened from");
+
+            status["pid"] = 999999;               // a delegate server that is gone
+            f.open(QIODevice::WriteOnly | QIODevice::Truncate);
+            f.write(QJsonDocument(status).toJson());
+            f.close();
+            waitFor([] { return false; }, 1200);
+            check(!chat->findChild<QPushButton *>("jobsChip") || chat->findChild<QPushButton *>("jobsChip")->isHidden(),
+                  "jobs of a delegate server that is gone are not shown as running");
+            QDir(dir).removeRecursively();
+        }
         QFile::remove(commands::delegateStatusPath(true));
         chatTab->click();
         check(list->count() == 1, "still one saved chat");
@@ -1071,7 +1136,10 @@ int main(int argc, char **argv) {
 
         fprintf(stderr, "stop a reply half-way\n");
         check(type(chat, "a slow question"), "slow question sent");
-        QPushButton *send = byText<QPushButton>(chat, "Stop");
+        QPushButton *send = nullptr;              // the chat's Send/Stop button (not a job's Stop)
+        for (QPushButton *b : chat->findChildren<QPushButton *>())
+            if (b->text() == "Stop" && b->isVisibleTo(chat))
+                send = b;
         check(send != nullptr && chat->isBusy(), "Send turns into Stop while the reply is written");
         waitFor([] { return false; }, 700);       // let some of the reply arrive
         if (send)

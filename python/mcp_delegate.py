@@ -28,7 +28,10 @@ Config file (JSON), written by the app:
     "mcp_servers": [ ...same entries as "mcp_servers" in agent.py's session config... ],
     "max_jobs": 4,                       (optional: how many jobs may run at once)
     "status_file": "/path/jobs.json",    (optional: kept up to date with the workers and their jobs,
-                                          for the app to show; written whole, then renamed into place)
+                                          for the app to show; written whole, then renamed into place.
+                                          Next to it: jobs/<id>.json, each job in full with its
+                                          progress, and control.json, where the app asks for a
+                                          job to be stopped: {"cancel": [ids]})
     "system": "optional extra system prompt for workers"
   }
 `name` is unique; `api_key` may be empty. API keys are never printed, logged or
@@ -57,7 +60,10 @@ The workers run on an event loop of their own, in a background thread, so a
 long job never holds up this server's replies. The tools of `mcp_servers` are
 opened once, when the first job starts, and shared by every job.
 
-stdout is the MCP protocol; log lines go to stderr.
+stdout is the MCP protocol; log lines go to stderr. With --http PORT it
+serves MCP over HTTP on 127.0.0.1 instead (at --path), so that it can outlive
+one client: a Codex chat starts `codex exec` once per message, and the jobs
+must not end with the message that started them.
 """
 from __future__ import annotations
 
@@ -241,6 +247,19 @@ class Job:
     tool_calls: int = 0
     last_tool: str = ""
     future: Any = None                  # concurrent.futures.Future of the run, on the pool's loop
+    progress: list[dict[str, Any]] = field(default_factory=list)   # what it did so far, for the app
+    writing: str = ""                   # text it is writing now (an API worker streams it)
+    stopped_by_user: bool = False
+    _written: float = 0.0               # when its details file was last written
+
+    def note(self, kind: str, text: str) -> None:
+        """One step of its progress: "tool" (a call), "result" (its answer), "text", "thinking"."""
+        text = scrub(str(text)).strip()
+        if not text:
+            return
+        self.progress.append({"t": time.time(), "kind": kind, "text": text[:PROGRESS_CHARS]})
+        del self.progress[:-MAX_PROGRESS]
+        write_details(self)
 
     def elapsed(self) -> str:
         return _duration((self.finished or time.monotonic()) - self.started)
@@ -273,6 +292,8 @@ class Job:
             return f"{head}: done in {self.elapsed()}{self.waited()}.\n\n{answer}"
         if self.state == "failed":
             return f"{head}: failed after {self.elapsed()}{self.waited()}: {self.error}"
+        if self.stopped_by_user:
+            return f"{head}: stopped by the user after {self.elapsed()} (they chose Stop in the app)."
         return f"{head}: cancelled after {self.elapsed()}."
 
 
@@ -348,7 +369,7 @@ class Pool:
             mcp_path = os.path.join(workdir, "mcp.json")
             with open(mcp_path, "w", encoding="utf-8") as f:
                 json.dump(conf, f)
-            cmd = [w.claude, "-p", "--output-format", "json",
+            cmd = [w.claude, "-p", "--output-format", "stream-json", "--verbose",   # its steps as they happen
                    "--mcp-config", mcp_path, "--strict-mcp-config",
                    # none of Claude Code's own tools, or only its sub-agents (Task)
                    "--tools", "Task" if w.subagents else "",
@@ -369,19 +390,49 @@ class Pool:
             env = {k: v for k, v in os.environ.items() if k not in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")}
             proc = await asyncio.create_subprocess_exec(
                 *cmd, cwd=workdir, env=env, stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, limit=64 * 1024 * 1024)
+            assert proc.stdin and proc.stdout and proc.stderr
+            proc.stdin.write(message.encode("utf-8"))
+            await proc.stdin.drain()
+            proc.stdin.close()
+            err_task = asyncio.create_task(proc.stderr.read())
+            data: Any = {}
             try:
-                out, err = await proc.communicate(message.encode("utf-8"))
+                async for raw in proc.stdout:
+                    try:
+                        ev = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if not isinstance(ev, dict):
+                        continue
+                    kind = ev.get("type")
+                    blocks = (ev.get("message") or {}).get("content") if kind in ("assistant", "user") else None
+                    for b in blocks if isinstance(blocks, list) else []:
+                        if not isinstance(b, dict):
+                            continue
+                        if b.get("type") == "text":
+                            job.note("text", b.get("text", ""))
+                        elif b.get("type") == "thinking":
+                            job.note("thinking", b.get("thinking", ""))
+                        elif b.get("type") == "tool_use":
+                            job.tool_calls += 1
+                            job.last_tool = str(b.get("name", ""))
+                            job.note("tool", f"{job.last_tool}  {_args_text(b.get('input'))}")
+                            write_status()
+                        elif b.get("type") == "tool_result":
+                            c = b.get("content")
+                            shown = "\n".join(str(x.get("text", "")) for x in c if isinstance(x, dict)) \
+                                if isinstance(c, list) else str(c or "")
+                            job.note("result", shown)
+                    if kind == "result":
+                        data = ev
+                await proc.wait()
             except asyncio.CancelledError:
                 with contextlib.suppress(ProcessLookupError):
                     proc.kill()
                 await proc.wait()
                 raise
-        text = out.decode("utf-8", "replace").strip()
-        try:
-            data = json.loads(text.splitlines()[-1]) if text else {}
-        except json.JSONDecodeError:
-            data = {}
+            err = await err_task
         if not isinstance(data, dict) or "result" not in data:
             why = err.decode("utf-8", "replace").strip().splitlines()[-1:] or [f"exit code {proc.returncode}"]
             raise RuntimeError(f"Claude Code: {why[0]}")
@@ -424,9 +475,19 @@ class Pool:
                         if ev.get("type") == "item.started" and item.get("type") == "mcp_tool_call":
                             job.tool_calls += 1
                             job.last_tool = f"{item.get('server', '')}__{item.get('tool', '')}"
+                            job.note("tool", f"{job.last_tool}  {_args_text(item.get('arguments'))}")
                             write_status()
+                        elif ev.get("type") == "item.completed" and item.get("type") == "mcp_tool_call":
+                            res = item.get("result") or {}
+                            parts = res.get("content") if isinstance(res, dict) else None
+                            shown = "\n".join(str(c.get("text", "")) for c in parts if isinstance(c, dict)) \
+                                if isinstance(parts, list) else ""
+                            job.note("result", shown or str((item.get("error") or {}).get("message") or "done"))
+                        elif ev.get("type") == "item.completed" and item.get("type") == "reasoning":
+                            job.note("thinking", str(item.get("text") or ""))
                         elif ev.get("type") == "item.completed" and item.get("type") == "agent_message":
                             texts.append(str(item.get("text") or ""))
+                            job.note("text", texts[-1])
                         elif ev.get("type") in ("turn.failed", "error"):
                             failed = str((ev.get("error") or {}).get("message") or ev.get("message") or ev["type"])
                 await proc.wait()
@@ -462,11 +523,13 @@ class Pool:
             job.state, job.finished, job.finished_at = "cancelled", time.monotonic(), time.time()
             _log(f"job {job.id} ({job.worker.name}): cancelled while queued")
             write_status()
+            write_details(job, force=True)
             return
         now = time.monotonic()
         job.queued_for = now - job.started      # (started was when it was handed out)
         job.state, job.started, job.started_at = "running", now, time.time()
         write_status()
+        write_details(job, force=True)
         try:
             registry = await self._tools()
             w = job.worker
@@ -484,11 +547,21 @@ class Pool:
             errors: list[str] = []
 
             async def emit(ev: dict[str, Any]) -> None:
-                if ev["type"] == "tool_call":
+                kind = ev["type"]
+                if kind in ("tool_call", "done") and job.writing.strip():
+                    job.note("text", job.writing)           # what it wrote before the call
+                    job.writing = ""
+                if kind == "tool_call":
                     job.tool_calls += 1
                     job.last_tool = str(ev.get("name", ""))
+                    job.note("tool", f"{job.last_tool}  {_args_text(ev.get('arguments'))}")
                     write_status()
-                elif ev["type"] == "error":
+                elif kind == "tool_result":
+                    job.note("result", str(ev.get("content", "")))
+                elif kind == "delta":
+                    job.writing += str(ev.get("content", ""))
+                    write_details(job)
+                elif kind == "error":
                     errors.append(str(ev.get("message", "")))
 
             agent = AsyncAgent(cfg, registry, emit)
@@ -524,7 +597,9 @@ class Pool:
             if own is not None:
                 own.release()
             job.finished, job.finished_at = time.monotonic(), time.time()
+            job.writing = ""
             write_status()
+            write_details(job, force=True)
             if agent is not None:
                 try:
                     await agent.http.aclose()
@@ -565,6 +640,7 @@ class Pool:
             self.jobs[job.id] = job
         job.waits = waits
         write_status()
+        write_details(job, force=True)
         job.future = asyncio.run_coroutine_threadsafe(self._work(job), self.loop)
         _log(f"job {job.id} {'queued' if waits else 'started'} on {worker.name}")
         return job
@@ -602,6 +678,77 @@ class Pool:
 
 POOL: Pool | None = None
 _STATUS_LOCK = threading.Lock()
+MAX_PROGRESS = 300                       # steps kept per job
+PROGRESS_CHARS = 2000                    # of each step
+
+
+def _args_text(args: Any) -> str:
+    """A tool call's arguments in a line: "path: x · pattern: y", or JSON."""
+    if isinstance(args, str):
+        with contextlib.suppress(ValueError):
+            args = json.loads(args)
+    if isinstance(args, dict):
+        parts = []
+        for k, v in args.items():
+            v = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+            parts.append(f"{k}: {' '.join(v.split())[:300]}")
+        return " · ".join(parts)
+    return str(args)[:600]
+
+
+def details_dir() -> str:
+    return os.path.join(os.path.dirname(SETTINGS.status_file), "jobs") if SETTINGS.status_file else ""
+
+
+def control_path() -> str:
+    return os.path.join(os.path.dirname(SETTINGS.status_file), "control.json") if SETTINGS.status_file else ""
+
+
+def write_details(job: "Job", force: bool = False) -> None:
+    """jobs/<id>.json: the job in full (task, context, every step so far, the answer). At most
+    twice a second while it runs; always when its state changes (force). Never raises."""
+    folder = details_dir()
+    now = time.time()
+    if not folder or (not force and now - job._written < 0.5):
+        return
+    job._written = now
+    data = {"id": job.id, "worker": job.worker.name, "label": job.worker.label, "state": job.state,
+            "effort": job.effort, "task": scrub(job.task)[:50_000], "context": scrub(job.context)[:50_000],
+            "created_at": job.created_at, "started_at": job.started_at, "finished_at": job.finished_at,
+            "tool_calls": job.tool_calls, "progress": job.progress, "writing": scrub(job.writing)[-4000:],
+            "answer": scrub(job.answer)[:200_000], "error": scrub(job.error)[:4000],
+            "stopped_by_user": job.stopped_by_user}
+    try:
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, f"{job.id}.json")
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp, path)
+    except OSError as e:
+        _log(f"cannot write job {job.id}'s details: {type(e).__name__}")
+
+
+def watch_control() -> None:
+    """Stop the jobs the app asks to (control.json: {"cancel": [ids]}), from a thread of its own."""
+    path = control_path()
+    if not path:
+        return
+    while True:
+        time.sleep(0.3)
+        try:
+            with open(path, encoding="utf-8") as f:
+                ids = json.load(f).get("cancel") or []
+            os.remove(path)
+        except (OSError, ValueError, AttributeError):
+            continue
+        for i in ids:
+            job = POOL.jobs.get(int(i)) if POOL and str(i).isdigit() else None
+            if job is not None and job.state in ("queued", "running"):
+                job.stopped_by_user = True
+                job.note("note", "Stopped by you in the app.")
+                POOL.cancel(job)
+                _log(f"job {job.id}: stopped from the app")
 
 
 def write_status() -> None:
@@ -615,10 +762,12 @@ def write_status() -> None:
                      "task": scrub(j.task.strip())[:300], "created_at": j.created_at,
                      "started_at": j.started_at, "finished_at": j.finished_at,
                      "queued_s": round(j.queued_for, 1), "tool_calls": j.tool_calls, "last_tool": j.last_tool,
-                     "error": scrub(j.error)[:300], "answer": scrub(j.answer.strip())[:600]})
+                     "error": scrub(j.error)[:300], "answer": scrub(j.answer.strip())[:600],
+                     "stopped_by_user": j.stopped_by_user})
     workers = [{"name": w.name, "label": w.label, "model": w.model, "kind": w.kind, "hint": w.hint,
                 "max_parallel": w.max_parallel, "subagents": w.subagents} for w in SETTINGS.workers.values()]
-    data = {"updated": time.time(), "max_jobs": SETTINGS.max_jobs, "workers": workers, "jobs": jobs}
+    data = {"updated": time.time(), "pid": os.getpid(), "max_jobs": SETTINGS.max_jobs, "workers": workers,
+            "jobs": jobs, "details_dir": details_dir(), "control_file": control_path()}
     try:
         with _STATUS_LOCK:
             tmp = SETTINGS.status_file + ".tmp"
@@ -809,6 +958,9 @@ def main(argv: list[str] | None = None) -> int:
     global SETTINGS
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", required=True, help="delegate config JSON (see above)")
+    ap.add_argument("--http", type=int, default=0, metavar="PORT",
+                    help="serve MCP over HTTP on 127.0.0.1:PORT instead of stdio")
+    ap.add_argument("--path", default="/mcp", help="with --http: the URL path to serve it at")
     args = ap.parse_args(argv)
     try:
         SETTINGS = Settings.load(args.config)
@@ -817,13 +969,27 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     _log(f"{len(SETTINGS.workers)} worker(s): {', '.join(SETTINGS.workers) or 'none'}")
     write_status()                              # the workers, before any job
+    threading.Thread(target=watch_control, name="delegate-control", daemon=True).start()
     try:
-        mcp.run(transport="stdio")
+        if args.http:
+            mcp.settings.host = "127.0.0.1"
+            mcp.settings.port = args.http
+            mcp.settings.streamable_http_path = args.path
+            mcp.run(transport="streamable-http")
+        else:
+            mcp.run(transport="stdio")
     except KeyboardInterrupt:
         pass
     finally:
         if POOL is not None:
             POOL.close()
+            # Whatever did not finish ends with this server: say so, rather than leave it "running".
+            for j in POOL.jobs.values():
+                if j.state in ("queued", "running"):
+                    j.state, j.finished_at = "cancelled", time.time()
+                    j.error = j.error or "the delegate server ended (the chat's agent stopped)"
+                    write_details(j, force=True)
+            write_status()
     # Worker threads may still be busy; don't let them hold the exit.
     os._exit(0)
 

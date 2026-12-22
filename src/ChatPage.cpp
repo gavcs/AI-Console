@@ -665,6 +665,29 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent) {
     m_runsList->addStretch(1);
     m_panelPages->addWidget(scrolling(runsTab));
     m_panelPages->addWidget(m_log);           // Log tab
+    // The job page (no tab of its own): one worker job in full, opened from its card.
+    auto *jobPage = new QWidget;
+    jobPage->setObjectName("jobPage");
+    auto *jobCol = new QVBoxLayout(jobPage);
+    jobCol->setContentsMargins(0, 0, 0, 0);
+    jobCol->setSpacing(6);
+    auto *jobBack = new QToolButton;
+    jobBack->setObjectName("jobBack");
+    jobBack->setText("← Back");
+    jobBack->setAutoRaise(true);
+    connect(jobBack, &QToolButton::clicked, this, [this] {
+        m_jobShown = 0;
+        showPanel(m_jobFrom);
+    });
+    jobCol->addWidget(jobBack, 0, Qt::AlignLeft);
+    auto *jobContent = new QWidget;
+    jobContent->setObjectName("panelColumn");
+    m_jobDetail = new QVBoxLayout(jobContent);
+    m_jobDetail->setContentsMargins(0, 0, 6, 0);
+    m_jobDetail->setSpacing(6);
+    m_jobScroll = scrolling(jobContent);
+    jobCol->addWidget(m_jobScroll, 1);
+    m_panelPages->addWidget(jobPage);
     side->addLayout(tabRow);
     side->addWidget(m_panelPages, 1);
     m_sidePanel->setMinimumWidth(400);   // its six tabs side by side
@@ -1238,7 +1261,8 @@ void ChatPage::clearTranscript() {
     }
     m_stickToBottom = true;
     m_turnTexts.clear();
-    m_approvalChip = nullptr;                 // (it was one of the blocks)
+    m_approvalChip = nullptr;                 // (they were among the blocks)
+    m_jobsChip = nullptr;
     for (const Run &r : std::as_const(m_runs))
         delete r.card;
     m_runs.clear();
@@ -1630,10 +1654,12 @@ bool ChatPage::panelVisible() const {
 }
 
 void ChatPage::showPanel(PanelTab tab) {
+    if (tab != JobPage)
+        m_jobShown = 0;
     m_panelPages->setCurrentIndex(tab);
     if (QAbstractButton *b = m_panelTabs->button(tab))
         b->setChecked(true);
-    if (tab == ActiveTab || tab == WorkersTab)
+    if (tab == ActiveTab || tab == WorkersTab || tab == JobPage)
         refreshJobs();
 }
 
@@ -1739,6 +1765,12 @@ void ChatPage::resourcesChanged() {
                                      : QStringLiteral("Can be applied when the reply is finished."));
 }
 
+namespace { QString seconds(double s); }
+
+static bool pidAlive(qint64 pid) {
+    return pid > 0 && (::kill(pid_t(pid), 0) == 0 || errno == EPERM);
+}
+
 void ChatPage::refreshJobs() {
     checkApprovals();                         // (the folder watcher can miss a change)
     QFile f(commands::delegateStatusPath(true));
@@ -1749,56 +1781,99 @@ void ChatPage::refreshJobs() {
         m_jobsSeen = data;
         m_jobs = QJsonDocument::fromJson(data).object();
     }
+    // A delegate server that is gone runs nothing, whatever its file still says.
+    if (m_jobs.contains("pid") && !pidAlive(m_jobs["pid"].toInteger())) {
+        QJsonArray jobs = m_jobs["jobs"].toArray();
+        bool changed = false;
+        for (QJsonValueRef v : jobs) {
+            QJsonObject j = v.toObject();
+            if (j["state"] == "running" || j["state"] == "queued") {
+                j["state"] = "cancelled";
+                j["error"] = "the delegate server ended (the chat's agent stopped)";
+                j["finished_at"] = QDateTime::currentMSecsSinceEpoch() / 1000.0;
+                v = j;
+                changed = true;
+            }
+        }
+        if (changed)
+            m_jobs["jobs"] = jobs;
+    }
+    for (const QJsonValue &v : m_jobs["jobs"].toArray())   // a stopped job that has ended
+        if (v["state"] != "running" && v["state"] != "queued")
+            m_stopping.remove(v["id"].toInt());
+    updateJobsChip();
     if (m_sidePanel->isVisible()) {
         if (m_panelPages->currentIndex() == ActiveTab)
             drawActive();
         else if (m_panelPages->currentIndex() == WorkersTab)
             drawWorkers();
+        else if (m_panelPages->currentIndex() == JobPage)
+            drawJob();
     }
+}
+
+// One line at the end of the transcript while worker jobs run or wait: work
+// goes on after the reply, and this says so (with the time, counting up).
+void ChatPage::updateJobsChip() {
+    int running = 0, queued = 0;
+    double longest = 0;
+    QString who;
+    const double now = QDateTime::currentMSecsSinceEpoch() / 1000.0;
+    for (const QJsonValue &v : m_jobs["jobs"].toArray()) {
+        if (v["state"] == "running") {
+            ++running;
+            if (now - v["started_at"].toDouble() > longest) {
+                longest = now - v["started_at"].toDouble();
+                who = v["worker"].toString();
+            }
+        } else if (v["state"] == "queued") {
+            ++queued;
+        }
+    }
+    if (!running && !queued) {
+        if (m_jobsChip) {
+            m_jobsChip->hide();
+            m_jobsChip->deleteLater();
+            m_jobsChip = nullptr;
+        }
+        return;
+    }
+    if (!m_jobsChip) {
+        m_jobsChip = new QPushButton;
+        m_jobsChip->setObjectName("jobsChip");
+        m_jobsChip->setCursor(Qt::PointingHandCursor);
+        m_jobsChip->setToolTip("Open the Active tab: the jobs, their progress, and Stop");
+        connect(m_jobsChip, &QPushButton::clicked, this, [this] {
+            m_workToggle->setChecked(true);
+            showPanel(ActiveTab);
+        });
+        addBlock(m_jobsChip);
+        m_blocks->setAlignment(m_jobsChip, Qt::AlignLeft);
+    } else if (m_blocks->indexOf(m_jobsChip) != m_blocks->count() - 2) {
+        m_blocks->removeWidget(m_jobsChip);   // it stays the last thing in the chat
+        addBlock(m_jobsChip);
+        m_blocks->setAlignment(m_jobsChip, Qt::AlignLeft);
+    }
+    QStringList bits;
+    for (const QJsonValue &w : m_jobs["workers"].toArray())   // by the name the panel shows it under
+        if (w["name"].toString() == who && !w["label"].toString().isEmpty())
+            who = w["label"].toString();
+    if (running == 1)
+        bits << QStringLiteral("%1 is working on a task · %2").arg(who, seconds(longest));
+    else if (running)
+        bits << QStringLiteral("%1 worker jobs running · the longest %2").arg(running).arg(seconds(longest));
+    if (queued)
+        bits << (queued == 1 ? QStringLiteral("1 waiting") : QStringLiteral("%1 waiting").arg(queued));
+    // The dot pulses with the seconds, so that the line looks alive.
+    const bool on = (QDateTime::currentSecsSinceEpoch() % 2) == 0;
+    m_jobsChip->setText(QStringLiteral("%1  %2").arg(on ? QStringLiteral("●") : QStringLiteral("○"),
+                                                    bits.join(QStringLiteral(" · "))));
 }
 
 namespace {
 QString seconds(double s) {
     const qint64 n = qMax<qint64>(0, qint64(s));
     return n < 120 ? QStringLiteral("%1 s").arg(n) : QStringLiteral("%1 min %2 s").arg(n / 60).arg(n % 60);
-}
-
-// One job, for the Active and Workers tabs: state, times, the task, and the
-// answer or error in its tooltip.
-QWidget *jobCard(const QJsonObject &j, bool withWorker) {
-    const QString state = j["state"].toString();
-    const double now = QDateTime::currentMSecsSinceEpoch() / 1000.0;
-    const double started = j["started_at"].toDouble(), finished = j["finished_at"].toDouble();
-    QString when;
-    if (state == "queued")
-        when = QStringLiteral("waiting %1").arg(seconds(now - j["created_at"].toDouble()));
-    else if (state == "running")
-        when = QStringLiteral("running %1").arg(seconds(now - started));
-    else if (started > 0)
-        when = QStringLiteral("%1 in %2").arg(state, seconds(finished - started));
-    else
-        when = state;
-    const QString dot = state == "running" ? QStringLiteral("#3fb950") : state == "queued" ? style::subtleColor()
-                      : state == "done"    ? QStringLiteral("#3fb950") : QStringLiteral("#d1453b");
-    QStringList bits{QStringLiteral("<b>job %1</b>").arg(j["id"].toInt())};
-    if (withWorker)
-        bits << j["worker"].toString().toHtmlEscaped();
-    bits << when;
-    if (!j["effort"].toString().isEmpty())
-        bits << QStringLiteral("effort %1").arg(j["effort"].toString());
-    if (j["tool_calls"].toInt())
-        bits << QStringLiteral("%1 tool call(s)").arg(j["tool_calls"].toInt());
-    QString task = j["task"].toString().simplified();
-    if (task.size() > 160)
-        task = task.left(160) + QStringLiteral("…");
-    auto *card = new QLabel(QStringLiteral("<span style='color:%1'>●</span> %2<br><span style='color:%3'>%4</span>")
-                                .arg(dot, bits.join(QStringLiteral(" · ")), style::subtleColor(), task.toHtmlEscaped()));
-    card->setObjectName("jobCard");
-    card->setWordWrap(true);
-    card->setTextFormat(Qt::RichText);
-    const QString more = state == "failed" ? j["error"].toString() : j["answer"].toString();
-    card->setToolTip(more.isEmpty() ? j["task"].toString() : more.left(600));
-    return card;
 }
 
 void clearList(QVBoxLayout *list) {
@@ -2147,9 +2222,11 @@ void ChatPage::drawRunCode() {
 }
 
 ChatPage::Run *ChatPage::findRun(const QString &callId, const QString &approvalId) {
-    for (Run &r : m_runs)
-        if ((!callId.isEmpty() && r.callId == callId) || (!approvalId.isEmpty() && r.approvalId == approvalId))
-            return &r;
+    // The newest first: a chat saved by an older Codex chat may use one id in several messages.
+    for (auto it = m_runs.rbegin(); it != m_runs.rend(); ++it)
+        if ((!callId.isEmpty() && it->callId == callId && !it->done) ||
+            (!approvalId.isEmpty() && it->approvalId == approvalId))
+            return &*it;
     return nullptr;
 }
 
@@ -2499,4 +2576,263 @@ void ChatPage::withdrawApprovals() {
         QFile::remove(dir + '/' + id + ".json");   // the server sees it gone: not run
         markApprovalGone(id, QStringLiteral("Withdrawn: you stopped the reply."));
     }
+}
+
+// ---- worker jobs: their cards, the job page, Stop -----------------------------------
+
+// One job, for the Active and Workers tabs: state, times and the task, with
+// Details (the job page) and, while it runs or waits, Stop.
+QWidget *ChatPage::jobCard(const QJsonObject &j, bool withWorker) {
+    const int id = j["id"].toInt();
+    const QString state = j["state"].toString();
+    const double now = QDateTime::currentMSecsSinceEpoch() / 1000.0;
+    const double started = j["started_at"].toDouble(), finished = j["finished_at"].toDouble();
+    const bool live = state == "running" || state == "queued";
+    QString when;
+    if (state == "queued")
+        when = QStringLiteral("waiting %1").arg(seconds(now - j["created_at"].toDouble()));
+    else if (state == "running")
+        when = QStringLiteral("running %1").arg(seconds(now - started));
+    else if (state == "cancelled" && j["stopped_by_user"].toBool())
+        when = started > 0 ? QStringLiteral("stopped by you after %1").arg(seconds(finished - started))
+                           : QStringLiteral("stopped by you");
+    else if (started > 0)
+        when = QStringLiteral("%1 in %2").arg(state, seconds(finished - started));
+    else
+        when = state;
+    const QString dot = state == "running" ? QStringLiteral("#3fb950") : state == "queued" ? style::subtleColor()
+                      : state == "done"    ? QStringLiteral("#3fb950") : QStringLiteral("#d1453b");
+    QStringList bits{QStringLiteral("<b>job %1</b>").arg(id)};
+    if (withWorker)
+        bits << j["worker"].toString().toHtmlEscaped();
+    bits << when;
+    if (!j["effort"].toString().isEmpty())
+        bits << QStringLiteral("effort %1").arg(j["effort"].toString());
+    if (j["tool_calls"].toInt())
+        bits << QStringLiteral("%1 tool call(s)").arg(j["tool_calls"].toInt());
+    QString task = j["task"].toString().simplified();
+    if (task.size() > 160)
+        task = task.left(160) + QStringLiteral("…");
+
+    auto *box = new QFrame;
+    box->setObjectName("jobBox");
+    box->setProperty("job", id);
+    auto *v = new QVBoxLayout(box);
+    v->setContentsMargins(8, 6, 8, 4);
+    v->setSpacing(2);
+    auto *text = new QLabel(QStringLiteral("<span style='color:%1'>●</span> %2<br><span style='color:%3'>%4</span>")
+                                .arg(dot, bits.join(QStringLiteral(" · ")), style::subtleColor(), task.toHtmlEscaped()));
+    text->setObjectName("jobCard");
+    text->setWordWrap(true);
+    text->setTextFormat(Qt::RichText);
+    const QString more = state == "failed" ? j["error"].toString() : j["answer"].toString();
+    text->setToolTip(more.isEmpty() ? j["task"].toString() : more.left(600));
+    v->addWidget(text);
+    auto *row = new QHBoxLayout;
+    row->setContentsMargins(0, 0, 0, 0);
+    auto *details = new QPushButton(live ? "Progress and details" : "Details");
+    details->setObjectName("jobDetails");
+    details->setFlat(true);
+    connect(details, &QPushButton::clicked, this, [this, id] { showJob(id); });
+    row->addWidget(details);
+    if (live) {
+        auto *stop = new QPushButton(m_stopping.contains(id) ? "Stopping…" : "Stop");
+        stop->setObjectName("jobStop");
+        stop->setFlat(true);
+        stop->setEnabled(!m_stopping.contains(id));
+        stop->setToolTip("Stop this job now. Its worker (and any claude or codex it runs) is ended, "
+                         "and the model is told you stopped it.");
+        connect(stop, &QPushButton::clicked, this, [this, id] { stopJob(id); });
+        row->addWidget(stop);
+    }
+    row->addStretch(1);
+    v->addLayout(row);
+    return box;
+}
+
+void ChatPage::showJob(int id) {
+    if (m_panelPages->currentIndex() != JobPage)
+        m_jobFrom = PanelTab(m_panelPages->currentIndex());
+    m_jobShown = id;
+    m_jobDetailSeen.clear();
+    m_workToggle->setChecked(true);
+    showPanel(JobPage);
+    m_jobScroll->verticalScrollBar()->setValue(0);
+}
+
+void ChatPage::stopJob(int id) {
+    const QString path = m_jobs["control_file"].toString();
+    if (path.isEmpty())
+        return;                               // (a delegate server too old to be told)
+    QJsonArray ids;
+    QFile in(path);
+    if (in.open(QIODevice::ReadOnly))
+        ids = QJsonDocument::fromJson(in.readAll()).object()["cancel"].toArray();
+    in.close();
+    if (!ids.contains(id))
+        ids.append(id);
+    QSaveFile out(path);
+    if (out.open(QIODevice::WriteOnly)) {
+        out.write(QJsonDocument(QJsonObject{{"cancel", ids}}).toJson(QJsonDocument::Compact));
+        out.commit();
+    }
+    m_stopping.insert(id);
+    refreshJobs();
+}
+
+// The job page: the job's state, task and context, every step it has taken
+// (from the delegate's jobs/<id>.json), what it is writing now, and its answer.
+void ChatPage::drawJob() {
+    if (!m_jobShown)
+        return;
+    QJsonObject j;                            // its line in the status file
+    for (const QJsonValue &v : m_jobs["jobs"].toArray())
+        if (v["id"].toInt() == m_jobShown)
+            j = v.toObject();
+    QByteArray data;
+    if (const QString dir = m_jobs["details_dir"].toString(); !dir.isEmpty()) {
+        QFile f(dir + QStringLiteral("/%1.json").arg(m_jobShown));
+        if (f.open(QIODevice::ReadOnly))
+            data = f.readAll();
+    }
+    const QJsonObject d = QJsonDocument::fromJson(data).object();
+    const QString state = j["state"].toString(d["state"].toString());
+    const bool live = state == "running" || state == "queued";
+    const double now = QDateTime::currentMSecsSinceEpoch() / 1000.0;
+    const auto timeLine = [&] {
+        const double started = j["started_at"].toDouble(), finished = j["finished_at"].toDouble();
+        QStringList bits;
+        if (state == "queued")
+            bits << QStringLiteral("waiting %1").arg(seconds(now - j["created_at"].toDouble()));
+        else if (state == "running")
+            bits << QStringLiteral("running %1").arg(seconds(now - started));
+        else if (state == "cancelled" && (j["stopped_by_user"].toBool() || d["stopped_by_user"].toBool()))
+            bits << QStringLiteral("stopped by you");
+        else
+            bits << (started > 0 ? QStringLiteral("%1 in %2").arg(state, seconds(finished - started)) : state);
+        if (!j["effort"].toString().isEmpty())
+            bits << QStringLiteral("effort %1").arg(j["effort"].toString());
+        if (j["tool_calls"].toInt())
+            bits << QStringLiteral("%1 tool call(s)").arg(j["tool_calls"].toInt());
+        return bits.join(QStringLiteral(" · "));
+    };
+    // Unchanged: only the time moves.
+    const QByteArray seen = data + state.toUtf8() + QByteArray::number(m_stopping.contains(m_jobShown));
+    if (seen == m_jobDetailSeen && m_jobTime) {
+        m_jobTime->setText(timeLine());
+        return;
+    }
+    m_jobDetailSeen = seen;
+    QScrollBar *bar = m_jobScroll->verticalScrollBar();
+    const bool atEnd = bar->value() >= bar->maximum() - 4 && bar->maximum() > 0;
+    const int at = bar->value();
+    clearList(m_jobDetail);
+    m_jobTime = nullptr;
+
+    if (j.isEmpty() && d.isEmpty()) {
+        m_jobDetail->addWidget(subtleLine(QStringLiteral("Job %1 is not in this chat's list any more.").arg(m_jobShown)));
+        m_jobDetail->addStretch(1);
+        return;
+    }
+    const QString label = d["label"].toString(j["worker"].toString());
+    auto *title = new QLabel(QStringLiteral("<b>Job %1</b> · %2").arg(m_jobShown).arg(label.toHtmlEscaped()));
+    title->setObjectName("jobTitle");
+    title->setWordWrap(true);
+    m_jobDetail->addWidget(title);
+    m_jobTime = new QLabel(timeLine());
+    m_jobTime->setObjectName("jobTime");
+    m_jobTime->setWordWrap(true);
+    m_jobDetail->addWidget(m_jobTime);
+    if (live) {
+        auto *stop = new QPushButton(m_stopping.contains(m_jobShown) ? "Stopping…" : "Stop this job");
+        stop->setObjectName("jobStop");
+        stop->setEnabled(!m_stopping.contains(m_jobShown));
+        connect(stop, &QPushButton::clicked, this, [this] { stopJob(m_jobShown); });
+        m_jobDetail->addWidget(stop, 0, Qt::AlignLeft);
+    }
+    const auto section = [this](const QString &name) {
+        auto *l = new QLabel(name.toUpper());
+        l->setObjectName("workTitle");
+        l->setContentsMargins(0, 8, 0, 0);
+        m_jobDetail->addWidget(l);
+    };
+    const auto plain = [this](const QString &text, bool dim) {
+        auto *view = new ChatMessageView;
+        view->setObjectName(dim ? "note" : "jobText");
+        if (dim)
+            view->dim();
+        view->showPlain(text);
+        m_jobDetail->addWidget(view);
+        return view;
+    };
+    section(QStringLiteral("Task"));
+    plain(d["task"].toString(j["task"].toString()), false);
+    if (const QString context = d["context"].toString(); !context.trimmed().isEmpty()) {
+        auto *toggle = new QToolButton;
+        toggle->setObjectName("showMore");
+        toggle->setAutoRaise(true);
+        toggle->setCheckable(true);
+        toggle->setText(QStringLiteral("Context the model gave it (%1 lines)").arg(context.count('\n') + 1));
+        m_jobDetail->addWidget(toggle, 0, Qt::AlignLeft);
+        ChatMessageView *view = plain(context, true);
+        view->hide();
+        connect(toggle, &QToolButton::toggled, view, &QWidget::setVisible);
+    }
+
+    section(QStringLiteral("Progress"));
+    const QJsonArray steps = d["progress"].toArray();
+    constexpr int kShown = 120;
+    if (steps.size() > kShown)
+        m_jobDetail->addWidget(subtleLine(QStringLiteral("%1 earlier steps not shown.").arg(steps.size() - kShown)));
+    for (qsizetype i = std::max<qsizetype>(0, steps.size() - kShown); i < steps.size(); ++i) {
+        const QJsonObject s = steps[i].toObject();
+        const QString kind = s["kind"].toString(), text = s["text"].toString();
+        if (kind == "tool") {
+            QString shown = text;
+            shown.replace(QLatin1String("__"), QStringLiteral(" · "));
+            plain(QStringLiteral("⚙ ") + shown.left(600), true);
+        } else if (kind == "result") {
+            const QStringList lines = text.split('\n');
+            QString preview = lines.mid(0, 4).join('\n').left(400);
+            if (preview != text)
+                preview += QStringLiteral("…");
+            plain(QStringLiteral("↳ ") + preview, true);
+        } else if (kind == "thinking") {
+            plain(QStringLiteral("Thinking: ") + text.simplified().left(400) + (text.size() > 400 ? "…" : ""), true);
+        } else if (kind == "text") {
+            auto *view = new ChatMessageView;
+            view->setObjectName("jobText");
+            view->showMarkdown(text);
+            m_jobDetail->addWidget(view);
+        } else {
+            plain(text, true);
+        }
+    }
+    if (const QString writing = d["writing"].toString(); live && !writing.trimmed().isEmpty()) {
+        m_jobDetail->addWidget(subtleLine(QStringLiteral("Writing now:")));
+        auto *view = new ChatMessageView;
+        view->setObjectName("jobText");
+        view->showMarkdown(writing);
+        m_jobDetail->addWidget(view);
+    }
+    if (steps.isEmpty() && d["writing"].toString().trimmed().isEmpty())
+        m_jobDetail->addWidget(subtleLine(data.isEmpty() ? QStringLiteral("No details were kept for this job.")
+                                          : live       ? QStringLiteral("Nothing yet: its steps show here as it takes them.")
+                                                       : QStringLiteral("It took no steps worth showing.")));
+    if (state == "done") {
+        section(QStringLiteral("Answer"));
+        auto *view = new ChatMessageView;
+        view->setObjectName("jobAnswer");
+        view->showMarkdown(d["answer"].toString(j["answer"].toString()));
+        m_jobDetail->addWidget(view);
+    } else if (!d["error"].toString(j["error"].toString()).isEmpty()) {
+        section(QStringLiteral("Why it ended"));
+        plain(d["error"].toString(j["error"].toString()), false);
+    }
+    m_jobDetail->addStretch(1);
+    // Keep the reader's place; follow the end while it is being followed.
+    QTimer::singleShot(0, this, [this, atEnd, at] {
+        QScrollBar *b = m_jobScroll->verticalScrollBar();
+        b->setValue(atEnd ? b->maximum() : at);
+    });
 }

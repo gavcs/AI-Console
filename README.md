@@ -216,6 +216,21 @@ on to other workers.
 Claude Code's own subagents can only run Claude models, which is why workers go
 through an MCP tool rather than through Claude Code itself.
 
+While jobs run or wait, a line at the end of the chat says so (which worker,
+for how long, how many wait), after the reply too; clicking it opens the
+**Active** tab. Each job's card there (and on **Workers**) has **Progress and
+details**: the whole task and the context the model gave it, each step the
+worker has taken so far (what it wrote, its tool calls and their results), what
+it is writing now, and then its answer or why it ended. **Stop** ends a job
+there and then, the worker's `claude` or `codex` included, and the model is
+told that you stopped it. A job's details are kept next to the status file, in
+`jobs/<id>.json`.
+
+In a Codex chat, the delegate server is started once for the whole chat and
+Codex reaches it over HTTP (on 127.0.0.1, at an address with a random path):
+Codex starts its MCP servers anew for each message, and the jobs would
+otherwise end with the message that started them.
+
 ## Claude Code
 
 Choose the **Claude Code** provider on the start page. The chat works the same way,
@@ -467,7 +482,8 @@ Panel** or ⌃⌘P hides and shows it; the app remembers), with six tabs:
   (and their Sub-agents), then **Apply**: the agent starts again with them and
   carries on with the same conversation. **Undo** forgets the changes.
 - **Active**: the reply being written (its prompt, tool calls and time so far),
-  and the worker jobs running or waiting, with their times.
+  and the worker jobs running or waiting, with their times, their progress and
+  details, and Stop.
 - **History**: the model's work for each prompt (see below).
 - **Workers**: each worker, what it is suited to, and all of its jobs, newest
   first; hover over a job for its answer or its error.

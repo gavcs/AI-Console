@@ -64,7 +64,8 @@ if "fail" in prompt:
 if "slow" in prompt:
     time.sleep(30)
 
-servers = [a.split("=", 1)[0].split(".")[1] for a in argv if a.startswith("mcp_servers.") and ".command=" in a]
+servers = [a.split("=", 1)[0].split(".")[1] for a in argv
+           if a.startswith("mcp_servers.") and (".command=" in a or ".url=" in a)]
 if "tool" in prompt and servers:
     call = {"id": "item_1", "type": "mcp_tool_call", "server": servers[0], "tool": "lookup",
             "arguments": {"q": "x"}, "result": None, "error": None, "status": "in_progress"}

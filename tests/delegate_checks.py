@@ -159,6 +159,34 @@ async def run(config, log_path):
                 check("You are the model claude-haiku-5-5." in argv[argv.index("--append-system-prompt") + 1]
                       and "Context:\nA test." in cap["stdin"], "it is told what it is, and given the context")
                 del mcp
+                jid = job_id(await call(session, "delegate", task="Look around.", worker="claude-haiku-5-5",
+                                        context="Some context."))
+                await call(session, "job_result", job=jid, wait_seconds=30)
+                details = json.load(open(os.path.join(TMP, "jobs", f"{jid}.json")))
+                steps = [(s["kind"], s["text"]) for s in details["progress"]]
+                check(details["task"] == "Look around." and details["context"] == "Some context."
+                      and ("text", "Looking it up.") in steps and ("result", "a.txt") in steps
+                      and any(k == "tool" and v.startswith("mcp__files__list_dir  path: .") for k, v in steps)
+                      and details["state"] == "done" and "claude worker answer" in details["answer"],
+                      "a job's details file has its task, context, each step (text, tool call, result) and answer")
+                status = json.load(open(os.path.join(TMP, "delegate_jobs.json")))
+                check(status["pid"] > 0 and status["details_dir"] == os.path.join(TMP, "jobs")
+                      and status["control_file"] == os.path.join(TMP, "control.json"),
+                      "the status file says where the details are, where to ask for a stop, and its process")
+                jid = job_id(await call(session, "delegate", task="A slow worker task.", worker="claude-haiku-5-5"))
+                await until_state(session, jid, "running", 10)
+                for _ in range(50):              # until it has started its steps
+                    if os.path.exists(os.path.join(TMP, "jobs", f"{jid}.json")) and json.load(
+                            open(os.path.join(TMP, "jobs", f"{jid}.json")))["progress"]:
+                        break
+                    await asyncio.sleep(0.1)
+                t0 = time.time()
+                json.dump({"cancel": [int(jid)]}, open(os.path.join(TMP, "control.json"), "w"))
+                text = await until_state(session, jid, "stopped by the user", 10)
+                details = json.load(open(os.path.join(TMP, "jobs", f"{jid}.json")))
+                check("stopped by the user" in text and time.time() - t0 < 8 and details["state"] == "cancelled"
+                      and details["stopped_by_user"] and not os.path.exists(os.path.join(TMP, "control.json")),
+                      "Stop in the app (control.json) stops a running job, and the model is told the user stopped it")
 
                 # a Codex worker: one `codex exec` run per task, not kept in Codex's history
                 text = await call(session, "job_result", wait_seconds=30, job=job_id(
@@ -312,6 +340,38 @@ async def run(config, log_path):
     check(KEY not in open(log_path).read(), "the API key appears in no log line")
 
 
+async def http_checks(config_path):
+    """--http: the server outlives a client, and so do its jobs (a Codex chat connects once per message)."""
+    from mcp.client.streamable_http import streamablehttp_client
+    port = free_port()
+    proc = subprocess.Popen([sys.executable, os.path.join(ROOT, "python", "mcp_delegate.py"), "--config", config_path,
+                             "--http", str(port), "--path", "/secret-path/mcp"], stderr=subprocess.DEVNULL)
+    try:
+        for _ in range(100):
+            try:
+                socket.create_connection(("127.0.0.1", port), 0.2).close()
+                break
+            except OSError:
+                time.sleep(0.1)
+        url = f"http://127.0.0.1:{port}/secret-path/mcp"
+        async with streamablehttp_client(url) as (r, w, _), ClientSession(r, w) as s:
+            await s.initialize()
+            first = await call(s, "delegate", task="A slow worker task.", worker="claude-haiku-5-5")
+        async with streamablehttp_client(url) as (r, w, _), ClientSession(r, w) as s:   # the next message
+            await s.initialize()
+            second = await call(s, "delegate", task="Say hi.", worker="claude-haiku-5-5")
+            still = await call(s, "job_result", job=job_id(first), wait_seconds=1)
+            await call(s, "cancel_job", job=job_id(first))
+        check(job_id(first) != job_id(second) and ": running" in still,
+              "over HTTP, a job outlives the client that started it, and job numbers go on")
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+    status = json.load(open(os.path.join(TMP, "delegate_jobs.json")))
+    check(all(j["state"] not in ("running", "queued") for j in status["jobs"]),
+          "when the server ends, no job is left marked running")
+
+
 def main():
     cap_a, cap_b = os.path.join(TMP, "delegate_cap_a.json"), os.path.join(TMP, "delegate_cap_b.json")
     port_a, model_a = start_model(cap_a, "worker answer: 42")
@@ -347,7 +407,9 @@ def main():
                 "system": "Extra worker instructions.",
             }, f)
         print("delegate")
-        asyncio.run(asyncio.wait_for(run(config, os.path.join(TMP, "delegate.log")), 90))
+        asyncio.run(asyncio.wait_for(run(config, os.path.join(TMP, "delegate.log")), 120))
+        print("delegate over HTTP")
+        asyncio.run(asyncio.wait_for(http_checks(config), 60))
     except Exception as e:  # noqa: BLE001 - one failure, with the reason
         check(False, f"the run went through ({type(e).__name__}: {e})")
         try:

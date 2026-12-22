@@ -46,7 +46,10 @@ import glob
 import json
 import os
 import re
+import secrets
 import shutil
+import socket
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -234,6 +237,64 @@ class StartFailed(RuntimeError):
     """Codex cannot be used (not found, not signed in)."""
 
 
+HELPERS: list[subprocess.Popen] = []      # servers this chat started itself (stopped when it ends)
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+async def serve_delegate_over_http(servers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The delegate server (workers), started once for the whole chat and reached over HTTP.
+
+    Codex opens the session's MCP servers for each message (one `codex exec`
+    each) and closes them when its answer is done; started that way the
+    delegate would end with every message, and so would the worker jobs it is
+    running, its job numbers starting from 1 again. Its address has a random
+    path, and it listens on 127.0.0.1 only.
+    """
+    out = []
+    for s in servers:
+        if s.get("name") != "delegate" or s.get("transport", "stdio") != "stdio" or not s.get("command"):
+            out.append(s)
+            continue
+        port, path = _free_port(), f"/{secrets.token_urlsafe(16)}/mcp"
+        env = dict(os.environ, **(s.get("env") or {}))
+        proc = subprocess.Popen([s["command"], *(s.get("args") or []), "--http", str(port), "--path", path],
+                                env=env, cwd=s.get("cwd") or None, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL)   # its log lines (stderr) go to the chat's log
+        HELPERS.append(proc)
+        for _ in range(200):
+            if proc.poll() is not None:
+                break
+            with contextlib.suppress(OSError):
+                socket.create_connection(("127.0.0.1", port), 0.2).close()
+                break
+            await asyncio.sleep(0.1)
+        else:
+            proc.poll()
+        if proc.returncode is not None:
+            log(f"[mcp] delegate: could not start it over HTTP (exit code {proc.returncode}); "
+                "worker jobs end with each message")
+            out.append(s)
+            continue
+        out.append({"name": "delegate", "transport": "http", "url": f"http://127.0.0.1:{port}{path}"})
+    return out
+
+
+def stop_helpers() -> None:
+    for proc in HELPERS:
+        if proc.poll() is None:
+            proc.terminate()
+    for proc in HELPERS:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=8)     # it marks the jobs it was running as ended
+        if proc.poll() is None:
+            proc.kill()
+
+
 class CodexSession:
     """One conversation, answered one `codex exec` run at a time."""
 
@@ -278,6 +339,7 @@ class CodexSession:
         elif self.history.messages:
             self.carry_over = saved.transcript(self.history.messages)
             log(f"[codex] continuing a saved conversation ({len(self.history.messages)} messages) in a new Codex thread")
+        self.servers = await serve_delegate_over_http(self.servers)
         return await self._tool_names()
 
     async def _tool_names(self) -> list[str]:
@@ -321,6 +383,8 @@ class CodexSession:
         self._stopping = False
         self.history.append(saved.user_message(text, attachments))
         extras = {"_model": self.label}
+        # Codex numbers a message's items from 1 again ("item_1") each time: made unique in this chat.
+        turn = f"m{len(self.history.messages)}-"
         with tempfile.TemporaryDirectory(prefix="ai-console-codex-") as tmp:
             images, attached = write_images(attachments, tmp)
             prompt = text + (("\n\n" + attached) if attached else "")
@@ -357,7 +421,7 @@ class CodexSession:
                 elif kind == "item.started" and itype == "mcp_tool_call":
                     name = f"{item.get('server', '')}__{item.get('tool', '')}"
                     args = item.get("arguments") if isinstance(item.get("arguments"), dict) else {}
-                    call = {"id": item.get("id", ""), "type": "function",
+                    call = {"id": turn + str(item.get("id", "")), "type": "function",
                             "function": {"name": name, "arguments": json.dumps(args)}}
                     if calling is None:
                         calling = {"role": "assistant", "content": text_buf or None, "tool_calls": [], **extras}
@@ -375,8 +439,8 @@ class CodexSession:
                             json.dumps(item.get("result"))
                     result = result[:MAX_TOOL_RESULT_CHARS]
                     name = f"{item.get('server', '')}__{item.get('tool', '')}"
-                    emit({"type": "tool_result", "id": item.get("id", ""), "name": name, "content": result})
-                    self.history.append({"role": "tool", "tool_call_id": item.get("id", ""), "content": result})
+                    emit({"type": "tool_result", "id": turn + str(item.get("id", "")), "name": name, "content": result})
+                    self.history.append({"role": "tool", "tool_call_id": turn + str(item.get("id", "")), "content": result})
                     calling = None
                 elif kind == "item.completed" and itype == "reasoning" and item.get("text"):
                     emit({"type": "thinking", "content": item["text"]})
@@ -495,6 +559,7 @@ def main(argv: list[str] | None = None) -> int:
         pass
     finally:
         sys.stdout.flush()
+        stop_helpers()
     os._exit(code)
 
 

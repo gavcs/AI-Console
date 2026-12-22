@@ -6,6 +6,7 @@
 #include <QJsonObject>
 #include <QProcess>
 #include <QProcessEnvironment>
+#include <QSet>
 #include <QStringList>
 #include <QTimer>
 #include <QWidget>
@@ -144,7 +145,7 @@ private:
     void showWork(int turn);                  // open the History tab on that prompt's page
 
     // the panel
-    enum PanelTab { ChatTab, ActiveTab, HistoryTab, WorkersTab, RunsTab, LogTab };
+    enum PanelTab { ChatTab, ActiveTab, HistoryTab, WorkersTab, RunsTab, LogTab, JobPage /* no tab: one job */ };
     void showPanel(PanelTab tab);
     void buildResources();                    // the Chat tab's MCP servers and workers, from m_config
     void resourcesChanged();                  // a box was ticked: enable Apply
@@ -152,6 +153,11 @@ private:
     void refreshJobs();                       // read the delegate's status file; redraw Active and Workers
     void drawActive();
     void drawWorkers();
+    QWidget *jobCard(const QJsonObject &job, bool withWorker);   // with Details, and Stop while it runs
+    void showJob(int id);                     // the job page: one job in full, with its progress
+    void drawJob();
+    void stopJob(int id);                     // ask the delegate server to stop it
+    void updateJobsChip();                    // the transcript's "worker jobs still running" line
     void drawUsage();                         // the Chat tab's Usage section
     // The code runner (python/mcp_sandbox.py). Each run has a card on the Runs
     // tab: made from the model's tool call (or, for a worker's run, from its
@@ -275,4 +281,12 @@ private:
     QVBoxLayout    *m_runsList     = nullptr; // Runs tab
     QLabel         *m_runsEmpty    = nullptr;
     QPushButton    *m_approvalChip = nullptr; // transcript: a run waits for you
+    QPushButton    *m_jobsChip     = nullptr; // transcript: worker jobs still running
+    int             m_jobShown     = 0;       // the job page's job
+    PanelTab        m_jobFrom      = ActiveTab;   // the tab it was opened from (Back)
+    QVBoxLayout    *m_jobDetail    = nullptr;
+    QScrollArea    *m_jobScroll    = nullptr;
+    QByteArray      m_jobDetailSeen;          // its details file, as last drawn
+    QLabel         *m_jobTime      = nullptr; // its state and time, counted up each second
+    QSet<int>       m_stopping;               // jobs the user stopped, until they end
 };

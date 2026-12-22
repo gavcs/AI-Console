@@ -177,6 +177,33 @@ def main():
     check(any(e["type"] == "error" and "asked to fail" in e["message"] for e in ev), "a failed turn is reported")
     a.close()
 
+    # With workers: the delegate is started once, over HTTP, so its jobs outlive each message.
+    dcfg = os.path.join(TMP, "delegate.json")
+    with open(dcfg, "w") as f:
+        json.dump({"workers": [], "mcp_servers": [], "status_file": os.path.join(TMP, "delegate_jobs.json")}, f)
+    cfg2 = os.path.join(TMP, "codex_session2.json")
+    with open(cfg2, "w") as f:
+        json.dump({"history": os.path.join(TMP, "codex_hist2", "messages.json"), "label": "Codex",
+                   "mcp_servers": [{"name": "delegate", "transport": "stdio", "command": sys.executable,
+                                    "args": [os.path.join(ROOT, "python", "mcp_delegate.py"), "--config", dcfg]}]}, f)
+    os.makedirs(os.path.join(TMP, "codex_hist2"), exist_ok=True)
+    c = Agent(cfg2)
+    c.read_until({"ready"})
+    ids, urls = [], []
+    for _ in range(2):
+        c.send({"type": "user", "content": "Please use the tool, then answer."})
+        ev = c.read_until({"done"})
+        ids += [e["id"] for e in ev if e["type"] == "tool_call"]
+        argv = runs()[-1]["argv"]
+        configs = [argv[i + 1] for i, x in enumerate(argv) if x == "-c"]
+        urls += [x for x in configs if x.startswith("mcp_servers.delegate.url=")]
+        check(not any(x.startswith("mcp_servers.delegate.command=") for x in configs),
+              "with workers, Codex is given the delegate's address, not a command to start it each message")
+    check(len(urls) == 2 and urls[0] == urls[1] and '"http://127.0.0.1:' in urls[0],
+          "...the same delegate for every message, on this Mac only")
+    check(len(ids) == 2 and ids[0] != ids[1], f"tool calls of different messages have different ids ({ids})")
+    c.close()
+
     # Not signed in: it says so and ends.
     b = Agent(cfg, env={"FAKE_CODEX_LOGGED_OUT": "1"})
     out = b.p.stdout.read()

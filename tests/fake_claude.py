@@ -11,8 +11,10 @@ What a turn does depends on words in the user's message:
   "hidden"   reasons without sending any reasoning text, then answers
   "slow"     writes one word every 0.1 s for 10 s, and can be interrupted
 
-With --output-format json (one task, as a worker is run by mcp_delegate.py)
-it reads the prompt from stdin, answers "claude worker answer: <the prompt's
+With --output-format json or stream-json and no --input-format (one task, as
+a worker is run by mcp_delegate.py) it reads the prompt from stdin (stream-json:
+first a few steps, a text, a tool call and its result; "slow worker" in the
+prompt then waits 30 s), answers "claude worker answer: <the prompt's
 last line>" as one JSON result, and records that run in $FAKE_CLAUDE_CAPTURE
 too (if set). Like the real one, it refuses to run inside another Claude Code
 session ($CLAUDECODE set).
@@ -37,7 +39,8 @@ for option in ("--thinking-display", "--effort"):
 
 capture = {"argv": sys.argv[1:], "cwd": os.getcwd(), "stdin": []}
 
-if "--output-format" in sys.argv and sys.argv[sys.argv.index("--output-format") + 1] == "json":
+FORMAT = sys.argv[sys.argv.index("--output-format") + 1] if "--output-format" in sys.argv else ""
+if FORMAT == "json" or (FORMAT == "stream-json" and "--input-format" not in sys.argv):
     if os.environ.get("CLAUDECODE"):
         sys.stderr.write("Error: Claude Code cannot be launched inside another Claude Code session.\n")
         sys.exit(1)
@@ -47,6 +50,15 @@ if "--output-format" in sys.argv and sys.argv[sys.argv.index("--output-format") 
         with open(os.environ["FAKE_CLAUDE_CAPTURE"], "w", encoding="utf-8") as f:
             json.dump(capture, f, indent=2)
     last = prompt.strip().splitlines()[-1] if prompt.strip() else ""
+    if FORMAT == "stream-json":                  # its steps first, as a worker's progress
+        for ev in ({"type": "system", "subtype": "init"},
+                   {"type": "assistant", "message": {"content": [{"type": "text", "text": "Looking it up."},
+                       {"type": "tool_use", "id": "t1", "name": "mcp__files__list_dir", "input": {"path": "."}}]}},
+                   {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1",
+                                                             "content": [{"type": "text", "text": "a.txt"}]}]}}):
+            print(json.dumps(ev), flush=True)
+        if "slow worker" in prompt:              # long enough to be stopped
+            time.sleep(30)
     print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "num_turns": 1,
                       "result": f"claude worker answer: {last}"}))
     sys.exit(0)

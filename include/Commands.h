@@ -94,6 +94,8 @@ inline LaunchConfig resolved(LaunchConfig c) {
     c.backend  = p.isClaudeCode() ? LaunchConfig::Backend::ClaudeCode
                : p.isCodex()      ? LaunchConfig::Backend::Codex
                                   : LaunchConfig::Backend::LocalModel;
+    if (c.backend == LaunchConfig::Backend::Codex)
+        c.model = codex::idFor(c.model);      // a chat saved with the model's name works too
     return c;
 }
 

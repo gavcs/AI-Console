@@ -403,6 +403,21 @@ static void checkPersistent() {
         check(!box->isVisibleTo(&page) && !box->isChecked() && !page.config().persistent,
               "a model without it hides the box, and untick it");
     }
+    {
+        // An older start page remembered the model by its name, and a chat may be saved with it.
+        QSettings().setValue("provider", "codex");
+        QSettings().setValue("model/codex", "GPT-6-Luna");
+        LaunchPage page;
+        pickProvider(&page, "codex");
+        check(page.config().model == "gpt-6-luna",
+              "a Codex model remembered by its name is started by its id");
+        LaunchConfig saved;
+        saved.provider = "codex";
+        saved.model = "GPT-6-Luna";
+        check(commands::resolved(saved).model == "gpt-6-luna", "...and so is a chat saved with the name");
+        QSettings().remove("model/codex");
+        QSettings().remove("provider");
+    }
     if (home.isEmpty())
         qunsetenv("CODEX_HOME");
     else

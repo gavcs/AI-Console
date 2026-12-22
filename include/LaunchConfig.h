@@ -147,6 +147,19 @@ inline QString name(const QString &id) {
     return {};
 }
 
+// The id Codex wants for what may be a model's name: "gpt-6-astra" for
+// "GPT-6-Astra" (as an older start page saved it); anything else as it is.
+inline QString idFor(const QString &text) {
+    const QString t = text.trimmed();
+    for (const Model &m : models())
+        if (m.id == t)
+            return t;
+    for (const Model &m : models())
+        if (m.name.compare(t, Qt::CaseInsensitive) == 0 || m.id.compare(t, Qt::CaseInsensitive) == 0)
+            return m.id;
+    return t;
+}
+
 } // namespace codex
 
 // What the user picked on the launch screen. Handed to whichever session

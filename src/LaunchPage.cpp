@@ -306,11 +306,20 @@ QString LaunchPage::modelId() const {
     if (i >= 0 && m_model->itemText(i) == m_model->currentText())
         return m_model->itemData(i).toString();
     const QString typed = m_model->currentText().trimmed();
-    return currentProvider().isClaudeCode() ? claude::idFor(typed) : typed;
+    // A model's name typed (or remembered) instead of picked: its id, if it is listed.
+    for (int k = 0; k < m_model->count(); ++k)
+        if (!m_model->itemData(k).toString().isEmpty() &&
+            m_model->itemText(k).compare(typed, Qt::CaseInsensitive) == 0)
+            return m_model->itemData(k).toString();
+    return currentProvider().isClaudeCode() ? claude::idFor(typed)
+         : currentProvider().isCodex()      ? codex::idFor(typed)
+                                            : typed;
 }
 
 void LaunchPage::showModel(const QString &id) {
-    const int listed = m_model->findData(currentProvider().isClaudeCode() ? claude::idFor(id) : id);
+    int listed = m_model->findData(currentProvider().isClaudeCode() ? claude::idFor(id) : id);
+    if (listed < 0 && !id.isEmpty())          // remembered by its name (as older versions did)
+        listed = m_model->findText(id, Qt::MatchFixedString);
     if (listed >= 0)
         m_model->setCurrentIndex(listed);
     else
@@ -322,7 +331,7 @@ void LaunchPage::providerChanged() {
     const ProviderConfig p = currentProvider();
     QSettings settings;
     if (!m_shownProvider.isEmpty() && m_shownProvider != p.id)   // remember the model chosen for the one we leave
-        settings.setValue("model/" + m_shownProvider, m_model->currentText().trimmed());
+        settings.setValue("model/" + m_shownProvider, modelId());   // (the box still shows the one we leave)
     m_shownProvider = p.id;
 
     const QSignalBlocker block(m_model);
@@ -985,7 +994,7 @@ bool LaunchPage::confirmStart(const LaunchConfig &c) {
         return false;
     QSettings s;
     s.setValue("provider", c.provider);
-    s.setValue("model/" + c.provider, m_model->currentText().trimmed());
+    s.setValue("model/" + c.provider, modelId());   // the id: a name can't be told apart from a typed id
     s.setValue("effort", m_effort->level());
     QJsonArray workers;
     for (const WorkerChoice &w : c.workers)

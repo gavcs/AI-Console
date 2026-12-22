@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Code runner MCP server (stdio): runs a model's code in a sandbox, after you say yes.
 
-Tools: run_code, list_files, read_file. The code runs in the chat's own
+Tools: run_code, install_tools, list_files, read_file, recent_runs. The code runs in the chat's own
 workspace folder, inside macOS's Seatbelt sandbox (see sandbox.py): no
 network, nothing of yours readable, writes only to the workspace.
 
@@ -23,6 +23,12 @@ server only reads:
   {"mode": "all"}  "Allow all": every run goes ahead without asking.
 Either way two kinds of run always ask: one that wants a folder of yours, and
 root (or powers, which are root there) in Docker.
+
+install_tools asks too (a request with "kind": "install"), and only Allow all
+lets one go ahead without asking. It installs into the chat's box (--box, by
+default "box" next to the workspace): as root and with the network, for the
+install only. Runs after it find what it installed, each still with only
+what it was allowed.
 
 Once an approved run is done, its report is also written next to its request
 (<id>.result.json), so the chat shows it even if the model stopped waiting for
@@ -59,6 +65,7 @@ WORKSPACE = Path.home() / ".ai-console-sandbox"
 APPROVALS: Path | None = None
 ALLOW_FILE: Path | None = None
 WHO = ""                          # who asks, shown with the request (a worker's name)
+BOX = ""                          # the chat's box (what installs put in the system), see sandbox.py
 BACKEND = "auto"                  # auto | apple | docker | seatbelt (sandbox.py choose())
 _pending: set[Path] = set()
 PARENT = os.getppid()             # whoever started it: if it is gone, nobody waits for an answer
@@ -72,7 +79,10 @@ mcp = FastMCP("sandbox", log_level="WARNING", instructions=(
     "Ask for network, a folder, root or powers only when the task needs it, and say why in `purpose`. "
     "By default a run is your user with no special powers; `powers` gives only what a tool needs "
     "(net_raw for ping or nmap SYN scans, net_admin, ptrace for gdb or strace, net_bind_service), "
-    "and `root` gives root. Those need an Apple container or Docker, not Seatbelt. The user has no way to run code in this sandbox themselves: when they ask "
+    "and `root` gives root. Those need an Apple container or Docker, not Seatbelt. "
+    "When a task needs a tool the image lacks (nmap, binwalk, a Python or npm package), ask for it with "
+    "install_tools: the user approves it, and it stays in this chat's box for later runs (python, bash and "
+    "sh share one box; javascript has its own). Don't try to download tools from inside run_code. The user has no way to run code in this sandbox themselves: when they ask "
     "for something to run, test or try in it, run it with run_code (they will see it and approve it) "
     "instead of handing them the code. Always wait for run_code to return before you end your reply: the "
     "user may take a while to approve it. If a run's result never reached you, recent_runs has it."))
@@ -115,6 +125,8 @@ def pre_allowed(request: dict) -> str:
     m = allow_mode()
     if m["mode"] == "all":
         return "allowed: Allow all is on for this chat"
+    if request.get("kind") == "install":
+        return ""                         # only Allow all: each install is a new thing
     if m["mode"] == "like":
         g = m["granted"]
         if ((not request.get("network") or g["network"]) and (not request.get("root") or g["root"])
@@ -146,7 +158,8 @@ def ask(request: dict) -> tuple[bool, str, str]:
     path = APPROVALS / f"{rid}.json"
     answer = APPROVALS / f"{rid}.answer.json"
     request = dict(request, id=rid, pid=os.getpid(), created=time.time(), who=WHO,
-                   can_always=not always_asks(request), always_asks=always_asks(request),
+                   can_always=not always_asks(request) and request.get("kind") != "install",
+                   always_asks=always_asks(request),
                    sandbox=sandbox.kind(BACKEND, request.get("language", "")), workspace=str(WORKSPACE))
     _pending.add(path)
     _write_json(path, request)
@@ -237,13 +250,79 @@ def run_code(language: str, code: str, purpose: str = "", files: dict[str, str] 
         report = f"sandbox: {sandbox.kind(BACKEND, lang)}\nNOT RUN: {how}"
     else:
         res = sandbox.run(lang, code, str(WORKSPACE), files=files, stdin=stdin, timeout=request["timeout"],
-                          network=bool(network), folder=folder, backend=BACKEND, root=root, powers=names)
+                          network=bool(network), folder=folder, backend=BACKEND, root=root, powers=names,
+                          box=BOX)
         report = sandbox.report(res, network=bool(network), folder=folder, note=how, root=root, powers=names)
     with _recent_lock:
         RECENT.append({"when": time.strftime("%H:%M:%S"), "language": lang, "purpose": request["purpose"],
                        "report": report})
     if rid and APPROVALS is not None and allowed:
         # For the chat's card, in case nobody waits for this answer any more.
+        with contextlib.suppress(OSError):
+            _write_json(APPROVALS / f"{rid}.result.json", {"report": report})
+    return report
+
+
+def _note_installed(manager: str, packages: list[str]) -> None:
+    """What the box has, for the chat to show (<box>/installed.json)."""
+    f = Path(BOX) / "installed.json"
+    try:
+        done = json.loads(f.read_text(encoding="utf-8")) if f.exists() else []
+    except (OSError, ValueError):
+        done = []
+    done.append({"manager": manager, "packages": packages, "when": time.strftime("%Y-%m-%d %H:%M")})
+    with contextlib.suppress(OSError):
+        Path(BOX).mkdir(parents=True, exist_ok=True)
+        _write_json(f, done)
+
+
+@mcp.tool()
+def install_tools(manager: str, packages: list[str], purpose: str = "") -> str:
+    """Ask the user to install tools in this chat's box, so later runs can use them. Returns how it went.
+
+    manager: apt (Debian packages: nmap, binwalk, gdb, radare2 ...; for python, bash and sh runs),
+        pip (Python packages; for python runs) or npm (global Node packages; for javascript runs).
+    packages: plain package names, optionally with a version (apt: name=version, pip: name==1.2,
+        npm: name@1.2). No web addresses, paths or options.
+    purpose: one line for the user: what the tools are for.
+    The install runs as root with the network, for the install only; the user sees where the
+    packages come from before saying yes. They stay in the box until the user resets it.
+    """
+    manager = (manager or "").strip().lower()
+    if isinstance(packages, str):
+        packages = packages.replace(",", " ").split()
+    packages = [str(p).strip() for p in packages or [] if str(p).strip()]
+    if refused := sandbox.install_refused(manager, packages):
+        return f"NOT INSTALLED: {refused}"
+    lang = sandbox.INSTALLERS[manager]["language"]
+    use, why = sandbox.choose(BACKEND, lang)
+    if use not in ("apple", "docker"):
+        return ("NOT INSTALLED: installing tools needs an Apple container or Docker; this chat's runs use "
+                "macOS Seatbelt" if use == "seatbelt" else f"NOT INSTALLED: {why}")
+    name = sandbox.kind(BACKEND, lang)
+    command = sandbox.install_command(manager, packages)
+    request = {"kind": "install", "language": lang, "manager": manager, "packages": packages,
+               "code": command, "code_cut": False, "purpose": purpose.strip()[:500], "files": [],
+               "network": True, "folder": "", "root": True, "powers": [], "use": use,
+               "timeout": sandbox.INSTALL_TIMEOUT,
+               "permissions": sandbox.install_permissions(use, name, manager, packages)}
+    allowed, how, rid = ask(request)
+    what = f"{manager}: {', '.join(packages)}"
+    if not allowed:
+        report = f"sandbox: {name}\nNOT INSTALLED ({what}): {how}"
+    else:
+        res = sandbox.install(manager, packages, str(WORKSPACE), BOX, backend=BACKEND)
+        report = sandbox.report(res, network=True, root=True, note=how)
+        if not res.error:
+            ok = res.exit_code == 0 and not res.stopped
+            if ok:
+                _note_installed(manager, packages)
+            report += ("\n" + (f"INSTALLED ({what}) in this chat's box: later runs can use it."
+                               if ok else f"THE INSTALL FAILED ({what}): see its output above."))
+    with _recent_lock:
+        RECENT.append({"when": time.strftime("%H:%M:%S"), "language": f"install ({manager})",
+                       "purpose": request["purpose"], "report": report})
+    if rid and APPROVALS is not None and allowed:
         with contextlib.suppress(OSError):
             _write_json(APPROVALS / f"{rid}.result.json", {"report": report})
     return report
@@ -292,12 +371,13 @@ def read_file(path: str, offset: int = 0, limit: int = 400) -> str:
 
 
 def main(argv=None):
-    global WORKSPACE, APPROVALS, ALLOW_FILE, WHO, BACKEND
+    global WORKSPACE, APPROVALS, ALLOW_FILE, WHO, BACKEND, BOX
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--workspace", required=True, help="the chat's workspace folder")
     ap.add_argument("--approvals", help="folder where requests wait for the app's answer")
     ap.add_argument("--allow-file", help="JSON the app writes: the chat's approval mode (see the top)")
     ap.add_argument("--who", default="", help="who is asking, shown with each request")
+    ap.add_argument("--box", default="", help="the chat's box (default: \"box\" next to the workspace)")
     ap.add_argument("--http", type=int, default=0, metavar="PORT",
                     help="serve MCP over HTTP on 127.0.0.1:PORT instead of stdio")
     ap.add_argument("--path", default="/mcp", help="with --http: the URL path to serve it at")
@@ -311,6 +391,7 @@ def main(argv=None):
     APPROVALS = Path(a.approvals).expanduser() if a.approvals else None
     ALLOW_FILE = Path(a.allow_file).expanduser() if a.allow_file else None
     WHO = a.who or os.environ.get("AI_CONSOLE_WORKER", "")
+    BOX = str(Path(a.box).expanduser() if a.box else WORKSPACE.parent / "box")
     BACKEND = a.sandbox
     if a.vm_helper:
         sandbox.VM_HELPER = a.vm_helper

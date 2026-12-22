@@ -249,6 +249,24 @@ async def server_checks():
         out = await call(s, "run_code", language="sh", code="echo allnet", network=True)
         check(len(ap.seen) == n and "Allow all is on" in out, "Allow all: a network run goes ahead without asking")
         ALLOW.unlink()
+        out = await call(s, "install_tools", manager="apt", packages=["nmap"], purpose="scan")
+        check(out.startswith("NOT INSTALLED") and "Apple container or Docker" in out and len(ap.seen) == n,
+              "install_tools in Seatbelt is refused without asking")
+        out = await call(s, "install_tools", manager="apt", packages=["http://x/y.deb"])
+        check(out.startswith("NOT INSTALLED") and "not a plain apt package name" in out,
+              "install_tools refuses what is not a plain package name")
+
+        # Which installs the chat's mode lets through: only Allow all.
+        import mcp_sandbox
+        mcp_sandbox.ALLOW_FILE = ALLOW
+        inst = {"kind": "install", "network": True, "root": True, "powers": [], "use": "apple"}
+        ALLOW.write_text(json.dumps({"mode": "like", "granted": {"network": True, "root": True, "powers": []}}))
+        like = mcp_sandbox.pre_allowed(inst)
+        ALLOW.write_text(json.dumps({"mode": "all"}))
+        every = mcp_sandbox.pre_allowed(inst)
+        ALLOW.unlink()
+        check(like == "" and "Allow all" in every and mcp_sandbox.always_asks(dict(inst, use="docker")) != "",
+              "an install asks even after Always (each is a new thing); Allow all lets it through, but not in Docker")
 
         listing = await call(s, "list_files")
         check("main.sh" in listing, "list_files shows the workspace")
@@ -428,6 +446,26 @@ def docker_checks():
           and any(x["label"] == "Note" and "weaker wall" in x["value"] for x in perms),
           "the permissions say a power in Docker is root, and that root in Docker is a weaker wall")
 
+    # Installs: as root with the network, then kept as the chat's box (an image of its own).
+    box = TMP / "docker_box"
+    check(not sandbox.run("python", "print(1)", str(ws), backend="auto", box=str(box)).note.endswith("box"),
+          "a chat that installed nothing runs from the plain image")
+    r = sandbox.install("apt", ["nmap"], str(ws), str(box), backend="auto")
+    calls = runs()[1]
+    inst = runs()[0][-1]
+    tag = sandbox.docker_box_tag(str(box), "python:3.13-slim")
+    check(r.exit_code == 0 and not r.error and inst[inst.index("--user") + 1] == "0:0"
+          and inst[inst.index("--network") + 1] == "bridge" and "--read-only" not in inst
+          and "CHOWN" in caps_of(inst) and inst[-2:] == ["-c", sandbox.install_command("apt", ["nmap"])]
+          and any(c[:1] == ["commit"] and c[-1] == tag for c in calls),
+          "a Docker install runs as root with the network, and is kept as the chat's box image")
+    check(json.loads((box / "docker_images.json").read_text()) == [tag], "...and the box remembers its image")
+    r = sandbox.run("bash", "echo boxed", str(ws), backend="auto", box=str(box))
+    last = runs()[0][-1]
+    check(tag in last and "--read-only" in last and last[last.index("--network") + 1] == "none"
+          and last[last.index("--user") + 1] == f"{os.getuid()}:{os.getgid()}" and "in this chat's box" in r.note,
+          "later runs start from the box, still read-only, as you, without the network")
+
     t0 = time.monotonic()
     r = sandbox.run("python", "import time; time.sleep(30)", str(ws), backend="auto", timeout=2)
     check(r.stopped.startswith("time limit") and time.monotonic() - t0 < 10
@@ -531,6 +569,45 @@ def apple_checks():
           [("Runs as", "root", True), ("Powers", "root's usual powers in a container", False),
            ("Powers", sandbox.POWERS["ptrace"][1], True)],
           "root is marked once; a power root already has is not listed again, one it lacks is")
+    box = TMP / "apple_box"
+    sandbox.run("python", "print(1)", str(ws), backend="apple", box=str(box))
+    check("--layer" not in runs()[-1], "a chat that installed nothing runs from the plain image, read-only")
+    r = sandbox.install("apt", ["nmap", "binwalk"], str(ws), str(box), backend="apple")
+    args = runs()[-1]
+    caps = [args[i + 1] for i, x in enumerate(args) if x == "--cap"]
+    layer = sandbox.box_layer(str(box), "python:3.13-slim")
+    check(r.exit_code == 0 and not r.error and args[args.index("--layer") + 1] == str(layer)
+          and "--network" in args and args[args.index("--uid") + 1] == "0" and "CHOWN" in caps
+          and args[-3:] == ["sh", "-c", sandbox.install_command("apt", ["nmap", "binwalk"])] and layer.exists(),
+          "an Apple install runs as root with the network, into the chat's box (its layer, made then)")
+    r = sandbox.run("bash", "echo boxed", str(ws), backend="apple", box=str(box))
+    args = runs()[-1]
+    check(args[args.index("--layer") + 1] == str(layer) and "--network" not in args
+          and args[args.index("--uid") + 1] == str(os.getuid()) and "--cap" not in args
+          and "in this chat's box" in sandbox.report(r),
+          "later runs use the box, as you, with no network and no powers, and say so")
+    sandbox.run("javascript", "1", str(ws), backend="apple", box=str(box))
+    check("--layer" not in runs()[-1], "javascript has a box of its own: an apt install is not in it")
+    os.environ["FAKE_VM_INSTALL_FAILS"] = "1"
+    r = sandbox.install("apt", ["nosuchpkg"], str(ws), str(TMP / "apple_box2"), backend="apple")
+    os.environ.pop("FAKE_VM_INSTALL_FAILS")
+    check(r.exit_code == 100 and "Unable to locate" in r.stderr, "a failed install says why")
+    for bad in (["https://x.example/t.deb"], ["-o", "APT::x"], ["../etc"], ["a;rm -rf /"]):
+        check("not a plain apt package name" in sandbox.install_refused("apt", bad), f"refused: {bad[0]}")
+    check("unknown package manager" in sandbox.install_refused("brew", ["x"])
+          and "not a plain pip" in sandbox.install_refused("pip", ["git+https://x"])
+          and sandbox.install_refused("pip", ["requests==2.32.3"]) == ""
+          and sandbox.install_refused("npm", ["@scope/pkg@1.2"]) == "",
+          "plain names (with a version) pass; other managers and URLs don't")
+    check(sandbox.install("apt", ["nmap"], str(ws), str(box), backend="seatbelt").error.startswith(
+          "installing tools needs an Apple container or Docker"), "Seatbelt can't install")
+    perms = sandbox.install_permissions("apple", "Apple container · python:3.13-slim", "apt", ["nmap", "gdb"])
+    check([x["value"] for x in perms if x["label"] == "Installs"] == ["nmap (apt)", "gdb (apt)"]
+          and any(x["label"] == "From" and "deb.debian.org" in x["value"] for x in perms)
+          and all(x["warn"] for x in perms if x["label"] in ("Network", "Runs as"))
+          and any(x["label"] == "Keeps it" for x in perms),
+          "an install lists each package, where it comes from, root and the network for it, and that it stays")
+    check(sandbox.box_size(str(box)) >= 0 and sandbox.box_size("") == 0, "a box's size can be read")
     r = sandbox.run("python", "import time; time.sleep(30)", str(ws), backend="apple", timeout=1)
     check(r.stopped.startswith("time limit"), "the time limit stops it")
     os.environ["FAKE_VM_OOM"] = "1"

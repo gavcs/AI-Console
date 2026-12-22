@@ -47,7 +47,11 @@ import signal
 import subprocess
 import sys
 import contextlib
+import fcntl
+import hashlib
 import json
+import re
+import shlex
 import threading
 import time
 import uuid
@@ -166,6 +170,138 @@ def permissions(use: str, sandbox_name: str, *, network: bool, folder: str, root
     return lines
 
 
+# ---- a chat's box: what its installs put in the system, kept between runs ----------
+
+# How each kind of install is done, in the box of which language's image, from where.
+INSTALLERS = {
+    "apt": {"language": "bash", "source": "Debian's package servers (deb.debian.org)",
+            "name": re.compile(r"^[a-z0-9][a-z0-9+.-]{0,99}(=[A-Za-z0-9.+~:-]{1,60})?$"),
+            "command": lambda pk: "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "
+                                  "--no-install-recommends " + " ".join(map(shlex.quote, pk)) +
+                                  " && rm -rf /var/lib/apt/lists/*"},
+    "pip": {"language": "python", "source": "the Python Package Index (pypi.org)",
+            "name": re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}(\[[A-Za-z0-9,._-]{1,60}\])?"
+                               r"((==|>=|<=|~=|!=|<|>)[A-Za-z0-9.*+!-]{1,40})?$"),
+            "command": lambda pk: "pip install --no-cache-dir --root-user-action=ignore --disable-pip-version-check "
+                                  "-q " + " ".join(map(shlex.quote, pk))},
+    "npm": {"language": "javascript", "source": "the npm registry (registry.npmjs.org)",
+            "name": re.compile(r"^(@[a-z0-9][a-z0-9._~-]{0,60}/)?[a-z0-9][a-z0-9._~-]{0,99}(@[A-Za-z0-9.^~<>=*-]{1,40})?$"),
+            "command": lambda pk: "npm install -g --no-fund --no-audit --loglevel=error " + " ".join(map(shlex.quote, pk))},
+}
+INSTALL_TIMEOUT = 900
+MAX_PACKAGES = 20
+
+
+def install_refused(manager: str, packages) -> str:
+    """Why this install can't be asked for ("" if it can): an unknown manager, a name that is not
+    a plain package name (no URLs, paths or options), too many."""
+    how = INSTALLERS.get(manager)
+    if not how:
+        return f"unknown package manager {manager!r}: the ones there are: {', '.join(INSTALLERS)}"
+    if not packages:
+        return "no packages named"
+    if len(packages) > MAX_PACKAGES:
+        return f"at most {MAX_PACKAGES} packages at a time"
+    bad = [p for p in packages if not how["name"].match(str(p))]
+    if bad:
+        return (f"not a plain {manager} package name: {', '.join(map(repr, bad[:5]))} "
+                "(only names, optionally with a version: no web addresses, paths or options)")
+    return ""
+
+
+def install_command(manager: str, packages) -> str:
+    return INSTALLERS[manager]["command"](list(packages))
+
+
+def _slug(image: str) -> str:
+    return image.replace("/", "-").replace(":", "-")
+
+
+def box_layer(box: str, image: str) -> Path:
+    """An Apple container box: the layer over `image` that keeps what was installed."""
+    return Path(box) / f"{_slug(image)}.ext4"
+
+
+def docker_box_tag(box: str, image: str) -> str:
+    """A Docker box: the image Docker keeps for this chat, `image` with what was installed."""
+    return f"aiconsole-box-{hashlib.sha1(str(Path(box).resolve()).encode()).hexdigest()[:12]}:{_slug(image)}"
+
+
+def box_size(box: str) -> int:
+    """What the box takes on disk, in bytes (its layers are sparse: only what is written counts)."""
+    total = 0
+    for f in Path(box).glob("*") if box else []:
+        with contextlib.suppress(OSError):
+            total += f.stat().st_blocks * 512
+    return total
+
+
+@contextlib.contextmanager
+def _box_lock(box: str, image: str):
+    """One run at a time in a box's layer (two VMs writing one disk would break it)."""
+    if not box:
+        yield
+        return
+    Path(box).mkdir(parents=True, exist_ok=True)
+    with open(Path(box) / f"{_slug(image)}.lock", "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def install_permissions(use: str, sandbox_name: str, manager: str, packages, *,
+                        timeout: float = INSTALL_TIMEOUT) -> list[dict]:
+    """What an install asks for, one line each (as permissions())."""
+    lines = [{"label": "Sandbox", "value": sandbox_name, "warn": False}]
+    for p in packages:
+        lines.append({"label": "Installs", "value": f"{p} ({manager})", "warn": False})
+    lines.append({"label": "From", "value": INSTALLERS[manager]["source"], "warn": False})
+    lines.append({"label": "Network", "warn": True,
+                  "value": "the internet and your local network, for the install only"})
+    lines.append({"label": "Runs as", "value": "root, for the install only", "warn": True})
+    if use == "docker":
+        lines.append({"label": "Note", "warn": True,
+                      "value": "root in Docker is a weaker wall: every container shares Docker's one Linux VM, "
+                               "and Docker Desktop shares your /Users folder with that VM"})
+    lines.append({"label": "Keeps it", "warn": False,
+                  "value": "in this chat's box, until you reset it (Chat tab). Later runs can use it, each "
+                           "still with only what you allow it"})
+    lines.append({"label": "Your files", "value": "none: only this chat's workspace", "warn": False})
+    lines.append({"label": "Limits", "value": f"stops after {int(timeout)} s", "warn": False})
+    return lines
+
+
+def install(manager: str, packages, workspace: str, box: str, *, backend: str = "auto",
+            timeout: float = INSTALL_TIMEOUT, memory_mb: int = MAX_MEMORY_MB) -> RunResult:
+    """Install `packages` with `manager` into the chat's `box`: as root, with the network, for the
+    install only. Later runs in the box (run(..., box=)) find them."""
+    lang = INSTALLERS.get(manager, {}).get("language", "bash")
+    use, why = choose(backend, lang)
+    res = RunResult(sandbox=kind(backend, lang), note=why)
+    if refused := install_refused(manager, packages):
+        res.error = refused
+        return res
+    if use not in ("apple", "docker"):
+        res.error = ("installing tools needs an Apple container or Docker: this would use macOS Seatbelt, "
+                     "which runs on your Mac itself" if use == "seatbelt" else why or "no sandbox for it")
+        return res
+    if not box:
+        res.error = "this chat has no box to install into"
+        return res
+    ws = Path(workspace).expanduser()
+    ws.mkdir(parents=True, exist_ok=True)
+    ws = Path(_real(str(ws)))
+    run_in = _run_docker if use == "docker" else _run_apple
+    argv = ["sh", "-c", install_command(manager, packages)]
+    with _box_lock(box, DOCKER_IMAGES[lang][0]):
+        res = run_in(res, lang, ws / ".install", ws, [], stdin="", network=True, memory_mb=memory_mb,
+                     timeout=max(1.0, min(float(timeout), INSTALL_TIMEOUT)), as_root=True, caps=ROOT_CAPS,
+                     box=box, keep=True, argv=argv)
+    return res
+
+
 def available() -> bool:
     return sys.platform == "darwin" and os.access(SANDBOX_EXEC, os.X_OK)
 
@@ -177,8 +313,9 @@ DOCKER_IMAGES = {                       # language: (image, its program)
     "javascript": ("node:22-slim", "node"),
     "ruby":       ("ruby:3.3-slim", "ruby"),
     "perl":       ("perl:5-slim", "perl"),
-    "bash":       ("debian:stable-slim", "bash"),
-    "sh":         ("debian:stable-slim", "sh"),
+    # (the Python image is Debian too: bash and sh share it, and its box, with Python)
+    "bash":       ("python:3.13-slim", "bash"),
+    "sh":         ("python:3.13-slim", "sh"),
 }
 VM_HELPER = os.environ.get("AI_CONSOLE_VM_HELPER", "")   # aiconsole-vm (set by mcp_sandbox.py)
 VM_DIR = os.environ.get("AI_CONSOLE_VM_DIR", "")         # its kernel and image store
@@ -486,9 +623,10 @@ def _reader(stream, sink: list[str], limit: int):
 def run(language: str, code: str, workspace: str, *, files: dict[str, str] | None = None, stdin: str = "",
         timeout: float = DEFAULT_TIMEOUT, network: bool = False, folder: str = "",
         memory_mb: int = MAX_MEMORY_MB, backend: str = "seatbelt", root: bool = False,
-        powers=()) -> RunResult:
+        powers=(), box: str = "") -> RunResult:
     """Run `code` in `language` inside a sandbox (see the top), in `workspace` (made if missing).
-    `root` and `powers` (POWERS) only in an Apple container or Docker."""
+    `root` and `powers` (POWERS) only in an Apple container or Docker. `box`: the chat's box,
+    used once something was installed in it (install())."""
     lang = language_name(language)
     use, why = choose(backend, lang)
     res = RunResult(sandbox=kind(backend, lang), note=why)
@@ -537,9 +675,13 @@ def run(language: str, code: str, workspace: str, *, files: dict[str, str] | Non
     if use in ("docker", "apple"):
         run_in = _run_docker if use == "docker" else _run_apple
         as_root, caps = run_as(use, root, powers)
-        return run_in(res, lang, script, ws, writable, stdin=stdin, network=network, memory_mb=memory_mb,
-                      timeout=max(1.0, min(float(timeout or DEFAULT_TIMEOUT), MAX_TIMEOUT)),
-                      as_root=as_root, caps=caps)
+        image = DOCKER_IMAGES[lang][0]
+        in_box = bool(box) and (box_layer(box, image).exists() if use == "apple"
+                                else _docker_has(docker_box_tag(box, image)))
+        with _box_lock(box if in_box and use == "apple" else "", image):
+            return run_in(res, lang, script, ws, writable, stdin=stdin, network=network, memory_mb=memory_mb,
+                          timeout=max(1.0, min(float(timeout or DEFAULT_TIMEOUT), MAX_TIMEOUT)),
+                          as_root=as_root, caps=caps, box=box if in_box else "")
     try:
         prof = profile(str(ws), read=[program_root(program)], write=writable, network=network)
     except ValueError as e:
@@ -647,9 +789,17 @@ def _in_guest(path: Path, ws: Path) -> str:
     return str(Path(GUEST_WS) / path.relative_to(ws))
 
 
+def _docker_has(image: str) -> bool:
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        return _docker("image", "inspect", image).returncode == 0
+    return False
+
+
 def _run_docker(res: RunResult, lang: str, script: Path, ws: Path, writable: list[str], *, stdin: str,
                 network: bool, memory_mb: int, timeout: float, as_root: bool = False,
-                caps: list[str] = ()) -> RunResult:
+                caps: list[str] = (), box: str = "", keep: bool = False, argv=None) -> RunResult:
+    """`box`: run in the chat's box (its image, if it has one); with `keep`, what the run changes
+    is kept in it (`docker commit`: an install). `argv`: run that instead of the program."""
     image, program = DOCKER_IMAGES[lang]
     cli = docker_cli() or "docker"
     try:
@@ -664,12 +814,18 @@ def _run_docker(res: RunResult, lang: str, script: Path, ws: Path, writable: lis
         res.error = f"Docker did not answer ({type(e).__name__})"
         return res
     name = "aiconsole-run-" + uuid.uuid4().hex[:12]
+    tag = docker_box_tag(box, image) if box else ""
+    if tag and _docker_has(tag):
+        res.note = (res.note + "; " if res.note else "") + "in this chat's box"
+        start_from = tag
+    else:
+        start_from = image
     mounts = ["-v", f"{ws}:{GUEST_WS}"]
     for f in writable:
         mounts += ["-v", f"{f}:{f}"]                   # at the same path, so the code can name it as the user does
     cmd = [cli, "run", "--name", name, "-i",
            "--network", "bridge" if network else "none",
-           "--read-only", "--tmpfs", "/tmp:rw,size=256m",
+           *([] if keep else ["--read-only"]), "--tmpfs", "/tmp:rw,size=256m",
            "--user", "0:0" if as_root else f"{os.getuid()}:{os.getgid()}",
            "--cap-drop", "ALL", *[a for c in caps for a in ("--cap-add", c)],
            "--security-opt", "no-new-privileges",
@@ -679,7 +835,8 @@ def _run_docker(res: RunResult, lang: str, script: Path, ws: Path, writable: lis
            "-e", f"HOME={GUEST_WS}", "-e", "TMPDIR=/tmp", "-e", "LANG=C.UTF-8", "-e", "PYTHONUNBUFFERED=1",
            "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", "TERM=dumb",
            # (stopped from inside too, should this server go away before it)
-           image, "timeout", "-s", "KILL", str(int(timeout) + 5), program, _in_guest(script, ws)]
+           start_from, "timeout", "-s", "KILL", str(int(timeout) + 5),
+           *(argv or [program, _in_guest(script, ws)])]
     before = _snapshot(ws)
     start = time.monotonic()
     try:
@@ -717,6 +874,17 @@ def _run_docker(res: RunResult, lang: str, script: Path, ws: Path, writable: lis
             res.stopped = f"memory limit ({memory_mb} MB)"
         if len(state) > 1 and state[1].lstrip("-").isdigit():
             res.exit_code = int(state[1])
+    if keep and res.exit_code == 0 and not res.stopped:
+        # An install that worked: the container, as it is now, becomes the chat's box.
+        try:
+            committed = _docker("commit", name, tag, timeout=300)
+            if committed.returncode != 0:
+                res.error = "Docker could not keep the install: " + \
+                    (committed.stderr.strip().splitlines() or ["no reason given"])[-1][:300]
+            else:
+                _remember_docker_box(box, tag)
+        except (OSError, subprocess.SubprocessError) as e:
+            res.error = f"Docker could not keep the install ({type(e).__name__})"
     with contextlib.suppress(OSError, subprocess.SubprocessError):
         _docker("rm", "-f", name, timeout=30)
     # Docker's own failures (not the program's) say "docker:" on stderr with exit code 125.
@@ -731,9 +899,23 @@ def _run_docker(res: RunResult, lang: str, script: Path, ws: Path, writable: lis
     return res
 
 
+def _remember_docker_box(box: str, tag: str) -> None:
+    """The Docker images a box has, for Reset box to remove (docker_images.json in it)."""
+    f = Path(box) / "docker_images.json"
+    try:
+        tags = json.loads(f.read_text()) if f.exists() else []
+    except (OSError, ValueError):
+        tags = []
+    if tag not in tags:
+        Path(box).mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps(tags + [tag]))
+
+
 def _run_apple(res: RunResult, lang: str, script: Path, ws: Path, writable: list[str], *, stdin: str,
                network: bool, memory_mb: int, timeout: float, as_root: bool = False,
-               caps: list[str] = ()) -> RunResult:
+               caps: list[str] = (), box: str = "", keep: bool = False, argv=None) -> RunResult:
+    """`box`: run in the chat's box (its layer); with `keep`, the layer is made if it is not there
+    yet (an install). `argv`: run that instead of the program."""
     image, program = DOCKER_IMAGES[lang]
     k = vm_kernel()
     status = Path(VM_DIR) / "runs" / f"{uuid.uuid4().hex}.json"
@@ -751,7 +933,11 @@ def _run_apple(res: RunResult, lang: str, script: Path, ws: Path, writable: list
         cmd += ["--share", f]                          # at its own path, so the code names it as the user does
     if network:
         cmd += ["--network"]
-    cmd += ["--", program, _in_guest(script, ws)]
+    if box and (keep or box_layer(box, image).exists()):
+        cmd += ["--layer", str(box_layer(box, image))]
+        if not keep:
+            res.note = (res.note + "; " if res.note else "") + "in this chat's box"
+    cmd += ["--", *(argv or [program, _in_guest(script, ws)])]
     before = _snapshot(ws)
     start = time.monotonic()
     try:

@@ -58,6 +58,8 @@
 #include "Style.h"
 #include "ProcessUtil.h"
 
+#include <sys/stat.h>
+
 namespace {
 QString compactJson(const QJsonValue &v, int maxChars) {
     QString s = v.isString() ? v.toString()
@@ -641,6 +643,15 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent) {
         if (!m_messagesPath.isEmpty())
             QDesktopServices::openUrl(QUrl::fromLocalFile(commands::codeRunnerPaths(m_messagesPath).workspace));
     });
+    m_boxLine = new QLabel;
+    m_boxLine->setObjectName("boxLine");
+    m_boxLine->setWordWrap(true);
+    m_resetBox = new QPushButton("Reset box");
+    m_resetBox->setObjectName("resetBox");
+    m_resetBox->setFlat(true);
+    m_resetBox->setToolTip("Delete what was installed in this chat's box: later runs start from the plain image "
+                           "again. The workspace's files stay.");
+    connect(m_resetBox, &QPushButton::clicked, this, &ChatPage::resetBox);
     m_sandboxLine = new QLabel;
     m_sandboxLine->setObjectName("sandboxLine");
     m_sandboxLine->setWordWrap(true);
@@ -685,6 +696,11 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent) {
     runCodeButtons->addWidget(m_openWorkspace);
     runCodeButtons->addStretch(1);
     chatCol->addLayout(runCodeButtons);
+    auto *boxRow = new QHBoxLayout;
+    boxRow->setContentsMargins(0, 0, 0, 0);
+    boxRow->addWidget(m_boxLine, 1);
+    boxRow->addWidget(m_resetBox, 0, Qt::AlignTop);
+    chatCol->addLayout(boxRow);
     m_resourcesNote = new QLabel;
     m_resourcesNote->setObjectName("subtle");
     m_resourcesNote->setWordWrap(true);
@@ -1453,7 +1469,18 @@ void ChatPage::replay(const QString &messagesPath) {
 // command, the file, the pattern ...); all of its arguments are in the tooltip.
 // The code runner's tool, as each backend names it ("sandbox__run_code", "mcp__sandbox__run_code").
 static bool isRunCode(const QString &name) {
-    return name.endsWith(QLatin1String("sandbox__run_code"));
+    return name.endsWith(QLatin1String("sandbox__run_code")) || name.endsWith(QLatin1String("sandbox__install_tools"));
+}
+
+// "apt install nmap binwalk": an install, in a line (its card's code, and how a request finds its card).
+static QString installLine(const QJsonObject &o) {
+    QStringList packages;
+    const QJsonValue v = o.value("packages");
+    if (v.isString())
+        packages = v.toString().split(QRegularExpression(QStringLiteral("[,\\s]+")), Qt::SkipEmptyParts);
+    for (const QJsonValue &p : v.toArray())
+        packages << p.toString();
+    return o.value("manager").toString().trimmed().toLower() + QStringLiteral(" install ") + packages.join(' ');
 }
 
 void ChatPage::addToolCall(const QString &name, const QJsonValue &arguments, const QString &id) {
@@ -1498,7 +1525,10 @@ void ChatPage::addToolCall(const QString &name, const QJsonValue &arguments, con
         ++m_turns.last().steps;
     addWork(note);
     if (isRunCode(name)) {
-        Run &run = newRun(args, QString());
+        QJsonObject shown = args;
+        if (name.endsWith(QLatin1String("install_tools")))
+            shown["kind"] = QStringLiteral("install");
+        Run &run = newRun(shown, QString());
         run.callId = id;
     }
 }
@@ -2274,6 +2304,7 @@ const char *languageName(const QString &lang) {
     if (lang == "zsh")        return "a zsh script";
     if (lang == "ruby")       return "Ruby";
     if (lang == "perl")       return "Perl";
+    if (lang == "install")    return "Install tools";
     return nullptr;
 }
 
@@ -2319,6 +2350,32 @@ void ChatPage::drawRunCode() {
     m_askAgain->setVisible(on && (how == QLatin1String("like") || how == QLatin1String("all")));
     m_allowAll->setVisible(on && how != QLatin1String("all"));
     m_openWorkspace->setVisible(on && QFileInfo(p.workspace).isDir());
+    // The chat's box: what was installed in it, and what it takes on disk (its layers are sparse).
+    QStringList installed;
+    qint64 used = 0;
+    if (on && QFileInfo(p.box).isDir()) {
+        QFile f(p.box + "/installed.json");
+        if (f.open(QIODevice::ReadOnly))
+            for (const QJsonValue &v : QJsonDocument::fromJson(f.readAll()).array()) {
+                const QJsonObject o = v.toObject();
+                for (const QJsonValue &pk : o.value("packages").toArray())
+                    if (!installed.contains(pk.toString()))
+                        installed << pk.toString();
+            }
+        for (const QFileInfo &fi : QDir(p.box).entryInfoList(QDir::Files)) {
+            struct stat st;
+            if (::stat(QFile::encodeName(fi.absoluteFilePath()).constData(), &st) == 0)
+                used += qint64(st.st_blocks) * 512;
+        }
+    }
+    const bool hasBox = on && (!installed.isEmpty() || used > 0);
+    m_boxLine->setVisible(hasBox);
+    m_resetBox->setVisible(hasBox);
+    if (hasBox)
+        m_boxLine->setText(QStringLiteral("Box: %1 · %2 MB")
+                               .arg(installed.isEmpty() ? QStringLiteral("changes from earlier runs")
+                                                        : installed.join(QStringLiteral(", ")))
+                               .arg(qMax<qint64>(1, used / 1000000)));
     // Which sandbox the runs use (Settings → Programs and folders), and whether Docker is up.
     const QString pref = settings::current().sandbox;
     const QString vm = commands::vmState();
@@ -2445,6 +2502,30 @@ static QString accessLine(const QString &sandbox, bool network, const QString &f
     return access.join(QStringLiteral(" · "));
 }
 
+void ChatPage::resetBox() {
+    if (m_messagesPath.isEmpty())
+        return;
+    const commands::CodeRunnerPaths p = commands::codeRunnerPaths(m_messagesPath);
+    if (QMessageBox::question(this, "Reset this chat's box?",
+                              QStringLiteral("%1\n\nThis deletes what was installed in this chat's box. Later runs "
+                                             "start from the plain image again; the workspace's files stay.")
+                                  .arg(m_boxLine->text())) != QMessageBox::Yes)
+        return;
+    // Docker keeps a box as images of its own: remove those too.
+    QFile f(p.box + "/docker_images.json");
+    QStringList tags;
+    if (f.open(QIODevice::ReadOnly))
+        for (const QJsonValue &v : QJsonDocument::fromJson(f.readAll()).array())
+            if (v.toString().startsWith(QLatin1String("aiconsole-box-")))
+                tags << v.toString();
+    f.close();
+    if (!tags.isEmpty())
+        if (const QString docker = commands::findDocker(); !docker.isEmpty())
+            QProcess::startDetached(docker, QStringList{"rmi", "-f"} + tags);
+    QDir(p.box).removeRecursively();
+    drawRunCode();
+}
+
 void ChatPage::setRunOpen(Run &run, bool open) {
     run.body->setVisible(open);
     run.toggle->setText(open ? QStringLiteral("▾") : QStringLiteral("▸"));
@@ -2462,8 +2543,9 @@ void ChatPage::foldEarlierRuns() {
 
 ChatPage::Run &ChatPage::newRun(const QJsonObject &args, const QString &who) {
     Run run;
-    run.code = args.value("code").toString();
-    const QString lang = sandboxLanguage(args.value("language").toString());
+    const bool install = args.value("kind").toString() == QLatin1String("install");
+    run.code = install ? installLine(args) : args.value("code").toString();
+    const QString lang = install ? QStringLiteral("install") : sandboxLanguage(args.value("language").toString());
     auto *card = new QFrame;
     card->setObjectName("runCard");
     run.card = card;
@@ -2561,7 +2643,7 @@ ChatPage::Run &ChatPage::newRun(const QJsonObject &args, const QString &who) {
     QString code = run.code;
     if (args.value("code_cut").toBool())
         code += QStringLiteral("\n… (cut short here; the full program runs)");
-    run.layout->addWidget(foldedCode(code, lang, "runCode"));
+    run.layout->addWidget(foldedCode(code, install ? QStringLiteral("sh") : lang, "runCode"));
     m_runsList->insertWidget(0, card);        // newest on top
     m_runs.append(run);
     drawRunCode();
@@ -2672,6 +2754,14 @@ void ChatPage::addRunApproval(Run &run, const QJsonObject &req) {
     h->addWidget(deny);
     h->addStretch(1);
     run.buttons = buttons;
+    if (req.value("kind").toString() == QLatin1String("install")) {
+        auto *exact = new QLabel(QStringLiteral("It runs, as root, in this chat's box: ") + req.value("code").toString());
+        exact->setObjectName("installCommand");
+        exact->setTextFormat(Qt::PlainText);
+        exact->setWordWrap(true);
+        exact->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        run.perms->layout()->addWidget(exact);
+    }
     if (const QString why = req.value("always_asks").toString(); !why.isEmpty()) {
         auto *note = new QLabel(QStringLiteral("Runs like this one always ask: %1.").arg(why));
         note->setObjectName("alwaysAsks");
@@ -2706,6 +2796,11 @@ void ChatPage::addRunResult(Run &run, const QString &result) {
     if (!lines.isEmpty() && lines.first().startsWith(QLatin1String("NOT RUN: "))) {
         status = QStringLiteral("Not run");
         run.access->setText(run.access->text() + QStringLiteral(" · ") + lines.first().mid(9));
+        lines.clear();
+    } else if (!lines.isEmpty() && lines.first().startsWith(QLatin1String("NOT INSTALLED"))) {
+        status = QStringLiteral("Not installed");
+        run.access->setText(run.access->text() + QStringLiteral(" · ") + lines.first().section(QStringLiteral(": "), 1));
+        run.access->show();
         lines.clear();
     } else if (!lines.isEmpty()) {
         status = lines.takeFirst();               // "exit code 0 · 0.11 s", "stopped: time limit (60 s) · …"
@@ -2766,9 +2861,11 @@ void ChatPage::checkApprovals() {
         }
         // The model's own run has a card already (from its tool call); a worker's run gets one now.
         Run *run = nullptr;
-        const QString code = req.value("code").toString();
+        const bool install = req.value("kind").toString() == QLatin1String("install");
+        const QString code = install ? installLine(req) : req.value("code").toString();
         for (Run &r : m_runs)
-            if (!r.done && r.approvalId.isEmpty() && !r.callId.isEmpty() && r.code.startsWith(code))
+            if (!r.done && r.approvalId.isEmpty() && !r.callId.isEmpty() &&
+                (install ? r.code == code : r.code.startsWith(code)))
                 run = &r;
         if (!run)
             run = &newRun(req, req.value("who").toString());

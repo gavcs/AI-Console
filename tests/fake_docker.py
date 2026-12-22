@@ -11,6 +11,8 @@ appends each command line to calls.jsonl there.
   run ... IMAGE CMD...  runs CMD on this machine instead of in a container: in
                         the -w folder, with the -e variables, stdin passed on.
                         $FAKE_DOCKER_OOM: it is "killed for memory" (exit 137).
+                        An install ("sh -c '... install ...'") only "succeeds".
+  commit NAME TAG       TAG becomes an image (image inspect finds it)
   inspect -f ... NAME   "<OOMKilled> <exit code>"
   kill NAME / rm -f NAME
 """
@@ -91,6 +93,11 @@ if args[:1] == ["run"]:
         sys.exit(137)
     if cmd[:3] == ["timeout", "-s", "KILL"]:
         cmd = cmd[4:]
+    if cmd[:2] == ["sh", "-c"] and any(w in cmd[2] for w in ("apt-get install", "pip install", "npm install")):
+        containers[name] = {"oom": False, "code": 0, "image": image, "installed": cmd[2]}
+        save("containers.json", containers)
+        print("installed")
+        sys.exit(0)
     if cmd and cmd[0] == "python3":
         cmd[0] = sys.executable
     proc = subprocess.Popen(cmd, cwd=cwd, env=env)
@@ -101,6 +108,10 @@ if args[:1] == ["run"]:
     containers[name]["code"] = 137 if code < 0 else code
     save("containers.json", containers)
     sys.exit(137 if code < 0 else code)
+
+if args[:1] == ["commit"]:                     # docker commit CONTAINER TAG: TAG is an image now
+    save("images.json", load("images.json", []) + [args[2]])
+    sys.exit(0)
 
 if args[:1] == ["inspect"]:
     c = load("containers.json", {}).get(args[-1], {})

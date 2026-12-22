@@ -10,7 +10,7 @@
 //   aiconsole-vm check
 //       Prints "ok" when this Mac can run it (macOS 26 or later, Apple silicon).
 //   aiconsole-vm run --root DIR --kernel FILE --init IMAGE --image IMAGE --workdir DIR
-//                    [--workspace DIR] [--share DIR]... [--env NAME=VALUE]... [--memory MB] [--cpus N]
+//                    [--workspace DIR] [--share DIR]... [--layer FILE] [--env NAME=VALUE]... [--memory MB] [--cpus N]
 //                    [--timeout SECONDS] [--network] [--uid N] [--gid N] [--cap NAME]...
 //                    [--status FILE]
 //                    -- PROGRAM [ARGS...]
@@ -22,6 +22,10 @@
 //       --workspace the folder of this Mac shared in at --workdir, read-write
 //                   (without it, the folder --workdir names, at its own path)
 //       --share     a folder of this Mac shared in at the same path, read-write
+//       --layer     a chat's box: a disk that keeps what runs change in the system (what
+//                   installs put there), over the image's own files. Made empty the first
+//                   time; the image is unpacked once (under --root/bases) to be shared by
+//                   every box. Without it, each run starts from the image, read-only.
 //       --cap       a Linux capability the program gets, e.g. NET_RAW (none without it).
 //                   For a user other than root they are ambient, so they survive exec.
 //       --status    a JSON file written at the end: exit code, whether the time
@@ -41,6 +45,8 @@ import ContainerizationExtras
 import CryptoKit
 import ContainerizationOCI
 import ContainerizationOS
+import ContainerizationEXT4
+import SystemPackage
 import Foundation
 
 // MARK: - arguments
@@ -61,6 +67,7 @@ struct Options {
     var uid: UInt32 = 1000
     var gid: UInt32 = 1000
     var caps: [String] = []
+    var layer = ""
     var status = ""
     var command: [String] = []
 }
@@ -96,6 +103,7 @@ func parse(_ args: [String]) -> Options {
         case "--uid": o.uid = UInt32(value()) ?? o.uid
         case "--gid": o.gid = UInt32(value()) ?? o.gid
         case "--cap": o.caps.append(value())
+        case "--layer": o.layer = value()
         case "--status": o.status = value()
         case "--":
             o.command = Array(args[(i + 1)...])
@@ -164,6 +172,33 @@ func local(_ store: ImageStore, _ reference: String) async throws -> Containeriz
     return try await store.pull(reference: reference, platform: Platform(arch: "arm64", os: "linux"))
 }
 
+/// A chat's box: the image unpacked once (shared by every box, read-only) and the chat's own
+/// layer over it (made empty the first time), which keeps what its runs change.
+func box(store root: String, image: Containerization.Image, reference: String,
+         layer: String) async throws -> (Containerization.Mount, Containerization.Mount) {
+    let fm = FileManager.default
+    let bases = URL(fileURLWithPath: root).appendingPathComponent("bases")
+    try fm.createDirectory(at: bases, withIntermediateDirectories: true)
+    let name = image.digest.replacingOccurrences(of: ":", with: "-")
+    let base = bases.appendingPathComponent("\(name).ext4")
+    if !fm.fileExists(atPath: base.path) {
+        FileHandle.standardError.write(Data("aiconsole-vm: preparing \(reference) for boxes (once)\n".utf8))
+        let part = bases.appendingPathComponent("\(name).\(UUID().uuidString.prefix(8)).part")
+        _ = try await EXT4Unpacker(capacityInBytes: 4.gib()).unpack(image, for: .current, at: part)
+        if (try? fm.moveItem(at: part, to: base)) == nil {   // another run made it meanwhile
+            try? fm.removeItem(at: part)
+        }
+    }
+    if !fm.fileExists(atPath: layer) {
+        try fm.createDirectory(at: URL(fileURLWithPath: layer).deletingLastPathComponent(),
+                               withIntermediateDirectories: true)
+        let formatter = try EXT4.Formatter(FilePath(layer), minDiskSize: 8.gib())   // sparse: grows as used
+        try formatter.close()
+    }
+    return (Containerization.Mount.block(format: "ext4", source: base.path, destination: "/", options: ["ro"]),
+            Containerization.Mount.block(format: "ext4", source: layer, destination: "/"))
+}
+
 func run(_ o: Options) async -> Int32 {
     let started = Date()
     let timedOut = Flag()
@@ -179,14 +214,8 @@ func run(_ o: Options) async -> Int32 {
             kernel: kernel, initfsReference: o.initImage, imageStore: store, network: nil)
         let id = "aiconsole-" + UUID().uuidString.prefix(8).lowercased()
         let memory = o.memoryMB.mib()
-        let container = try await manager.create(
-            id,
-            image: image,
-            rootfsSizeInBytes: 4.gib(),
-            readOnly: true,
-            networking: false,
-            vm: VMResources(cpus: o.cpus, memoryInBytes: memory + VMResources.guestMemoryOverhead)
-        ) { config in
+        let resources = VMResources(cpus: o.cpus, memoryInBytes: memory + VMResources.guestMemoryOverhead)
+        let configure: (inout LinuxContainer.Configuration) throws -> Void = { config in
             config.cpus = o.cpus
             config.memoryInBytes = memory
             config.hostname = "sandbox"
@@ -226,6 +255,15 @@ func run(_ o: Options) async -> Int32 {
                                                       ipv4Gateway: IPv4Address("192.168.64.1"))]
                 config.dns = DNS(nameservers: ["192.168.64.1"])
             }
+        }
+        let container: LinuxContainer
+        if o.layer.isEmpty {
+            container = try await manager.create(id, image: image, rootfsSizeInBytes: 4.gib(), readOnly: true,
+                                                 networking: false, vm: resources, configuration: configure)
+        } else {
+            let (base, layer) = try await box(store: o.root, image: image, reference: o.image, layer: o.layer)
+            container = try await manager.create(id, image: image, rootfs: base, writableLayer: layer,
+                                                 networking: false, vm: resources, configuration: configure)
         }
         defer { try? manager.delete(id) }
         try await container.create()

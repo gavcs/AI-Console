@@ -21,6 +21,7 @@
 // What the backends were sent is asserted on by run_tests.sh afterwards.
 
 #include "temp_data.h"
+#include <QMessageBox>
 #include "ChatPage.h"
 #include "Commands.h"
 #include "EffortScale.h"
@@ -769,6 +770,65 @@ static void checkCodeRunner() {
                      card(&chat, "r7")->findChild<QLabel *>("approvalState")->text().contains("the worker that asked has stopped");
           }, 5000) && !QFile::exists(p.approvals + "/r7.json"),
           "when the server that asked is gone, its card stops waiting and says why");
+
+    // An install request: its own card, every line of what it asks for, the exact command, no Always.
+    writeRequest(p.approvals, "r10", {{"kind", "install"}, {"manager", "apt"}, {"packages", QJsonArray{"nmap", "binwalk"}},
+                                      {"code", "apt-get update -qq && apt-get install -y nmap binwalk"},
+                                      {"root", true}, {"network", true}, {"can_always", false}, {"use", "apple"},
+                                      {"purpose", "scan the test network"},
+                                      {"permissions", QJsonArray{
+                                          QJsonObject{{"label", "Sandbox"}, {"value", "Apple container · python:3.13-slim"}, {"warn", false}},
+                                          QJsonObject{{"label", "Installs"}, {"value", "nmap (apt)"}, {"warn", false}},
+                                          QJsonObject{{"label", "Installs"}, {"value", "binwalk (apt)"}, {"warn", false}},
+                                          QJsonObject{{"label", "From"}, {"value", "Debian's package servers (deb.debian.org)"}, {"warn", false}},
+                                          QJsonObject{{"label", "Network"}, {"value", "the internet and your local network, for the install only"}, {"warn", true}},
+                                          QJsonObject{{"label", "Runs as"}, {"value", "root, for the install only"}, {"warn", true}}}}});
+    waitFor([&] { return card(&chat, "r10") != nullptr; }, 5000);
+    {
+        QFrame *c10 = card(&chat, "r10");
+        int installs = 0;
+        for (QLabel *l : c10->findChildren<QLabel *>())
+            installs += l->property("permission").toString() == "Installs";
+        check(c10 && c10->findChild<QLabel *>("runTitle")->text().contains("Install tools") && installs == 2 &&
+                  c10->findChild<QLabel *>("installCommand") &&
+                  c10->findChild<QLabel *>("installCommand")->text().contains("apt-get install -y nmap binwalk") &&
+                  !c10->findChild<QPushButton *>("approveAlways") && !c10->findChild<QPushButton *>("approveAll"),
+              "an install asks on a card of its own: each package, where from, root and the network, the exact "
+              "command; Allow once or Deny only");
+        shot(chat, "coderunner-install");
+        c10->findChild<QPushButton *>("approveDeny")->click();
+        QFile::remove(p.approvals + "/r10.json");
+        QFile::remove(p.approvals + "/r10.answer.json");
+    }
+    // The chat's box on the Chat tab: what it has and its size; Reset box empties it.
+    {
+        QDir().mkpath(p.box);
+        QFile f(p.box + "/installed.json");
+        f.open(QIODevice::WriteOnly);
+        f.write(R"([{"manager": "apt", "packages": ["nmap", "binwalk"], "when": "2026-12-22 11:40"}])");
+        f.close();
+        QFile layer(p.box + "/python-3.13-slim.ext4");
+        layer.open(QIODevice::WriteOnly);
+        layer.write(QByteArray(3 * 1000 * 1000, 'x'));
+        layer.close();
+        writeRequest(p.approvals, "r11", {});       // (the Chat tab is drawn again when a request comes)
+        waitFor([&] { return card(&chat, "r11") != nullptr; }, 5000);
+        auto *boxLine = chat.findChild<QLabel *>("boxLine");
+        auto *reset = chat.findChild<QPushButton *>("resetBox");
+        check(boxLine && !boxLine->isHidden() && boxLine->text().contains("nmap, binwalk") &&
+                  boxLine->text().contains("3 MB") && !reset->isHidden(),
+              "the Chat tab shows what the chat's box has and what it takes on disk");
+        QTimer::singleShot(300, [] {
+            if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget()))
+                box->button(QMessageBox::Yes)->click();
+        });
+        reset->click();
+        check(!QFileInfo::exists(p.box) && boxLine->isHidden() && reset->isHidden(),
+              "Reset box (once you say yes) deletes it");
+        card(&chat, "r11")->findChild<QPushButton *>("approveDeny")->click();
+        QFile::remove(p.approvals + "/r11.json");
+        QFile::remove(p.approvals + "/r11.answer.json");
+    }
 
     // Folding: each run folds under its chevron; a new prompt folds the runs so far,
     // but not one you opened yourself, nor one still waiting for you.

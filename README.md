@@ -424,7 +424,7 @@ running, then Seatbelt.
 **Docker.** If you have Docker Desktop and it is running, runs use it instead:
 each program runs in a container of a small official image for its language
 (`python:3.13-slim`, `node:22-slim`, `ruby:3.3-slim`, `perl:5-slim`,
-`debian:stable-slim` for bash and sh; fetched the first time it is needed),
+the Python image for bash and sh too, so they share a box; fetched the first time it is needed),
 with no network, a read-only system, your user id rather than root, no Linux
 capabilities, a 256 MB `/tmp`, the same memory, process and time limits, and
 only the chat's workspace mounted, at `/workspace` (and a folder you allow for
@@ -473,6 +473,26 @@ Docker can give powers only to root, so there a power means root with only
 that power, and the card warns that root in Docker is a weaker wall: every
 container shares Docker's one Linux VM, which Docker Desktop shares your
 `/Users` folder with. That is why root in Docker always asks.
+
+**Installing tools: the chat's box.** When a task needs a tool the image
+lacks (nmap, binwalk, gdb, a Python or npm package), the model asks with
+`install_tools`: apt (Debian packages), pip or npm, and plain package names
+only (no web addresses, paths or options). The card shows each package, where
+it comes from (Debian's package servers, PyPI, the npm registry), that the
+install runs as root and with the network, for the install only, and the
+exact command. Only **Allow once** or **Deny**: an install never goes ahead
+without asking, unless Allow all is on (and in Docker, not even then).
+
+What it installs stays in the chat's **box**, so later runs find it; each run
+still gets only what you allow it (as you, no network, unless you say
+otherwise). Python, bash and sh share one box; JavaScript has its own. In an
+Apple container the box is a small disk of the chat's own changes, layered
+over the image, which is unpacked once and shared by every chat (nmap and
+its libraries come to about 50 MB). In Docker it is an image of the chat's
+own. The Chat tab says what the box has and what it takes on disk; **Reset
+box** deletes it (and the Docker images), and runs start from the plain image
+again. A chat that never installed anything has no box: each run starts
+fresh from the image, read-only. Seatbelt can't install anything.
 
 What a run can do:
 
@@ -725,7 +745,7 @@ folder the first time the app starts (nothing already there is overwritten).
 |---|---|
 | `settings.json` | The providers (with their API keys) and the rest of the Settings dialog. Readable by you only. |
 | `mcp_servers.json` | Your MCP servers. |
-| `history/<id>/` | One folder per saved session: `meta.json` (kind, title, dates, the model, effort and servers it last ran with), and for a chat `messages.json` (the conversation, in OpenAI chat format plus a few `_`-prefixed keys of the app's own that are never sent to a model; attached images are stored inside it) and `claude.json` (which Claude Code session holds it), or for a script run `output.log`. A chat that runs code also has `sandbox/` (its workspace), `approvals/` (runs waiting for your answer) and `sandbox_allow.json` (you chose Always for this chat, with what it granted, or Allow all). Deleting a folder deletes the session. |
+| `history/<id>/` | One folder per saved session: `meta.json` (kind, title, dates, the model, effort and servers it last ran with), and for a chat `messages.json` (the conversation, in OpenAI chat format plus a few `_`-prefixed keys of the app's own that are never sent to a model; attached images are stored inside it) and `claude.json` (which Claude Code session holds it), or for a script run `output.log`. A chat that runs code also has `sandbox/` (its workspace), `approvals/` (runs waiting for your answer), `box/` (what was installed: `installed.json` and the box's disk) and `sandbox_allow.json` (you chose Always for this chat, with what it granted, or Allow all). Deleting a folder deletes the session. |
 | `model_traits.json` | What the app has learned about how a model marks its reasoning. |
 | `vm/` | Apple containers: their kernel, and `store/` (the images they have fetched, and the init image unpacked). Delete it to free the space; Set up fetches the kernel again. |
 | `runtime/` | The Python the app downloaded on first run (with the MCP client). Delete it and the setup window can fetch it again. |

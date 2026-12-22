@@ -7,7 +7,9 @@ appends each command line to $FAKE_VM_DIR/calls.jsonl.
   check            "ok" ($FAKE_VM_UNSUPPORTED: "needs macOS 26 or later", exit 1)
   fetch-kernel     writes 2 MB to --out after "downloading" ($FAKE_VM_404: fails as a
                    release without the file would)
-  run ... -- CMD   runs CMD on this machine instead of in a VM, in --workspace (paths
+  run ... -- CMD   (an install, "sh -c '... install ...'", is only noted in the --layer
+                   file, made empty if missing; $FAKE_VM_INSTALL_FAILS: it fails)
+                   runs CMD on this machine instead of in a VM, in --workspace (paths
                    under --workdir mean that folder), with the --env variables; stops it at --timeout; writes --status.
                    $FAKE_VM_OOM: "killed for memory" (exit 137).
 """
@@ -67,8 +69,22 @@ if args[:1] == ["run"]:
     sys.stderr.write("aiconsole-vm: starting\n")
     sys.stderr.flush()
     done = {"boot_seconds": 0.01, "timed_out": False}
+    layer = opt("--layer")
+    if layer and not os.path.exists(layer):    # a box's layer, made empty the first time
+        os.makedirs(os.path.dirname(layer), exist_ok=True)
+        open(layer, "w").close()
+    installing = cmd[:2] == ["sh", "-c"] and any(w in cmd[2] for w in ("apt-get install", "pip install", "npm install"))
     if os.environ.get("FAKE_VM_OOM"):
         done["exit_code"] = 137
+    elif installing:                           # nothing to install on this Mac: note it in the layer
+        if os.environ.get("FAKE_VM_INSTALL_FAILS"):
+            sys.stderr.write("E: Unable to locate package\n")
+            done["exit_code"] = 100
+        else:
+            with open(layer, "a") as f:
+                f.write(cmd[2] + "\n")
+            print("installed")
+            done["exit_code"] = 0
     else:
         if cmd and cmd[0] == "python3":
             cmd[0] = sys.executable

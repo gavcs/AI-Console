@@ -170,6 +170,7 @@ private:
     void addRunResult(Run &run, const QString &result);
     void setRunOpen(Run &run, bool open);
     void foldEarlierRuns();
+    void resetBox();
     void checkApprovals();                    // new requests -> cards; gone ones -> "no longer waiting"
     enum class Grant { Once, LikeThis, All };
     void answerApproval(const QString &id, bool allow, Grant grant);
@@ -271,6 +272,8 @@ private:
     QPushButton    *m_askAgain     = nullptr; // forget "Always for this chat" / Allow all
     QPushButton    *m_allowAll     = nullptr; // Allow all runs of this chat
     QPushButton    *m_openWorkspace = nullptr;
+    QLabel         *m_boxLine      = nullptr; // what the chat's box has, and its size
+    QPushButton    *m_resetBox     = nullptr;
     QLabel         *m_sandboxLine  = nullptr; // which sandbox runs use, and Docker's state
     QPushButton    *m_startDocker  = nullptr;
     QProcess       *m_dockerProbe  = nullptr; // `docker info`, now and then

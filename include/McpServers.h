@@ -559,19 +559,20 @@ inline QJsonObject delegateServer(const LaunchConfig &c, const QJsonArray &serve
 // next to its messages: the workspace its runs share, the folder where its
 // requests wait for your answer, and the file that says "always for this chat".
 // The sandbox can write only the first of them.
+// `box` holds what installs put in the chat's sandbox system (python/sandbox.py).
 struct CodeRunnerPaths {
-    QString workspace, approvals, allowFile;
+    QString workspace, approvals, allowFile, box;
 };
 
 inline CodeRunnerPaths codeRunnerPaths(const QString &messagesPath) {
     const QString dir = QFileInfo(messagesPath).absolutePath();
-    return {dir + "/sandbox", dir + "/approvals", dir + "/sandbox_allow.json"};
+    return {dir + "/sandbox", dir + "/approvals", dir + "/sandbox_allow.json", dir + "/box"};
 }
 
 inline QJsonObject codeRunnerServer(const QString &messagesPath) {
     const CodeRunnerPaths p = codeRunnerPaths(messagesPath);
     QJsonArray args{pythonDir() + "/mcp_sandbox.py", "--workspace", p.workspace, "--approvals", p.approvals,
-                    "--allow-file", p.allowFile, "--sandbox", settings::current().sandbox};
+                    "--allow-file", p.allowFile, "--box", p.box, "--sandbox", settings::current().sandbox};
     if (!vmHelper().isEmpty())
         for (const QString &a : {QStringLiteral("--vm-helper"), vmHelper(), QStringLiteral("--vm-dir"), vmDir()})
             args.append(a);

@@ -61,8 +61,13 @@ Requires the same toolchain as the app (Qt 6 via Homebrew, `clang++`) plus a
   a withdrawn request, every permission listed in a request, "always for this
   chat" (runs asking for no more than was granted go ahead), Allow all, and
   that a folder or root in Docker always asks; root and powers refused in
-  Seatbelt, and an unknown power refused. The chat page's cards (the
-  permission lines, Always, Allow all, Ask again) are checked in
+  Seatbelt, and an unknown power refused; installs (`install_tools`): only plain
+  package names, root and the network for the install only, kept in the
+  chat's box (a layer in an Apple container, an image of its own in Docker)
+  that later runs use as you without the network, refused in Seatbelt, and
+  asking even after Always. The chat page's cards (the
+  permission lines, Always, Allow all, Ask again, an install's card, the box
+  and Reset box, folding) are checked in
   `session_driver.cpp`. Docker and Apple containers are checked through
   stand-ins: **`fake_docker.py`** (the `docker` CLI: records each command line,
   runs the program on this Mac) and **`fake_vm.py`** (the `aiconsole-vm`

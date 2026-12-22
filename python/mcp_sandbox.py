@@ -45,7 +45,9 @@ mcp = FastMCP("sandbox", log_level="WARNING", instructions=(
     "Runs code in a sandbox on the user's Mac, in this chat's workspace folder: no network, no access to "
     "the user's files, writes only to the workspace (files stay there between runs). The user approves "
     "each run in the chat, so say in `purpose` what the run is for. Ask for network or a folder only "
-    "when the task needs it."))
+    "when the task needs it. The user has no way to run code in this sandbox themselves: when they ask "
+    "for something to run, test or try in it, run it with run_code (they will see it and approve it) "
+    "instead of handing them the code."))
 
 
 def _write_json(path: Path, obj) -> None:

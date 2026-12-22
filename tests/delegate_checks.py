@@ -158,6 +158,34 @@ async def run(config, log_path):
                       and "Context:\nA test." in cap["stdin"], "it is told what it is, and given the context")
                 del mcp
 
+                # effort, chosen per task by the main model
+                text = await call(session, "job_result", wait_seconds=30, job=job_id(
+                    await call(session, "delegate", task="What is six times seven?", worker="alpha", effort="off")))
+                body = json.load(open(os.path.join(TMP, "delegate_cap_a.json")))
+                check(": done" in text and "effort off" in text and body.get("reasoning_effort") == "none"
+                      and body.get("chat_template_kwargs", {}).get("enable_thinking") is False,
+                      "effort off: the model server is asked for no reasoning, and the result says so")
+                await call(session, "job_result", wait_seconds=30, job=job_id(
+                    await call(session, "delegate", task="What is six times seven?", worker="alpha", effort="high")))
+                body = json.load(open(os.path.join(TMP, "delegate_cap_a.json")))
+                check(body.get("reasoning_effort") == "high"
+                      and body.get("chat_template_kwargs", {}).get("enable_thinking") is True,
+                      "effort high: asked for reasoning")
+                await call(session, "job_result", wait_seconds=30, job=job_id(
+                    await call(session, "delegate", task="Think hard.", worker="claude-haiku-5-5", effort="max")))
+                argv = json.load(open(os.path.join(TMP, "claude_worker_cap.json")))["argv"]
+                check(argv[argv.index("--effort") + 1] == "max", "a Claude Code worker runs with the effort asked for")
+                await call(session, "job_result", wait_seconds=30, job=job_id(
+                    await call(session, "delegate", task="Quick one.", worker="claude-haiku-5-5", effort="off")))
+                argv = json.load(open(os.path.join(TMP, "claude_worker_cap.json")))["argv"]
+                check(argv[argv.index("--effort") + 1] == "low", "...and \"off\" is its lowest level")
+                text = await call(session, "delegate", task="x", worker="alpha", effort="hyper")
+                check(text.startswith("ERROR") and "off, low, medium, high, max" in text,
+                      "an unknown effort gives an error listing the levels")
+                text = await call(session, "list_workers")
+                check("Effort: off (no reasoning, fastest) to high" in text and "Choose how hard" in text,
+                      "list_workers says what effort each worker takes, and to choose it per task")
+
                 # errors
                 text = await call(session, "delegate", task="anything", worker="nobody")
                 check(text.startswith("ERROR") and "alpha" in text, "an unknown worker gives an error naming the workers")
@@ -232,16 +260,21 @@ async def run(config, log_path):
                 while "every finished job" not in await call(session, "next_result", wait_seconds=0):
                     pass
                 first = job_id(await call(session, "delegate", task="a slow one please", worker="epsilon"))
-                text = await call(session, "delegate", task="a slow one too", worker="epsilon")
+                text = await call(session, "delegate", task="then a quick one", worker="epsilon")
                 second = job_id(text)
                 check("queued" in text and "takes 1 job(s) at a time" in text,
                       "a second job for a one-at-a-time worker waits its turn, and says why")
+                text = await call(session, "delegate", task="What is six times seven?", worker="alpha")
+                check("started" in text, "a job waiting for its worker's turn takes no shared slot: another "
+                                         "worker's job starts (max_jobs is 2)")
+                await call(session, "job_result", job=job_id(text), wait_seconds=10)
                 text = await call(session, "list_workers")
                 check("Takes 1 job at a time" in text, "list_workers says that worker takes one job at a time")
+                await asyncio.sleep(1.2)
                 await call(session, "cancel_job", job=first)
-                text = await call(session, "job_result", job=second, wait_seconds=3)
-                check(": running" in text, "when the first is done, the second starts")
-                await call(session, "cancel_job", job=second)
+                text = await call(session, "job_result", job=second, wait_seconds=10)
+                check(": done" in text and "in the queue" in text,
+                      "when the first is done the second runs, and its time says how long it waited")
 
     check(not any(KEY in r for r in results), "the API key appears in no tool result")
     check(KEY not in open(log_path).read(), "the API key appears in no log line")

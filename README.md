@@ -190,6 +190,14 @@ strongest (Opus: hard reasoning and design; Sonnet: most coding and analysis),
 small, well-defined work to Haiku or to a small local model (judged by the size
 in its name, e.g. the 9B in `Qwen3.5-9B`), whose answers it should check.
 
+The model also chooses how hard each task is thought about: `delegate` takes an
+`effort` (`off`, `low`, `medium`, `high` or `max`). `off` switches a reasoning
+model's thinking off, for lookups, conversions and short rewrites (on a 9B local
+model this cut a haiku from about a minute to a second); `high` or `max` is for
+tricky reasoning. Claude Code cannot switch its thinking off, so `off` is its
+lowest level there. Left out, a worker thinks as it usually does. Results say
+the effort they ran with, and how long they waited in the queue.
+
 Each worker's row shows whether its model server answers. For a local server
 that is not running, **Start server** next to it starts it with that worker's
 model (the provider's start command); once it runs, the button shows the

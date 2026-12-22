@@ -33,7 +33,7 @@ returned: any text that leaves this process has them blanked out.
 
 Tools:
   list_workers()                                  who can take a task, and what each is suited to
-  delegate(task, worker, context="")              start a job (or queue it); returns its id at once
+  delegate(task, worker, context="", effort="")   start a job (or queue it); returns its id at once
   job_result(job, wait_seconds=30)                wait up to 0..120 s, then report its status
   next_result(wait_seconds=60)                    wait for whichever job finishes next
   cancel_job(job)                                 stop a running or queued job
@@ -87,7 +87,17 @@ MAX_QUEUED = 20              # jobs waiting for a free slot
 MATCHING = ("Match each task to a worker: hard, long or subtle work (design, tricky reasoning, large "
             "changes) to the most capable worker; small, well-defined, low-stakes work (summaries, "
             "formatting, boilerplate code, simple checks) to the smaller or local ones, which are cheaper "
-            "and leave the strong ones free. Check a small model's answer before relying on it.")
+            "and leave the strong ones free. Check a small model's answer before relying on it.\n"
+            "Choose how hard each task is thought about too, with delegate's effort: \"off\" for lookups, "
+            "conversions, short rewrites and formatting (a reasoning model then answers at once instead of "
+            "reasoning at length first), \"high\" or \"max\" for tricky reasoning or design, and leave it "
+            "out for the worker's usual level.")
+
+# What delegate's `effort` may be. A model server takes off/low/medium/high (agent.py's
+# effort_fields; "max" there is "high"); Claude Code takes low..max and cannot switch its
+# thinking off, so "off" is its lowest level for it.
+EFFORTS = ("off", "low", "medium", "high", "max")
+CLAUDE_EFFORT = {"off": "low", "low": "low", "medium": "medium", "high": "high", "max": "max"}
 
 WORKER_SYSTEM = (
     "You are a worker model. Another AI model (the coordinator) has handed you one task to do. "
@@ -179,6 +189,11 @@ def scrub(text: str) -> str:
     return text
 
 
+def _duration(secs: float) -> str:
+    secs = int(secs)
+    return f"{secs} s" if secs < 120 else f"{secs // 60} min {secs % 60} s"
+
+
 def _short(text: str, limit: int = MAX_ERROR_CHARS) -> str:
     text = " ".join(text.split())
     return text if len(text) <= limit else text[:limit] + "..."
@@ -197,6 +212,8 @@ class Job:
     state: str = "queued"               # queued | running | done | failed | cancelled
     reported: bool = False              # its outcome was given out (job_result or next_result)
     waits: bool = False                 # it was queued when it was handed out
+    effort: str = ""                    # how hard it is thought about ("" = the worker's usual)
+    queued_for: float = 0.0             # seconds it waited before it started
     answer: str = ""
     error: str = ""
     tool_calls: int = 0
@@ -204,11 +221,14 @@ class Job:
     future: Any = None                  # concurrent.futures.Future of the run, on the pool's loop
 
     def elapsed(self) -> str:
-        secs = int((self.finished or time.monotonic()) - self.started)
-        return f"{secs} s" if secs < 120 else f"{secs // 60} min {secs % 60} s"
+        return _duration((self.finished or time.monotonic()) - self.started)
+
+    def waited(self) -> str:
+        """", after N s in the queue" when it waited for its turn; the times say how long it ran."""
+        return f", after {_duration(self.queued_for)} in the queue" if self.queued_for >= 1 else ""
 
     def status(self, offset: int = 0) -> str:
-        head = f"job {self.id} ({self.worker.name})"
+        head = f"job {self.id} ({self.worker.name}" + (f", effort {self.effort})" if self.effort else ")")
         if self.state == "queued":
             return (f"{head}: queued for {self.elapsed()}, waiting for a free slot (at most "
                     f"{SETTINGS.max_jobs} jobs run at once). Ask again with job_result or next_result.")
@@ -228,9 +248,9 @@ class Job:
                 more = len(answer) - MAX_RESULT_CHARS
                 answer = (answer[:MAX_RESULT_CHARS] + f"\n...[{more} more chars: get them with "
                           f"job_result(\"{self.id}\", offset={MAX_RESULT_CHARS})]")
-            return f"{head}: done in {self.elapsed()}.\n\n{answer}"
+            return f"{head}: done in {self.elapsed()}{self.waited()}.\n\n{answer}"
         if self.state == "failed":
-            return f"{head}: failed after {self.elapsed()}: {self.error}"
+            return f"{head}: failed after {self.elapsed()}{self.waited()}: {self.error}"
         return f"{head}: cancelled after {self.elapsed()}."
 
 
@@ -319,8 +339,9 @@ class Pool:
                 cmd += ["--allowedTools", ",".join(allowed)]
             if w.model:
                 cmd += ["--model", w.model]
-            if w.effort:
-                cmd += ["--effort", w.effort]
+            effort = CLAUDE_EFFORT.get(job.effort, "") or w.effort
+            if effort:
+                cmd += ["--effort", effort]
             # This server usually runs under Claude Code (the main model), which
             # marks its children so that a nested Claude Code refuses to start.
             env = {k: v for k, v in os.environ.items() if k not in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")}
@@ -366,7 +387,9 @@ class Pool:
             job.state, job.finished = "cancelled", time.monotonic()
             _log(f"job {job.id} ({job.worker.name}): cancelled while queued")
             return
-        job.state, job.started = "running", time.monotonic()
+        now = time.monotonic()
+        job.queued_for = now - job.started      # (started was when it was handed out)
+        job.state, job.started = "running", now
         try:
             registry = await self._tools()
             w = job.worker
@@ -379,7 +402,7 @@ class Pool:
                 return
             system = WORKER_SYSTEM + f"\n\nYou are the model {w.model}." \
                 + (f"\n\n{SETTINGS.system}" if SETTINGS.system.strip() else "")
-            cfg = Config(base_url=w.base_url, model=w.model, api_key=w.api_key, effort=w.effort,
+            cfg = Config(base_url=w.base_url, model=w.model, api_key=w.api_key, effort=job.effort or w.effort,
                          system=system, label=w.label)     # no history, no traits: nothing is saved
             errors: list[str] = []
 
@@ -438,18 +461,27 @@ class Pool:
     def queued(self) -> int:
         return sum(1 for j in self.jobs.values() if j.state == "queued")
 
+    def shared_demand(self) -> int:
+        """Jobs running or waiting for one of the max_jobs slots: a job still waiting for its
+        worker's own turn (max_parallel) is not one of them."""
+        per: dict[str, int] = {}
+        for j in self.unfinished():
+            per[j.worker.name] = per.get(j.worker.name, 0) + 1
+        return sum(min(n, SETTINGS.workers[name].max_parallel) if name in SETTINGS.workers and
+                   SETTINGS.workers[name].max_parallel else n for name, n in per.items())
+
     def unfinished(self) -> list[Job]:
         return [j for j in self.jobs.values() if j.state in ("queued", "running")]
 
-    def start(self, worker: Worker, task: str, context: str) -> Job | str:
+    def start(self, worker: Worker, task: str, context: str, effort: str = "") -> Job | str:
         with self.lock:
             if self.queued() >= MAX_QUEUED:
                 return (f"ERROR: {MAX_QUEUED} jobs are already waiting to start. Collect some results "
                         "(next_result) or cancel jobs (cancel_job), then try again.")
             mine = sum(1 for j in self.unfinished() if j.worker.name == worker.name)
-            waits = self.running() + self.queued() >= SETTINGS.max_jobs or \
-                bool(worker.max_parallel and mine >= worker.max_parallel)
-            job = Job(id=self.next_id, worker=worker, task=task, context=context)
+            own_full = bool(worker.max_parallel and mine >= worker.max_parallel)
+            waits = own_full or self.shared_demand() >= SETTINGS.max_jobs
+            job = Job(id=self.next_id, worker=worker, task=task, context=context, effort=effort)
             self.next_id += 1
             self.jobs[job.id] = job
         job.future = asyncio.run_coroutine_threadsafe(self._work(job), self.loop)
@@ -503,7 +535,8 @@ def pool() -> Pool:
 @mcp.tool()
 def list_workers() -> str:
     """List the worker models you can hand tasks to with `delegate`: their names, what each is
-    suited to, and how long their recent jobs took. Read it before sharing out work."""
+    suited to, and (once they have finished some) how long their recent jobs took. Read it
+    before sharing out work."""
     if not SETTINGS.workers:
         return "No workers are configured."
     lines = []
@@ -516,10 +549,13 @@ def list_workers() -> str:
         if w.max_parallel:
             line += (f". Takes {w.max_parallel} job at a time (more wait their turn)" if w.max_parallel == 1
                      else f". Takes up to {w.max_parallel} jobs at a time")
+        line += (". Effort: low to max (\"off\" is its lowest level, low)" if w.kind == "claude-code"
+                 else ". Effort: off (no reasoning, fastest) to high")
         times = [j.finished - j.started for j in pool().jobs.values()
                  if j.worker.name == w.name and j.state == "done" and j.finished] if POOL else []
         if times:
-            line += f". Its last {len(times[-3:])} job(s) took about {round(sum(times[-3:]) / len(times[-3:]))} s each"
+            line += (f". Its last {len(times[-3:])} job(s) ran for about "
+                     f"{round(sum(times[-3:]) / len(times[-3:]))} s each, not counting time in the queue")
         lines.append(line + ".")
     tools = ("Workers have the tools of this session's MCP servers: "
              + ", ".join(s.name for s in SETTINGS.mcp_servers) + "."
@@ -530,7 +566,7 @@ def list_workers() -> str:
 
 
 @mcp.tool()
-def delegate(task: str, worker: str, context: str = "") -> str:
+def delegate(task: str, worker: str, context: str = "", effort: str = "") -> str:
     """Hand one task to another model (a worker) and return at once with a job id.
 
     The worker starts a fresh conversation: it sees only `context` and `task`,
@@ -543,6 +579,12 @@ def delegate(task: str, worker: str, context: str = "") -> str:
     to): demanding work to the most capable, small and simple work to the
     smaller or local ones.
 
+    `effort` sets how hard the worker thinks about this task: "off" (no
+    reasoning: fastest, for lookups, conversions, rewrites, formatting),
+    "low", "medium", "high" or "max" (for tricky reasoning or design). Leave it
+    out for the worker's usual level. A reasoning model left on its usual level
+    may reason at length even about a trivial task.
+
     Several jobs run at the same time; past the limit, a job waits in a queue
     and starts by itself. Collect results with next_result() (whichever
     finishes first) or job_result(job).
@@ -553,13 +595,17 @@ def delegate(task: str, worker: str, context: str = "") -> str:
         return scrub(f"ERROR: no worker named {worker[:60]!r}. Workers: {known}.")
     if not task.strip():
         return "ERROR: the task is empty."
-    job = pool().start(w, task, context)
+    level = (effort or "").strip().lower()
+    level = {"none": "off", "xhigh": "max", "default": ""}.get(level, level)
+    if level and level not in EFFORTS:
+        return f"ERROR: effort {effort[:20]!r} is not one of: " + ", ".join(EFFORTS) + " (or leave it out)."
+    job = pool().start(w, task, context, level)
     if isinstance(job, str):
         return job
     if job.waits:
         why = (f"{w.name} takes {w.max_parallel} job(s) at a time" if w.max_parallel and
                sum(1 for j in pool().unfinished() if j.worker.name == w.name) > w.max_parallel
-               else f"{SETTINGS.max_jobs} jobs are running")
+               else f"{SETTINGS.max_jobs} jobs are already running or about to")
         return (f"job {job.id} queued for {w.name} ({why}): it starts by itself when there is room. Get its "
                 f"result with next_result() or job_result(\"{job.id}\").")
     return (f"job {job.id} started on {w.name}. Get its result with next_result() or "

@@ -769,6 +769,34 @@ static void checkCodeRunner() {
                      card(&chat, "r7")->findChild<QLabel *>("approvalState")->text().contains("the worker that asked has stopped");
           }, 5000) && !QFile::exists(p.approvals + "/r7.json"),
           "when the server that asked is gone, its card stops waiting and says why");
+
+    // Folding: each run folds under its chevron; a new prompt folds the runs so far,
+    // but not one you opened yourself, nor one still waiting for you.
+    {
+        auto body = [](QFrame *c) { return c->findChild<QWidget *>("runBody"); };
+        auto toggle = [](QFrame *c) { return c->findChild<QToolButton *>("runToggle"); };
+        check(toggle(run) && !body(run)->isHidden() && byText<QLabel>(run, "say hi"),
+              "a run's card starts open, with a fold button");
+        toggle(run)->click();
+        check(body(run)->isHidden() && toggle(run)->text() == "▸" && byText<QLabel>(run, "say hi")->isVisibleTo(run),
+              "folded, only its header shows: what it is, what it is for, how it ended");
+        toggle(run)->click();
+        check(!body(run)->isHidden(), "...and it opens again");
+        QFrame *c6 = card(&chat, "r6");
+        check(!body(c6)->isHidden(), "a run you never touched is open too");
+        writeRequest(p.approvals, "r9", {});
+        waitFor([&] { return card(&chat, "r9") != nullptr; }, 5000);
+        const int before = chat.findChildren<QToolButton *>("runToggle").size();
+        check(type(&chat, "run something again"), "a second message sent");
+        check(body(c6)->isHidden() && !body(run)->isHidden() && !body(card(&chat, "r9"))->isHidden(),
+              "a new prompt folds the earlier runs, but not one you opened, nor one waiting for you");
+        check(waitFor([&] { return chat.findChildren<QToolButton *>("runToggle").size() == before + 1 && !chat.isBusy(); }, 8000),
+              "the new prompt's run gets a card of its own, open");
+        shot(chat, "coderunner-folded");
+        card(&chat, "r9")->findChild<QPushButton *>("approveDeny")->click();
+        QFile::remove(p.approvals + "/r9.json");
+        QFile::remove(p.approvals + "/r9.answer.json");
+    }
     // Markdown while typing a message: lists go on, indent, and end; ⌘B; a pasted list keeps its numbers.
     {
         auto *in = chat.findChild<QPlainTextEdit *>("chatInput");

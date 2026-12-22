@@ -168,6 +168,8 @@ private:
     Run &newRun(const QJsonObject &args, const QString &who);
     void addRunApproval(Run &run, const QJsonObject &request);
     void addRunResult(Run &run, const QString &result);
+    void setRunOpen(Run &run, bool open);
+    void foldEarlierRuns();
     void checkApprovals();                    // new requests -> cards; gone ones -> "no longer waiting"
     enum class Grant { Once, LikeThis, All };
     void answerApproval(const QString &id, bool allow, Grant grant);
@@ -290,6 +292,9 @@ private:
         QLabel      *status  = nullptr;       // top right: waiting, running, exit code ...
         QLabel      *access  = nullptr;       // which sandbox, and what the run may do
         QWidget     *perms   = nullptr;       // what it asks for, line by line (and warnings)
+        QWidget     *body    = nullptr;       // all but the header: folds away
+        QToolButton *toggle  = nullptr;       // ▾ / ▸
+        bool         userOpened = false;      // you unfolded it: a new prompt doesn't fold it
         QJsonObject  request;                 // its request, once it asked
         QWidget     *buttons = nullptr;       // Allow once / Always / Deny
         QLabel      *state   = nullptr;       // what you answered

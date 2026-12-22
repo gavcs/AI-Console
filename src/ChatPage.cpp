@@ -1592,6 +1592,7 @@ void ChatPage::setWorkInline(bool inlineWork, bool redraw) {
 }
 
 void ChatPage::startTurn(const QString &prompt) {
+    foldEarlierRuns();
     m_turnTexts.clear();
     if (m_workInline)
         return;
@@ -2444,6 +2445,21 @@ static QString accessLine(const QString &sandbox, bool network, const QString &f
     return access.join(QStringLiteral(" · "));
 }
 
+void ChatPage::setRunOpen(Run &run, bool open) {
+    run.body->setVisible(open);
+    run.toggle->setText(open ? QStringLiteral("▾") : QStringLiteral("▸"));
+    run.toggle->setToolTip(open ? QStringLiteral("Fold this run") : QStringLiteral("Show this run"));
+    run.card->setProperty("folded", !open);
+}
+
+// A new prompt: the runs so far fold away, but not one you opened yourself,
+// nor one that waits for your answer.
+void ChatPage::foldEarlierRuns() {
+    for (Run &r : m_runs)
+        if (!r.waiting && !r.userOpened)
+            setRunOpen(r, false);
+}
+
 ChatPage::Run &ChatPage::newRun(const QJsonObject &args, const QString &who) {
     Run run;
     run.code = args.value("code").toString();
@@ -2451,11 +2467,29 @@ ChatPage::Run &ChatPage::newRun(const QJsonObject &args, const QString &who) {
     auto *card = new QFrame;
     card->setObjectName("runCard");
     run.card = card;
-    run.layout = new QVBoxLayout(card);
-    run.layout->setContentsMargins(12, 10, 12, 10);
-    run.layout->setSpacing(6);
+    // The header (title, purpose, status) always shows; the body (what it asks
+    // for, the code, the buttons, the output) folds away under the chevron.
+    auto *outer = new QVBoxLayout(card);
+    outer->setContentsMargins(12, 10, 12, 10);
+    outer->setSpacing(6);
     auto *top = new QHBoxLayout;
     top->setContentsMargins(0, 0, 0, 0);
+    top->setSpacing(6);
+    run.toggle = new QToolButton;
+    run.toggle->setObjectName("runToggle");
+    run.toggle->setAutoRaise(true);
+    run.toggle->setCursor(Qt::PointingHandCursor);
+    run.toggle->setText(QStringLiteral("▾"));
+    run.toggle->setToolTip(QStringLiteral("Fold this run"));
+    connect(run.toggle, &QToolButton::clicked, this, [this, card] {
+        for (Run &r : m_runs)
+            if (r.card == card) {
+                const bool open = r.body->isHidden();
+                r.userOpened = open;          // opened by you: a new prompt leaves it open
+                setRunOpen(r, open);
+            }
+    });
+    top->addWidget(run.toggle, 0, Qt::AlignTop);
     const char *named = languageName(lang);
     auto *title = new QLabel(QStringLiteral("<b>%1</b>%2")
                                  .arg(named ? QString::fromLatin1(named) : lang.toHtmlEscaped(),
@@ -2468,14 +2502,20 @@ ChatPage::Run &ChatPage::newRun(const QJsonObject &args, const QString &who) {
     run.status = new QLabel(QStringLiteral("Starting…"));
     run.status->setObjectName("runStatus");
     top->addWidget(run.status, 0, Qt::AlignTop);
-    run.layout->addLayout(top);
+    outer->addLayout(top);
     if (const QString purpose = args.value("purpose").toString(); !purpose.isEmpty()) {
         auto *why = new QLabel(purpose);
         why->setObjectName("runPurpose");
         why->setTextFormat(Qt::PlainText);
         why->setWordWrap(true);
-        run.layout->addWidget(why);
+        outer->addWidget(why);
     }
+    run.body = new QWidget;
+    run.body->setObjectName("runBody");
+    run.layout = new QVBoxLayout(run.body);
+    run.layout->setContentsMargins(0, 0, 0, 0);
+    run.layout->setSpacing(6);
+    outer->addWidget(run.body);
     const bool network = args.value("network").toBool();
     const QString folder = args.value("folder").toString();
     const int timeout = args.value("timeout_seconds").toInt(args.value("timeout").toInt(60));
@@ -2538,6 +2578,7 @@ void ChatPage::addRunApproval(Run &run, const QJsonObject &req) {
     run.card->style()->unpolish(run.card);
     run.card->style()->polish(run.card);
     run.status->setText(QStringLiteral("Waiting for you"));
+    setRunOpen(run, true);                    // it needs you: never folded while it waits
     run.request = req;
     const QJsonArray perms = req.value("permissions").toArray();
     if (perms.isEmpty()) {                    // (a server from before permissions were listed)
@@ -2584,8 +2625,15 @@ void ChatPage::addRunApproval(Run &run, const QJsonObject &req) {
     }
     auto *buttons = new QWidget;
     buttons->setObjectName("approvalButtons");
-    auto *h = new QHBoxLayout(buttons);
-    h->setContentsMargins(0, 2, 0, 0);
+    // Two rows, so the card fits the panel: this run (Allow once, Deny), then the
+    // chat's runs from now on (Always for this chat, Allow all).
+    auto *rows = new QVBoxLayout(buttons);
+    rows->setContentsMargins(0, 2, 0, 0);
+    rows->setSpacing(6);
+    auto *h = new QHBoxLayout;
+    auto *later = new QHBoxLayout;
+    rows->addLayout(h);
+    rows->addLayout(later);
     auto *once = new QPushButton("Allow once");
     once->setObjectName("approveOnce");
     once->setDefault(true);
@@ -2609,13 +2657,14 @@ void ChatPage::addRunApproval(Run &run, const QJsonObject &req) {
                                                 "ahead without asking. Ask again, on the Chat tab, undoes it.")
                                      .arg(asked.join(", ")));
         connect(always, &QPushButton::clicked, this, [this, id] { answerApproval(id, true, Grant::LikeThis); });
-        h->addWidget(always);
+        later->addWidget(always);
         auto *all = new QPushButton("Allow all");
         all->setObjectName("approveAll");
         all->setToolTip("Let every run of this chat go ahead without asking, whatever it asks for. One of your "
                         "folders, or root in Docker, still asks. Ask again, on the Chat tab, undoes it.");
         connect(all, &QPushButton::clicked, this, [this, id] { answerApproval(id, true, Grant::All); });
-        h->addWidget(all);
+        later->addWidget(all);
+        later->addStretch(1);
     }
     auto *deny = new QPushButton("Deny");
     deny->setObjectName("approveDeny");

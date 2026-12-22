@@ -341,6 +341,8 @@ QToolButton#panelTab:checked { background: %selected; color: %text; font-weight:
 QFrame#runCard { background: %card; border: 1px solid %border; border-radius: 10px; }
 QFrame#runCardWaiting { background: %notice; border: 1px solid %noticeBorder; border-radius: 10px; }
 QLabel#runStatus { color: %subtle; }
+QToolButton#runToggle { color: %subtle; border: none; background: transparent; padding: 0 2px; font-size: 14px; }
+QToolButton#runToggle:hover { color: %text; }
 QLabel#runStatus[failed="true"] { color: %text; font-weight: 600; }
 QPushButton#approvalChip { background: %notice; border: 1px solid %noticeBorder; border-radius: 8px; padding: 6px 12px; text-align: left; }
 QPushButton#approvalChip:hover { border-color: %accent; }

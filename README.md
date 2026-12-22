@@ -444,7 +444,10 @@ your files, and its limits. What is risky is in bold with ⚠. The run then gets
 exactly that. Its buttons: **Allow once**, **Always for this chat**, **Allow
 all** and **Deny**; a line in the chat says a run is waiting. Once it has run,
 the card says what it **ran with** (and how it was allowed), how it ended and
-its output, and the chat's work shows one line for it.
+its output, and the chat's work shows one line for it. Each card folds under
+its ▾ to its header (what it is, what it is for, how it ended). When you send a
+new prompt, the runs so far fold away, except one you opened yourself and one
+still waiting for you; a reopened chat shows earlier prompts' runs folded.
 
 - **Always for this chat** lets later runs that ask for no more than this one
   go ahead without asking: Always on a run with the network grants the

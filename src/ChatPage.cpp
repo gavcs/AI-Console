@@ -18,7 +18,10 @@
 #include <QPushButton>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QActionGroup>
+#include <QMenu>
 #include <QShortcut>
+#include <QStackedWidget>
 #include <QSignalBlocker>
 #include <QSplitter>
 #include <QStandardItemModel>
@@ -260,10 +263,44 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent) {
     m_status = new QLabel;
     m_status->setObjectName("subtle");
 
+    // Where the model's work goes, for this conversation.
+    m_viewButton = new QToolButton;
+    m_viewButton->setObjectName("chatView");
+    m_viewButton->setText("View");
+    m_viewButton->setPopupMode(QToolButton::InstantPopup);
+    m_viewButton->setToolTip("How this conversation is shown");
+    auto *viewMenu = new QMenu(m_viewButton);
+    auto *viewGroup = new QActionGroup(viewMenu);
+    QAction *beside = viewMenu->addAction("Work beside the answers");
+    beside->setToolTip("Answers in the transcript; the model's reasoning and tool calls in the Work panel");
+    QAction *inlined = viewMenu->addAction("Work in the transcript");
+    inlined->setToolTip("Everything in the transcript, in the order it happened");
+    for (QAction *a : {beside, inlined}) {
+        a->setCheckable(true);
+        viewGroup->addAction(a);
+    }
+    beside->setChecked(true);
+    beside->setObjectName("viewWorkBeside");
+    inlined->setObjectName("viewWorkInline");
+    connect(beside, &QAction::triggered, this, [this] { setWorkInline(false); emit workViewChanged(false); });
+    connect(inlined, &QAction::triggered, this, [this] { setWorkInline(true); emit workViewChanged(true); });
+    m_viewButton->setMenu(viewMenu);
+    m_workToggle = new QToolButton;
+    m_workToggle->setObjectName("workToggle");
+    m_workToggle->setText("Work");
+    m_workToggle->setCheckable(true);
+    m_workToggle->setToolTip("Show or hide the model's work: its reasoning, tool calls and results, per prompt");
+    connect(m_workToggle, &QToolButton::toggled, this, [this](bool on) {
+        m_workPanel->setVisible(on);
+        m_workWanted = on;
+    });
+
     auto *headerRow = new QHBoxLayout;
     headerRow->addWidget(back);
     headerRow->addWidget(m_header, 1);
     headerRow->addWidget(m_status);
+    headerRow->addWidget(m_workToggle);
+    headerRow->addWidget(m_viewButton);
 
     // Transcript: a scrolling column of blocks, with a stretch at the bottom.
     auto *column = new QWidget;
@@ -290,8 +327,53 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent) {
     m_log->setPlaceholderText("agent log (stderr)");
     m_log->setObjectName("log");
 
+    // The Work panel: one page per prompt, picked at its top.
+    m_workPanel = new QFrame;
+    m_workPanel->setObjectName("workPanel");
+    auto *panelLayout = new QVBoxLayout(m_workPanel);
+    panelLayout->setContentsMargins(10, 8, 6, 6);
+    panelLayout->setSpacing(6);
+    auto *panelTitle = new QLabel("WORK");
+    panelTitle->setObjectName("workTitle");
+    m_workPicker = new QComboBox;
+    m_workPicker->setObjectName("workPicker");
+    m_workPicker->setToolTip("Which prompt's work to show");
+    m_workPicker->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_workPicker->setMinimumContentsLength(12);
+    auto *closePanel = new QToolButton;
+    closePanel->setText("✕");
+    closePanel->setAutoRaise(true);
+    closePanel->setToolTip("Hide the Work panel (Work, at the top, shows it again)");
+    connect(closePanel, &QToolButton::clicked, this, [this] { m_workToggle->setChecked(false); });
+    auto *panelTop = new QHBoxLayout;
+    panelTop->addWidget(panelTitle);
+    panelTop->addWidget(m_workPicker, 1);
+    panelTop->addWidget(closePanel);
+    m_workPages = new QStackedWidget;
+    auto *nothing = new QLabel("The model's reasoning, tool calls and their results show here, one page per "
+                               "prompt.");
+    nothing->setObjectName("subtle");
+    nothing->setWordWrap(true);
+    nothing->setAlignment(Qt::AlignTop | Qt::AlignLeft);
+    m_workPages->addWidget(nothing);                 // page 0: before any prompt
+    connect(m_workPicker, &QComboBox::currentIndexChanged, this, [this](int i) {
+        m_workPages->setCurrentIndex(i < 0 ? 0 : i + 1);
+    });
+    panelLayout->addLayout(panelTop);
+    panelLayout->addWidget(m_workPages, 1);
+    m_workPanel->setMinimumWidth(260);
+    m_workPanel->hide();
+
+    auto *chatSplit = new QSplitter(Qt::Horizontal);
+    chatSplit->setChildrenCollapsible(false);
+    chatSplit->addWidget(m_scroll);
+    chatSplit->addWidget(m_workPanel);
+    chatSplit->setStretchFactor(0, 3);
+    chatSplit->setStretchFactor(1, 2);
+    chatSplit->setSizes({640, 400});
+
     auto *split = new QSplitter(Qt::Vertical);
-    split->addWidget(m_scroll);
+    split->addWidget(chatSplit);
     split->addWidget(m_log);
     split->setStretchFactor(0, 4);
     split->setStretchFactor(1, 1);
@@ -393,6 +475,8 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent) {
         addNote(QStringLiteral("[agent stopped — the conversation is saved; reopen it from the list on the left, "
                                "or use Continue on the start page]"));
         const bool wasAnswering = m_turnActive;
+        if (wasAnswering)
+            finishTurn();
         m_turnActive = false;
         m_configuring = false;
         setBusy(true);
@@ -424,6 +508,7 @@ void ChatPage::begin(const LaunchConfig &config, const Command &agentCommand, co
     m_readyStatus.clear();
     m_status->setText("starting agent…");
     clearTranscript();
+    m_messagesPath = messagesPath;
     replay(messagesPath);
     m_log->clear();
     m_stdoutBuf.clear();
@@ -451,6 +536,9 @@ void ChatPage::submit() {
     if (!text.isEmpty())
         addUserText(text);
     addSpeaker(m_config.shortModel());   // the reply's blocks follow
+    startTurn(text);
+    m_turns.last().live = true;
+    m_turns.last().clock.start();
     m_turnActive = true;
     setBusy(true);
     emit userMessageSent(text);
@@ -654,27 +742,38 @@ void ChatPage::handleEvent(const QJsonObject &ev) {
             auto *block = new ChatThinkingBlock;
             block->append(m_answerText);
             block->finish(m_answerClock.elapsed());
-            addBlock(block, m_blocks->indexOf(m_answer));
+            if (m_workInline) {
+                addBlock(block, m_blocks->indexOf(m_answer));
+            } else {
+                addWork(block);
+                if (!m_turns.isEmpty())
+                    m_turns.last().reasoned = true;
+            }
+            m_turnTexts.removeAll(m_answer);
             delete m_answer;
             m_answer = nullptr;
             m_answerText.clear();
+            if (!m_turns.isEmpty())
+                updateChip(int(m_turns.size()) - 1);
         }
         closeThinking();
     } else if (type == "thinking_was_answer") {
         // The reverse: what was shown as reasoning was the whole answer.
         if (m_thinking) {
             const QString text = m_thinking->text();
-            const int index = m_blocks->indexOf(m_thinking);
+            const int index = m_blocks->indexOf(m_thinking);   // -1 when it is in the Work panel
             delete m_thinking;
             m_thinking = nullptr;
             m_answer = new ChatMessageView;
             m_answerText = text;
             addBlock(m_answer, index);
+            m_turnTexts.append(m_answer);
             render();
         }
     } else if (type == "tool_call") {
         closeThinking();
         closeAnswer();
+        moveTextsToWork();
         addToolCall(ev["name"].toString(), ev["arguments"]);
     } else if (type == "tool_result") {
         addToolResult(ev["content"]);
@@ -689,6 +788,7 @@ void ChatPage::handleEvent(const QJsonObject &ev) {
     } else if (type == "done") {
         closeThinking();
         closeAnswer();
+        finishTurn();
         m_turnActive = false;
         m_status->setText(m_readyStatus);
         setBusy(false);
@@ -701,6 +801,7 @@ void ChatPage::setBusy(bool busy) {
     m_attach->setEnabled(!busy && m_ready);
     m_modelBox->setEnabled(!busy && m_ready);     // a change applies between messages, not during a reply
     m_effort->setEnabled(!busy && m_ready);
+    m_viewButton->setEnabled(!m_turnActive);    // the view is drawn again from the saved conversation
     updateSendButton();
     if (!busy && m_ready)
         m_input->setFocus();
@@ -820,6 +921,15 @@ void ChatPage::clearTranscript() {
         delete item;
     }
     m_stickToBottom = true;
+    m_turnTexts.clear();
+    {
+        const QSignalBlocker block(m_workPicker);
+        m_workPicker->clear();
+    }
+    for (const WorkTurn &t : std::as_const(m_turns))
+        delete t.page;
+    m_turns.clear();
+    m_workPages->setCurrentIndex(0);
 }
 
 // Insert before the bottom stretch (index < 0), or at `index`.
@@ -860,6 +970,8 @@ void ChatPage::replay(const QString &messagesPath) {
         const QString role = m["role"].toString();
         if (role == "user") {
             inReply = false;
+            if (!m_turns.isEmpty())
+                m_turns.last().live = false;
             addSpeaker("You");
             QStringList paths;
             for (const QJsonValue &a : m["_attachments"].toArray())
@@ -875,6 +987,7 @@ void ChatPage::replay(const QString &messagesPath) {
             }
             if (!text.isEmpty())
                 addUserText(text);
+            startTurn(text);
         } else if (role == "assistant") {
             if (!inReply)
                 addSpeaker(m["_model"].toString(QStringLiteral("Assistant")));
@@ -887,11 +1000,19 @@ void ChatPage::replay(const QString &messagesPath) {
                 auto *block = new ChatThinkingBlock;
                 block->append(m["_thinking"].toString());
                 block->finishSaved();
-                addBlock(block);
+                addWork(block);
+                if (!m_turns.isEmpty()) {
+                    m_turns.last().reasoned = true;
+                    updateChip(int(m_turns.size()) - 1);
+                }
             }
             if (!m["content"].toString().isEmpty()) {
+                // Text that comes with tool calls is the model working; without, it is the answer.
                 auto *answer = new ChatMessageView;
-                addBlock(answer);
+                if (m["tool_calls"].toArray().isEmpty())
+                    addBlock(answer);
+                else
+                    addWork(answer);
                 answer->showMarkdown(m["content"].toString());
             }
             if (m["_stopped"].toBool())
@@ -947,7 +1068,9 @@ void ChatPage::addToolCall(const QString &name, const QJsonValue &arguments) {
     note->showPlain(what.isEmpty() ? QStringLiteral("⚙ %1").arg(shown) : QStringLiteral("⚙ %1  %2").arg(shown, what));
     if (!args.isEmpty())
         note->setToolTip(QString::fromUtf8(QJsonDocument(args).toJson(QJsonDocument::Indented)).left(4000));
-    addBlock(note);
+    if (!m_turns.isEmpty())
+        ++m_turns.last().steps;
+    addWork(note);
 }
 
 // What a tool answered: its first few lines, and a button that shows the rest.
@@ -960,7 +1083,7 @@ void ChatPage::addToolResult(const QJsonValue &content) {
             text = o.value(QLatin1String("result")).toString().trimmed();
     }
     if (text.isEmpty()) {
-        addNote(QStringLiteral("↳ (no output)"));
+        addNote(QStringLiteral("↳ (no output)"), true);
         return;
     }
     const QStringList lines = text.split(QLatin1Char('\n'));
@@ -969,7 +1092,7 @@ void ChatPage::addToolResult(const QJsonValue &content) {
     if (preview.size() > kChars)
         preview = preview.left(kChars) + QStringLiteral("…");
     if (preview == text) {
-        addNote(QStringLiteral("↳ ") + text);
+        addNote(QStringLiteral("↳ ") + text, true);
         return;
     }
     auto *box = new QWidget;
@@ -993,15 +1116,167 @@ void ChatPage::addToolResult(const QJsonValue &content) {
     });
     layout->addWidget(note);
     layout->addWidget(more, 0, Qt::AlignLeft);
-    addBlock(box);
+    addWork(box);
 }
 
-void ChatPage::addNote(const QString &text) {
+void ChatPage::addNote(const QString &text, bool work) {
     auto *note = new ChatMessageView;
     note->setObjectName("note");
     note->dim();
     note->showPlain(text);
-    addBlock(note);
+    if (work)
+        addWork(note);
+    else
+        addBlock(note);
+}
+
+// ---- the model's work, apart from its answers ----------------------------------
+
+void ChatPage::setWorkInline(bool inlineWork, bool redraw) {
+    for (QAction *a : m_viewButton->menu()->actions())
+        a->setChecked(a->objectName() == (inlineWork ? "viewWorkInline" : "viewWorkBeside"));
+    m_workToggle->setVisible(!inlineWork);
+    if (inlineWork)
+        m_workPanel->hide();
+    else
+        m_workPanel->setVisible(m_workToggle->isChecked());
+    if (inlineWork == m_workInline)
+        return;
+    m_workInline = inlineWork;
+    if (redraw && !m_turnActive && !m_messagesPath.isEmpty()) {
+        const bool stick = m_stickToBottom;
+        clearTranscript();
+        replay(m_messagesPath);
+        m_stickToBottom = stick;
+    }
+}
+
+void ChatPage::startTurn(const QString &prompt) {
+    m_turnTexts.clear();
+    if (m_workInline)
+        return;
+    WorkTurn t;
+    t.prompt = prompt.simplified();
+    auto *scroll = new QScrollArea;
+    scroll->setObjectName("workPage");
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    auto *column = new QWidget;
+    column->setObjectName("workColumn");
+    t.column = new QVBoxLayout(column);
+    t.column->setContentsMargins(0, 2, 4, 6);
+    t.column->setSpacing(4);
+    auto *asked = new QLabel(t.prompt.isEmpty() ? QStringLiteral("(attachments)") : t.prompt.left(400));
+    asked->setObjectName("workPrompt");
+    asked->setWordWrap(true);
+    asked->setTextFormat(Qt::PlainText);
+    auto *empty = new QLabel("Nothing yet: no reasoning or tool calls for this prompt.");
+    empty->setObjectName("subtle");
+    empty->setWordWrap(true);
+    t.empty = empty;
+    t.column->addWidget(asked);
+    t.column->addWidget(empty);
+    t.column->addStretch(1);
+    scroll->setWidget(column);
+    QScrollBar *bar = scroll->verticalScrollBar();
+    connect(bar, &QScrollBar::rangeChanged, scroll, [this, bar, scroll](int, int max) {
+        // While its prompt is being worked on, its page follows the new work.
+        for (const WorkTurn &w : std::as_const(m_turns))
+            if (w.page == scroll && w.live)
+                bar->setValue(max);
+    });
+    t.page = scroll;
+    m_workPages->addWidget(scroll);
+    m_turns.append(t);
+    const int n = int(m_turns.size());
+    const QString label = t.prompt.isEmpty() ? QStringLiteral("(attachments)") : t.prompt;
+    m_workPicker->addItem(QStringLiteral("%1 · %2").arg(n).arg(label.left(60)));
+    m_workPicker->setItemData(n - 1, label.left(400), Qt::ToolTipRole);
+    m_workPicker->setCurrentIndex(n - 1);      // the newest prompt's page
+}
+
+void ChatPage::addWork(QWidget *block) {
+    if (m_workInline || m_turns.isEmpty()) {
+        addBlock(block);
+        return;
+    }
+    const int i = int(m_turns.size()) - 1;
+    WorkTurn &t = m_turns[i];
+    if (!t.chip) {
+        // Its line in the transcript, where the work happened.
+        t.chip = new QToolButton;
+        t.chip->setObjectName("workChip");
+        t.chip->setCursor(Qt::PointingHandCursor);
+        t.chip->setToolTip("Show the model's work on this prompt");
+        connect(t.chip, &QToolButton::clicked, this, [this, chip = t.chip] {
+            for (int k = 0; k < m_turns.size(); ++k)
+                if (m_turns[k].chip == chip)
+                    showWork(k);
+        });
+        addBlock(t.chip);
+        m_blocks->setAlignment(t.chip, Qt::AlignLeft);
+    }
+    if (t.empty) {
+        t.empty->hide();
+        t.empty = nullptr;
+    }
+    t.column->insertWidget(t.column->count() - 1, block);
+    if (t.live && m_workWanted && !m_workPanel->isVisible()) {
+        m_workToggle->setChecked(true);         // opens the panel while the model works...
+        m_workPicker->setCurrentIndex(i);       // ...on this prompt
+    }
+    updateChip(i);
+}
+
+void ChatPage::updateChip(int turn) {
+    if (turn < 0 || turn >= m_turns.size() || !m_turns[turn].chip)
+        return;
+    const WorkTurn &t = m_turns[turn];
+    QStringList parts;
+    if (t.steps)
+        parts << (t.steps == 1 ? QStringLiteral("1 tool call") : QStringLiteral("%1 tool calls").arg(t.steps));
+    if (t.reasoned)
+        parts << QStringLiteral("reasoning");
+    if (parts.isEmpty())
+        parts << QStringLiteral("notes");
+    QString text = QStringLiteral("⚙  ") + parts.join(QStringLiteral(" · "));
+    if (t.live)
+        text += QStringLiteral("  ·  working…");
+    else if (t.ms >= 0)
+        text += QStringLiteral("  ·  %1").arg(t.ms < 60000 ? QStringLiteral("%1 s").arg(qMax<qint64>(1, t.ms / 1000))
+                                                           : QStringLiteral("%1 min %2 s").arg(t.ms / 60000).arg(t.ms / 1000 % 60));
+    t.chip->setText(text + QStringLiteral("  ›"));
+}
+
+void ChatPage::finishTurn() {
+    m_turnTexts.clear();
+    if (m_turns.isEmpty() || !m_turns.last().live)
+        return;
+    WorkTurn &t = m_turns.last();
+    t.live = false;
+    t.ms = t.clock.isValid() ? t.clock.elapsed() : -1;
+    updateChip(int(m_turns.size()) - 1);
+}
+
+void ChatPage::moveTextsToWork() {
+    if (m_workInline) {
+        m_turnTexts.clear();
+        return;
+    }
+    const QList<ChatMessageView *> texts = m_turnTexts;
+    m_turnTexts.clear();
+    for (ChatMessageView *v : texts) {
+        m_blocks->removeWidget(v);
+        addWork(v);
+    }
+}
+
+void ChatPage::showWork(int turn) {
+    if (m_workInline || turn < 0 || turn >= m_turns.size())
+        return;
+    m_workPicker->setCurrentIndex(turn);
+    m_workToggle->setChecked(true);
 }
 
 void ChatPage::appendAnswer(const QString &text) {
@@ -1011,6 +1286,7 @@ void ChatPage::appendAnswer(const QString &text) {
         m_answerText.clear();
         m_answerClock.start();
         addBlock(m_answer);
+        m_turnTexts.append(m_answer);   // until a tool call shows it was the model working
     }
     m_answerText += text;
     if (!m_renderTimer.isActive())
@@ -1021,7 +1297,11 @@ void ChatPage::appendThinking(const QString &text) {
     if (!m_thinking) {
         closeAnswer();                       // reasoning after some answer text starts a new block
         m_thinking = new ChatThinkingBlock;
-        addBlock(m_thinking);
+        addWork(m_thinking);
+        if (!m_turns.isEmpty()) {
+            m_turns.last().reasoned = true;
+            updateChip(int(m_turns.size()) - 1);
+        }
     }
     m_thinking->append(text);
     if (!m_renderTimer.isActive())

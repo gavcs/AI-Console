@@ -38,6 +38,7 @@ struct SessionRecord {
     LaunchConfig config;             // settings it was last run with
     bool         finished = false;   // script run: it ended (exitCode says how)
     int          exitCode = -1;      // script run: -1 = killed / did not start
+    bool         workInline = false; // chat: the model's work is shown in the transcript, not beside it
 
     bool    isValid() const { return !id.isEmpty(); }
     QString displayTitle() const {
@@ -123,7 +124,8 @@ inline bool save(const SessionRecord &r) {
                         {"updated", r.updated.toString(Qt::ISODateWithMs)},
                         {"config", configToJson(r.config)},
                         {"finished", r.finished},
-                        {"exitCode", r.exitCode}};
+                        {"exitCode", r.exitCode},
+                        {"view", QJsonObject{{"workInline", r.workInline}}}};
     QFile f(dir(r) + "/meta.json");
     if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate))
         return false;
@@ -159,6 +161,7 @@ inline SessionRecord load(const QString &id) {
     r.config   = configFromJson(o["config"].toObject(), r.chat);
     r.finished = o["finished"].toBool();
     r.exitCode = o["exitCode"].toInt(-1);
+    r.workInline = o["view"].toObject()["workInline"].toBool();
     return r;
 }
 

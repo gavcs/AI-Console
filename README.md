@@ -367,6 +367,24 @@ theme's colours while it runs.
 - Under the input are the **model picker** and the **effort scale**. Both apply
   from your next message on, in the same conversation; see below.
 
+### The model's work, apart from its answers
+
+By default the transcript holds your prompts and the model's answers only. What
+the model did on the way (its reasoning, each tool call and result, and what it
+wrote between them) goes into the **Work** panel beside the transcript, one
+page per prompt:
+
+- Under each prompt that took work, one line says what it took
+  ("⚙ 7 tool calls · reasoning · 2 min ›"); click it to open that prompt's page.
+- The panel opens by itself while a reply is being worked on, and follows it.
+  **Work** at the top shows or hides it, and the menu at its top picks a prompt.
+- **View** at the top chooses, for this conversation, between **Work beside the
+  answers** and **Work in the transcript** (everything in one column, in the
+  order it happened). The choice is kept with the conversation, and switching
+  redraws it at once, e.g. to skim an old chat for what was concluded.
+
+Errors and stops stay in the transcript in either view.
+
 ### Changing the model
 
 Pick another entry in the model picker: one of your local models, or Claude
@@ -417,7 +435,9 @@ request); the agent re-reads the tool list after every tool call.
 
 Every chat and every script run is saved as it happens and listed in the
 sidebar, most recently used first. Click one to open it; right-click to rename
-or delete it; type in **Filter** (⌘F) to narrow the list.
+or delete it; type in **Filter** (⌘F) to narrow the list. The button next to
+the app's name (or **View > Hide Sidebar**, ⌃⌘S) folds the sidebar to a narrow
+rail with **New session** and **Settings**; the app remembers which you chose.
 
 - **Chats** come back with their whole transcript (thinking, tool calls,
   attachments) and can be continued. A chat that was cut off mid-reply (the

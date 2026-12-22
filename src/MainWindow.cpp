@@ -10,6 +10,8 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMenu>
+#include <QIcon>
+#include <QToolButton>
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QProcess>
@@ -65,6 +67,18 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     titleRow->setSpacing(9);
     titleRow->addWidget(new style::LogoLabel(26));
     titleRow->addWidget(appTitle, 1);
+    // A button that hides the sidebar, and one on the rail that shows it again.
+    auto sidebarButton = [](const QString &objectName, const QString &tip) {
+        auto *b = new QToolButton;
+        b->setObjectName(objectName);
+        b->setIcon(QIcon(style::glyphFile("sidebar", style::subtleColor())));
+        b->setIconSize(QSize(18, 18));
+        b->setToolTip(tip);
+        return b;
+    };
+    QToolButton *hideSide = sidebarButton("sidebarToggle", "Hide the sidebar (⌃⌘S)");
+    connect(hideSide, &QToolButton::clicked, this, [this] { setSidebarHidden(true); });
+    titleRow->addWidget(hideSide);
     auto *newSession = new QPushButton("＋  New session");
     newSession->setToolTip("Back to the start page, to start a new chat or script run");
     connect(newSession, &QPushButton::clicked, this, &MainWindow::showLaunchPage);
@@ -86,7 +100,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
             [this](QListWidgetItem *item) { openSession(item->data(Qt::UserRole).toString()); });
     connect(m_sessions, &QListWidget::customContextMenuRequested, this, &MainWindow::sessionMenu);
 
-    auto *sidebar = new QWidget;
+    auto *sidebar = m_sidebar = new QWidget;
     sidebar->setObjectName("sidebar");
     sidebar->setAttribute(Qt::WA_StyledBackground);
     sidebar->setFixedWidth(250);
@@ -113,7 +127,35 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     auto *row = new QHBoxLayout(central);
     row->setContentsMargins(0, 0, 0, 0);
     row->setSpacing(0);
+    // The rail: what is left of the sidebar while it is hidden.
+    m_rail = new QWidget;
+    m_rail->setObjectName("sidebar");
+    m_rail->setAttribute(Qt::WA_StyledBackground);
+    m_rail->setFixedWidth(48);
+    auto *railLayout = new QVBoxLayout(m_rail);
+    railLayout->setContentsMargins(6, 12, 6, 8);
+    railLayout->setSpacing(6);
+    QToolButton *showSide = sidebarButton("sidebarShow", "Show the sidebar (⌃⌘S)");
+    showSide->setObjectName("railButton");
+    connect(showSide, &QToolButton::clicked, this, [this] { setSidebarHidden(false); });
+    auto *railNew = new QToolButton;
+    railNew->setObjectName("railButton");
+    railNew->setText("＋");
+    railNew->setToolTip("New session");
+    connect(railNew, &QToolButton::clicked, this, &MainWindow::showLaunchPage);
+    auto *railSettings = new QToolButton;
+    railSettings->setObjectName("railButton");
+    railSettings->setText("⚙");
+    railSettings->setToolTip("Settings…");
+    connect(railSettings, &QToolButton::clicked, this, &MainWindow::openSettings);
+    railLayout->addWidget(showSide, 0, Qt::AlignHCenter);
+    railLayout->addWidget(railNew, 0, Qt::AlignHCenter);
+    railLayout->addStretch(1);
+    railLayout->addWidget(railSettings, 0, Qt::AlignHCenter);
+    m_rail->hide();
+
     row->addWidget(sidebar);
+    row->addWidget(m_rail);
     row->addWidget(m_pages, 1);
     setCentralWidget(central);
 
@@ -144,6 +186,12 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     for (ProcessPage *p : {m_scriptGen, m_scriptRun})
         connect(p, &ProcessPage::backRequested, this, &MainWindow::showLaunchPage);
     connect(m_chat, &ChatPage::backRequested, this, &MainWindow::showLaunchPage);
+    connect(m_chat, &ChatPage::workViewChanged, this, [this](bool inlineWork) {
+        if (!m_chatRecord.isValid() || m_chatRecord.workInline == inlineWork)
+            return;
+        m_chatRecord.workInline = inlineWork;                 // kept with the conversation
+        history::save(m_chatRecord);
+    });
     connect(m_chat, &ChatPage::settingsChangeRequested, this, &MainWindow::changeChatSettings);
     connect(m_chat, &ChatPage::settingsChanged, this, [this](const LaunchConfig &config) {
         statusBar()->showMessage(config.summary());
@@ -201,6 +249,11 @@ void MainWindow::buildMenus() {
     QAction *about = file->addAction("About AI Console", this, &MainWindow::showAbout);
     about->setMenuRole(QAction::AboutRole);
 
+    QMenu *view = menuBar()->addMenu("View");
+    m_sidebarAction = view->addAction("Hide Sidebar", this, [this] { setSidebarHidden(m_sidebar->isVisible()); });
+    m_sidebarAction->setShortcut(QKeySequence(Qt::CTRL | Qt::META | Qt::Key_S));   // ⌃⌘S, as in macOS apps
+    setSidebarHidden(QSettings().value("window/sidebarHidden").toBool());
+
     // Edit: the usual commands, for whichever text has the focus (a message in
     // the chat, the message box, a field). A text field takes these keys itself
     // first; the menu is for the mouse, for text that is only selectable, and
@@ -221,6 +274,14 @@ void MainWindow::buildMenus() {
     command("Copy", QKeySequence::Copy, "copy");
     command("Paste", QKeySequence::Paste, "paste");
     command("Select All", QKeySequence::SelectAll, "selectAll");
+}
+
+void MainWindow::setSidebarHidden(bool hidden) {
+    m_sidebar->setVisible(!hidden);
+    m_rail->setVisible(hidden);
+    if (m_sidebarAction)
+        m_sidebarAction->setText(hidden ? "Show Sidebar" : "Hide Sidebar");
+    QSettings().setValue("window/sidebarHidden", hidden);
 }
 
 void MainWindow::openSettings() {
@@ -261,6 +322,16 @@ void MainWindow::showAbout() {
                                       "<p>Settings, MCP servers and saved sessions are kept in<br><code>%2</code></p>"
                                       "<p>MIT licence. Built with Qt %3.</p>")
                            .arg(AI_CONSOLE_VERSION, QFileInfo(settings::path()).absolutePath().toHtmlEscaped(), qVersion()));
+}
+
+void MainWindow::changeEvent(QEvent *event) {
+    QMainWindow::changeEvent(event);
+    if (event->type() == QEvent::PaletteChange || event->type() == QEvent::StyleChange) {
+        const QIcon icon(style::glyphFile("sidebar", style::subtleColor()));
+        for (QToolButton *b : findChildren<QToolButton *>())
+            if (b->objectName() == "sidebarToggle" || b->toolTip().startsWith("Show the sidebar"))
+                b->setIcon(icon);
+    }
 }
 
 void MainWindow::closeEvent(QCloseEvent *event) {
@@ -516,6 +587,7 @@ void MainWindow::startChat(bool waitForServer) {
     const QString configPath = commands::writeSessionConfig(config, messages, waitForServer);
     const bool claude = config.backend == LaunchConfig::Backend::ClaudeCode;
     m_chat->setProviderModels(m_launch->providerModels());
+    m_chat->setWorkInline(m_chatRecord.workInline, false);   // this conversation's view, before it is drawn
     m_chat->begin(config,
                   claude ? commands::claudeChatCommand(configPath, config) : commands::agentChatCommand(configPath),
                   commands::sessionEnvironment(configPath, config), messages);

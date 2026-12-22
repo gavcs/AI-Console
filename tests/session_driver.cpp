@@ -604,6 +604,19 @@ int main(int argc, char **argv) {
         auto *list   = window.findChild<QListWidget *>("sessions");
         shot(window, "1-start");
 
+        // The sidebar hides to a rail, and comes back; the choice is kept.
+        auto *sidebarToggle = window.findChild<QToolButton *>("sidebarToggle");
+        auto *sessionsList = window.findChild<QListWidget *>("sessions");
+        sidebarToggle->click();
+        check(!sessionsList->isVisibleTo(&window) && QSettings().value("window/sidebarHidden").toBool() &&
+                  byText<QToolButton>(&window, "＋") != nullptr,
+              "the sidebar hides, leaving a rail with New session");
+        for (QToolButton *b : window.findChildren<QToolButton *>("railButton"))
+            if (b->toolTip().startsWith("Show the sidebar"))
+                b->click();
+        check(sessionsList->isVisibleTo(&window) && !QSettings().value("window/sidebarHidden").toBool(),
+              "...and shows again");
+
         fprintf(stderr, "new chat, local model\n");
         pickProvider(launch, "local");
         byText<QRadioButton>(launch, "Chat")->click();
@@ -632,6 +645,48 @@ int main(int argc, char **argv) {
         check(byText<QToolButton>(chat, "Thought for") != nullptr, "Claude's reasoning shown as a Thinking block");
         check(notes(chat, "⚙ demo · lookup  q x") == 1 && notes(chat, "↳ found x") == 1,
               "Claude's tool call shown by its server and tool, then its answer");
+
+        // The work is beside the answer: the transcript has the answer and one
+        // line for the work; the Work panel has the reasoning and the tool call.
+        auto inTranscript = [&](const QString &text) {
+            int n = 0;
+            for (QTextBrowser *b : chat->findChild<QWidget *>("transcriptColumn")->findChildren<QTextBrowser *>())
+                n += b->toPlainText() == text;
+            return n;
+        };
+        auto inPanel = [&](const QString &text) {
+            int n = 0;
+            for (QTextBrowser *b : chat->findChild<QWidget *>("workPanel")->findChildren<QTextBrowser *>())
+                n += b->toPlainText() == text;
+            return n;
+        };
+        const QString call = "⚙ demo · lookup  q x";
+        QToolButton *chip = nullptr;
+        for (QToolButton *b : chat->findChild<QWidget *>("transcriptColumn")->findChildren<QToolButton *>("workChip"))
+            chip = b;
+        check(inTranscript(call) == 0 && inPanel(call) == 1 && inPanel("↳ found x") == 1 &&
+                  inTranscript("ok, seen.") == 2,            // (the local model's first answer is the same)
+              "the tool call and its result are in the Work panel; the answer is in the transcript");
+        check(chip && chip->text().contains("1 tool call") && chip->text().contains("reasoning") &&
+                  !chip->text().contains("working"),
+              "the transcript has one line for the work done on the prompt");
+        check(chat->findChild<QWidget *>("workPanel")->isVisibleTo(chat), "the Work panel opened while Claude worked");
+        shot(window, "4a-work-beside");
+        auto viewAction = [&](const char *name) {
+            for (QAction *a : chat->findChild<QToolButton *>("chatView")->menu()->actions())
+                if (a->objectName() == name)
+                    return a;
+            return static_cast<QAction *>(nullptr);
+        };
+        viewAction("viewWorkInline")->trigger();
+        waitFor([] { return false; }, 100);
+        const SessionRecord open = history::list().first();
+        check(inTranscript(call) == 1 && inTranscript("ok, seen.") == 2 && open.workInline,
+              "View > Work in the transcript puts it back there, and is kept with the conversation");
+        viewAction("viewWorkBeside")->trigger();
+        waitFor([] { return false; }, 100);
+        check(inTranscript(call) == 0 && inPanel(call) == 1 && !history::list().first().workInline,
+              "...and View > Work beside the answers moves it out again");
         check(list->count() == 1, "still one saved chat");
         shot(window, "4-chat-claude");
 

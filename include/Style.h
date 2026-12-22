@@ -126,9 +126,13 @@ inline QString glyphFile(const char *name, const QString &color) {
     QPainter p(&pm);
     p.setRenderHint(QPainter::Antialiasing);
     p.setPen(QPen(QColor(color), 3.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-    if (qstrcmp(name, "check") == 0)
+    if (qstrcmp(name, "check") == 0) {
         p.drawPolyline(QPolygonF{{6.5, 14.5}, {12, 20}, {21.5, 8.5}});
-    else                                          // "chevron": a down arrow
+    } else if (qstrcmp(name, "sidebar") == 0) {   // a window with a pane on its left
+        p.setPen(QPen(QColor(color), 2.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.drawRoundedRect(QRectF(3, 5, 22, 18), 4, 4);
+        p.drawLine(QPointF(11, 5), QPointF(11, 23));
+    } else                                        // "chevron": a down arrow
         p.drawPolyline(QPolygonF{{8, 11}, {14, 17}, {20, 11}});
     p.end();
     pm.save(file);
@@ -221,6 +225,9 @@ QToolTip { background: %card; color: %text; border: 1px solid %border; border-ra
 
 /* sidebar (MainWindow): #sidebar, #appTitle, the session list #sessions */
 #sidebar { background: %sidebar; border-right: 1px solid %border; }
+QToolButton#sidebarToggle { border: none; background: transparent; border-radius: 6px; padding: 3px; }
+QToolButton#sidebarToggle:hover, QToolButton#railButton:hover { background: %hover; }
+QToolButton#railButton { border: none; background: transparent; border-radius: 6px; padding: 4px; font-size: 16px; color: %text; }
 #appTitle { font-size: 15px; font-weight: 700; }
 QListWidget#sessions { background: transparent; border: none; outline: 0; }
 QListWidget#sessions::item { padding: 7px 10px; margin: 1px 0; border-radius: 8px; color: %text; }
@@ -311,11 +318,24 @@ QListWidget::item:selected { background: %selected; color: %text; }
 /* chat transcript: #transcript (scroll area), #transcriptColumn, #speaker, #userBubble, #note */
 QScrollArea#transcript { background: %card; border: 1px solid %border; border-radius: 12px; }
 #transcriptColumn { background: %card; }
-QLabel#speaker { color: %subtle; font-size: 11px; font-weight: 700; }
+QLabel#speaker, QLabel#workTitle { color: %subtle; font-size: 11px; font-weight: 700; }
 QFrame#userBubble { background: %bubble; border-radius: 12px; }
 QTextBrowser { background: transparent; border: none; }
 QTextBrowser#note { font-family: Menlo, Monaco, monospace; font-size: 11px; }
 QToolButton#showMore { color: %accent; font-size: 11px; padding: 0 2px; border: none; background: transparent; }
+/* the model's work, apart from its answers: #workChip (its line in the transcript), #workPanel */
+QToolButton#workChip { color: %subtle; font-size: 12px; background: transparent; border: 1px solid %border;
+                       border-radius: 10px; padding: 3px 10px; margin: 2px 0 4px 0; }
+QToolButton#workChip:hover { background: %hover; color: %text; }
+QFrame#workPanel { background: %card; border: 1px solid %border; border-radius: 12px; }
+QScrollArea#workPage, #workColumn { background: %card; border: none; }
+QLabel#workPrompt { font-weight: 600; padding: 2px 0 6px 0; }
+QToolButton#workToggle, QToolButton#chatView { color: %text; background: transparent; border: 1px solid %border;
+                                               border-radius: 7px; padding: 3px 10px; }
+QToolButton#chatView { padding-right: 18px; }
+QToolButton#chatView::menu-indicator { subcontrol-origin: padding; subcontrol-position: center right; right: 6px; }
+QToolButton#workToggle:hover, QToolButton#chatView:hover { background: %hover; }
+QToolButton#workToggle:checked { background: %selected; border-color: %accent; }
 QToolButton#showMore:hover { text-decoration: underline; }
 QFrame#chip { background: %hover; border-radius: 8px; }
 

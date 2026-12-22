@@ -49,9 +49,11 @@ public:
 
 protected:
     void closeEvent(QCloseEvent *event) override;
+    void changeEvent(QEvent *event) override;   // another theme: redraw the sidebar buttons' icons
 
 private:
     void buildMenus();
+    void setSidebarHidden(bool hidden);   // the session list, or a narrow rail in its place (kept in QSettings)
     void openSettings();
     void showAbout();
     void showServerPage(const LaunchConfig &config, bool alreadyUp);
@@ -76,6 +78,9 @@ private:
 
     QLineEdit      *m_filter    = nullptr;    // narrows the session list
     QListWidget    *m_sessions  = nullptr;
+    QWidget        *m_sidebar   = nullptr;
+    QWidget        *m_rail      = nullptr;    // in place of the sidebar while it is hidden
+    QAction        *m_sidebarAction = nullptr;
     QStackedWidget *m_pages     = nullptr;
     LaunchPage     *m_launch    = nullptr;
     ChatPage       *m_chat      = nullptr;

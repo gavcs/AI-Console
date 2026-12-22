@@ -18,6 +18,8 @@ class QLabel;
 class QPlainTextEdit;
 class QPushButton;
 class QScrollArea;
+class QStackedWidget;
+class QToolButton;
 class QVBoxLayout;
 class ChatInput;
 class ChatMessageView;
@@ -31,6 +33,15 @@ class EffortScale;
 // The transcript is a column of blocks: who is speaking, a message (the
 // model's answers are rendered as Markdown), a collapsible "Thinking" block
 // for the model's reasoning, and one line per tool call / result.
+//
+// The model's work (its reasoning, tool calls and results, and what it wrote
+// between them) is kept apart from its answers by default: the transcript
+// shows each prompt, one line for the work done on it ("⚙ 7 steps · 2 min",
+// a button), and the answer; the work itself is in the Work panel beside it,
+// one page per prompt, which opens while a reply is being worked on and on a
+// click on that line. The View menu puts the work back in the transcript
+// instead, for this conversation (workViewChanged; the owner keeps it with the
+// conversation and calls setWorkInline when it is opened again).
 //
 // The input takes several lines (Shift+Enter for a new line, Enter sends).
 // While a reply is being written the Send button is a Stop button; Esc does
@@ -70,6 +81,11 @@ public:
     void applySettings(const LaunchConfig &config, bool waitForServer = false);
     const LaunchConfig &config() const { return m_config; }
 
+    // Where the model's work is shown: in the transcript (true) or in the Work
+    // panel (false, the default). `redraw`: show the conversation again that way now.
+    void setWorkInline(bool inlineWork, bool redraw = true);
+    bool workInline() const { return m_workInline; }
+
 signals:
     void backRequested();
     // The user picked another model or effort level; `config` is the session's with that change.
@@ -77,6 +93,7 @@ signals:
     void settingsChanged(const LaunchConfig &config);   // ...and the agent has taken it
     void userMessageSent(const QString &text);   // the user sent a message (text may be empty: attachments only)
     void turnFinished();                         // the reply to it is complete
+    void workViewChanged(bool inlineWork);       // the user chose where this conversation's work is shown
 
 private:
     void submit();
@@ -99,7 +116,14 @@ private:
     void clearTranscript();
     void addBlock(QWidget *block, int index = -1);
     void addSpeaker(const QString &who);
-    void addNote(const QString &text);        // plain, dimmed line (tool calls, errors, status)
+    void addNote(const QString &text, bool work = false);   // plain, dimmed line (errors, status; work: tool output)
+    // The model's work for the current prompt: into the Work panel, or the transcript (setWorkInline).
+    void addWork(QWidget *block);
+    void startTurn(const QString &prompt);    // a new prompt: its own page of work
+    void finishTurn();
+    void moveTextsToWork();                   // what was written before a tool call is work, not the answer
+    void updateChip(int turn);
+    void showWork(int turn);                  // open the Work panel on that prompt's page
     void addToolCall(const QString &name, const QJsonValue &arguments);   // "⚙ Bash  make test"
     void addToolResult(const QJsonValue &content);                       // its first lines; Show all for the rest
     void appendAnswer(const QString &text);
@@ -142,4 +166,28 @@ private:
     QElapsedTimer      m_answerClock;
     ChatThinkingBlock *m_thinking = nullptr;
     QTimer             m_renderTimer;         // batches re-rendering while text streams in
+
+    // The model's work, kept apart from its answers (unless m_workInline).
+    struct WorkTurn {
+        QString      prompt;
+        QWidget     *page   = nullptr;        // its page in the Work panel
+        QVBoxLayout *column = nullptr;
+        QWidget     *empty  = nullptr;        // "nothing yet" on that page
+        QToolButton *chip   = nullptr;        // its line in the transcript (made with the first work)
+        int          steps  = 0;              // tool calls
+        bool         reasoned = false;
+        bool         live   = false;          // being worked on now
+        QElapsedTimer clock;
+        qint64       ms     = -1;             // how long it took (-1: not known, e.g. a saved one)
+    };
+    QList<WorkTurn>         m_turns;
+    QList<ChatMessageView *> m_turnTexts;     // the current turn's text since its last tool call
+    bool            m_workInline   = false;
+    bool            m_workWanted   = true;    // open the panel when work starts (until the user closes it)
+    QString         m_messagesPath;           // to draw the conversation again in the other view
+    QWidget        *m_workPanel    = nullptr;
+    QComboBox      *m_workPicker   = nullptr; // which prompt's work is shown
+    QStackedWidget *m_workPages    = nullptr;
+    QToolButton    *m_workToggle   = nullptr; // header: show / hide the panel
+    QToolButton    *m_viewButton   = nullptr; // header: View menu (work beside / in the transcript)
 };

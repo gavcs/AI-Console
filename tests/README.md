@@ -50,6 +50,17 @@ Requires the same toolchain as the app (Qt 6 via Homebrew, `clang++`) plus a
   delegating a task and reading its result, a slow job seen running and then
   done, the job limit, cancelling, errors (unknown worker, unreachable worker),
   and that no worker's API key ever shows up in a result or the log.
+- **`sandbox_checks.py`** — the code runner. The sandbox itself
+  (`python/sandbox.py`): code runs and its output comes back; no interpreter
+  (Python, sh, bash, Perl, Node) can read the home folder or a folder outside
+  its workspace; no network unless the run allows it (against a listener on
+  127.0.0.1); a folder only when given one, never the whole home folder; none
+  of the app's environment; the time and memory limits; a detached process
+  stopped with its run. The MCP server (`python/mcp_sandbox.py`) over stdio,
+  with a stand-in for the app answering in the approvals folder: allow, deny,
+  a withdrawn request, "always for this chat", and that runs wanting the
+  network or a folder still ask. The chat page's cards are checked in
+  `session_driver.cpp`.
 - **`runtime_driver.cpp`**, **`runtime_checks.sh`** — the Python runtime the app
   downloads on first run (`Runtime.h`), against a local web server: a good
   install, reinstalling over one (through a redirect), a wrong checksum, a 404

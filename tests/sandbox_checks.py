@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""Checks on the code runner: python/sandbox.py and python/mcp_sandbox.py.
+
+    python3 sandbox_checks.py <project root> <temp dir>
+
+The sandbox itself: code runs and its output comes back; it can't read
+your home folder or a folder outside its workspace (with every interpreter,
+/bin/sh included), can't reach the network unless the run allows it, can
+write a folder only when the run is given it, gets none of the app's
+environment, and is stopped by the time and memory limits, with whatever it
+started (a process that left its group included).
+
+The MCP server, driven over stdio as a client would: each run waits for an
+answer in the approvals folder (allow, deny, withdrawn, "always for this
+chat"), runs that want the network or a folder ask even when runs are
+allowed for the chat, and the workspace tools need no approval. Prints one
+"ok"/"FAILED" line per check; exit code 1 if any failed.
+"""
+import asyncio
+import json
+import os
+import socket
+import sys
+import threading
+import time
+from pathlib import Path
+
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+ROOT, TMP = Path(sys.argv[1]), Path(sys.argv[2])
+sys.path.insert(0, str(ROOT / "python"))
+import sandbox  # noqa: E402
+
+failures = 0
+
+
+def check(ok, what):
+    global failures
+    print(f"  {'ok' if ok else 'FAILED'}: {what}")
+    failures += 0 if ok else 1
+
+
+TMP.mkdir(parents=True, exist_ok=True)
+WS = TMP / "workspace"
+OUTSIDE = TMP / "outside"
+OUTSIDE.mkdir(exist_ok=True)
+(OUTSIDE / "secret.txt").write_text("not for the sandbox")
+
+
+def listener():
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(5)
+    threading.Thread(target=lambda: [srv.accept()[0].close() for _ in range(5)], daemon=True).start()
+    return srv.getsockname()[1]
+
+
+def sandbox_checks():
+    if not sandbox.available():
+        check(False, "sandbox-exec is available")
+        return
+    r = sandbox.run("python", "print(6*7)\nopen('made.txt','w').write('x')", str(WS))
+    check(r.exit_code == 0 and r.stdout.strip() == "42", "python runs and its output comes back")
+    check(("made.txt", 1) in r.changed, "files it writes are reported")
+    r = sandbox.run("python", "import sys; sys.exit(3)", str(WS))
+    check(r.exit_code == 3, "the exit code comes back")
+
+    home = str(Path.home())
+    for lang, code in [("python", f"import os\ntry:\n  os.listdir({home!r}); print('READ')\nexcept OSError: print('blocked')"),
+                       ("sh", f"ls {home} >/dev/null 2>&1 && echo READ || echo blocked"),
+                       ("bash", f"cat {OUTSIDE}/secret.txt >/dev/null 2>&1 && echo READ || echo blocked"),
+                       ("sh", f"ls {OUTSIDE} >/dev/null 2>&1 && echo READ || echo blocked"),
+                       ("perl", f"opendir(D, '{OUTSIDE}') ? print \"READ\\n\" : print \"blocked\\n\"")]:
+        if sandbox.program_for(lang):
+            r = sandbox.run(lang, code, str(WS))
+            check(r.stdout.strip() == "blocked", f"{lang} can't read outside its workspace ({code[:40].replace(chr(10), ' ')}…)")
+    if sandbox.program_for("javascript"):
+        r = sandbox.run("javascript", f"try{{require('fs').readdirSync({home!r});console.log('READ')}}catch(e){{console.log('blocked')}}", str(WS))
+        check(r.stdout.strip() == "blocked", "node can't read your home folder")
+
+    port = listener()
+    code = f"import socket\ntry:\n  socket.create_connection(('127.0.0.1',{port}),3); print('connected')\nexcept OSError: print('blocked')"
+    check(sandbox.run("python", code, str(WS)).stdout.strip() == "blocked", "no network by default")
+    check(sandbox.run("python", code, str(WS), network=True).stdout.strip() == "connected",
+          "network when the run allows it")
+
+    folder = TMP / "folder"
+    folder.mkdir(exist_ok=True)
+    code = f"open({str(folder / 'w.txt')!r},'w').write('hi'); print('wrote')"
+    r = sandbox.run("python", code, str(WS))
+    check(r.exit_code != 0 and not (folder / "w.txt").exists(), "can't write a folder it wasn't given")
+    r = sandbox.run("python", code, str(WS), folder=str(folder))
+    check(r.stdout.strip() == "wrote" and (folder / "w.txt").exists(), "writes the folder it was given")
+    r = sandbox.run("sh", "echo x", str(WS), folder=home)
+    check(bool(r.error) and r.exit_code is None, "refuses to be given your whole home folder")
+
+    os.environ["AI_CONSOLE_TEST_SECRET"] = "value-not-for-the-sandbox-4242"
+    r = sandbox.run("sh", "env", str(WS))
+    check("value-not-for-the-sandbox-4242" not in r.stdout and f"HOME={os.path.realpath(WS)}" in r.stdout,
+          "a clean environment: no keys of the app, HOME is the workspace")
+
+    t = time.monotonic()
+    r = sandbox.run("python", "import time\nprint('started', flush=True)\ntime.sleep(60)", str(WS), timeout=2)
+    check(r.stopped.startswith("time limit") and r.stdout.strip() == "started" and time.monotonic() - t < 8,
+          "the time limit stops it, and what it printed is kept")
+    r = sandbox.run("python", "x=[]\nwhile True: x.append(bytearray(20_000_000))", str(WS), memory_mb=200, timeout=30)
+    check(r.stopped.startswith("memory limit"), "the memory limit stops it")
+    code = ("import os,time\nif os.fork()==0:\n  os.setsid()\n  if os.fork()==0:\n"
+            "    open('child.pid','w').write(str(os.getpid())); time.sleep(60)\n  os._exit(0)\ntime.sleep(1)")
+    t = time.monotonic()
+    sandbox.run("python", code, str(WS), timeout=10)
+    pid = int((WS / "child.pid").read_text())
+    time.sleep(0.3)
+    try:
+        os.kill(pid, 0)
+        alive = True
+    except OSError:
+        alive = False
+    check(not alive and time.monotonic() - t < 6, "a process that left its group is stopped with the run")
+    r = sandbox.run("cobol", "x", str(WS))
+    check("can't run" in r.error, "an unknown language is refused")
+
+
+# ---- the MCP server -----------------------------------------------------------
+
+APPROVALS = TMP / "approvals"
+ALLOW = TMP / "allow.json"
+
+
+class Approver:
+    """Plays the app: answers each request with the next decision."""
+
+    def __init__(self):
+        self.answers: list[dict | None] = []     # None: take the request back
+        self.seen: list[dict] = []
+        self.stop = False
+        threading.Thread(target=self.loop, daemon=True).start()
+
+    def loop(self):
+        while not self.stop:
+            for req in sorted(APPROVALS.glob("*.json")) if APPROVALS.exists() else []:
+                if req.name.endswith(".answer.json") or req.name.endswith(".tmp"):
+                    continue
+                if any(s.get("id") == req.stem for s in self.seen):
+                    continue
+                try:
+                    data = json.loads(req.read_text())
+                except (OSError, ValueError):
+                    continue
+                self.seen.append(data)
+                a = self.answers.pop(0) if self.answers else {"decision": "deny"}
+                if a is None:
+                    req.unlink()
+                else:
+                    if a.get("always"):
+                        ALLOW.write_text(json.dumps({"runs": True}))
+                    (APPROVALS / f"{req.stem}.answer.json").write_text(json.dumps(a))
+            time.sleep(0.05)
+
+
+async def call(session, tool, **args):
+    res = await session.call_tool(tool, args)
+    return "\n".join(c.text for c in res.content if getattr(c, "text", None))
+
+
+async def server_checks():
+    params = StdioServerParameters(command=sys.executable,
+                                   args=[str(ROOT / "python" / "mcp_sandbox.py"), "--workspace", str(TMP / "mcp_ws"),
+                                         "--approvals", str(APPROVALS), "--allow-file", str(ALLOW),
+                                         "--who", "Test worker"])
+    ap = Approver()
+    async with stdio_client(params) as (r, w), ClientSession(r, w) as s:
+        await s.initialize()
+        names = {t.name for t in (await s.list_tools()).tools}
+        check({"run_code", "list_files", "read_file"} <= names, "the server has run_code, list_files and read_file")
+
+        ap.answers = [{"decision": "allow"}]
+        out = await call(s, "run_code", language="python", code="print('approved run')", purpose="say hi")
+        req = ap.seen[-1] if ap.seen else {}
+        check("approved run" in out and "allowed once" in out and "macOS Seatbelt" in out,
+              "an allowed run runs, and says which sandbox ran it")
+        check(req.get("purpose") == "say hi" and req.get("who") == "Test worker" and req.get("can_always") is True
+              and "print('approved run')" in req.get("code", ""), "the request shows the code, purpose and who asked")
+        check(not any(APPROVALS.glob("*.json")), "request and answer files are removed afterwards")
+
+        ap.answers = [{"decision": "deny", "note": "not now"}]
+        out = await call(s, "run_code", language="python", code="open('denied.txt','w')")
+        check("NOT RUN" in out and "not now" in out and not (TMP / "mcp_ws" / "denied.txt").exists(),
+              "a denied run doesn't run, and the model is told why")
+
+        ap.answers = [None]
+        out = await call(s, "run_code", language="sh", code="echo x")
+        check("withdrawn" in out, "a request the app takes back is not run")
+
+        ap.answers = [{"decision": "allow", "always": True}]
+        await call(s, "run_code", language="sh", code="echo first")
+        n = len(ap.seen)
+        out = await call(s, "run_code", language="sh", code="echo second")
+        check("second" in out and len(ap.seen) == n and "allowed for this chat" in out,
+              "after \"Always for this chat\" plain runs don't ask")
+
+        ap.answers = [{"decision": "deny"}]
+        out = await call(s, "run_code", language="sh", code="echo net", network=True)
+        check(len(ap.seen) == n + 1 and ap.seen[-1].get("network") is True and ap.seen[-1].get("can_always") is False
+              and "NOT RUN" in out, "a run that wants the network asks even so")
+        ap.answers = [{"decision": "deny"}]
+        await call(s, "run_code", language="sh", code="echo f", folder=str(TMP / "folder"))
+        check(len(ap.seen) == n + 2 and ap.seen[-1].get("folder"), "so does a run that wants a folder")
+
+        out = await call(s, "run_code", language="sh", code="echo f", folder=str(Path.home()))
+        check("too wide" in out and len(ap.seen) == n + 2, "your home folder is refused without asking")
+
+        listing = await call(s, "list_files")
+        check("main.sh" in listing, "list_files shows the workspace")
+        text = await call(s, "read_file", path="main.sh")
+        check("echo second" in text, "read_file reads from it")
+        check("ERROR" in await call(s, "read_file", path="../allow.json"), "read_file stays inside the workspace")
+    ap.stop = True
+
+
+def wiring_checks():
+    import codex_agent
+    import mcp_delegate
+    args = codex_agent.mcp_args([{"name": "sandbox", "command": "python3", "args": ["x"], "tool_timeout": 900}])
+    check("mcp_servers.sandbox.tool_timeout_sec=900" in args, "Codex waits long enough for an approval")
+    import claude_agent
+    os.environ.pop("MCP_TOOL_TIMEOUT", None)
+    claude_agent.mcp_config([{"name": "sandbox", "command": "python3", "args": ["x"], "tool_timeout": 900}])
+    check(os.environ.get("MCP_TOOL_TIMEOUT") == "900000", "so does Claude Code")
+    tagged = mcp_delegate.worker_servers([{"name": "sandbox", "command": "py", "args": ["a"]},
+                                          {"name": "files", "command": "py", "args": ["b"]}], "Claude Code · Haiku")
+    check(tagged[0]["args"][-2:] == ["--who", "Claude Code · Haiku"] and tagged[1]["args"] == ["b"],
+          "a worker's runs say which worker asks")
+
+
+sandbox_checks()
+asyncio.run(server_checks())
+wiring_checks()
+sys.exit(1 if failures else 0)

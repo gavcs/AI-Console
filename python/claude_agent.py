@@ -137,6 +137,12 @@ def mcp_config(servers: list[dict[str, Any]]) -> tuple[dict[str, Any], list[str]
             if s.get("env"):
                 entry["env"] = s["env"]
         out[name] = entry
+        if s.get("tool_timeout"):
+            # A tool that waits for the user (the code runner's approvals) needs longer than
+            # Claude Code's default; it reads this from the environment it is started with.
+            ms = int(s["tool_timeout"]) * 1000
+            if int(os.environ.get("MCP_TOOL_TIMEOUT", "0") or 0) < ms:
+                os.environ["MCP_TOOL_TIMEOUT"] = str(ms)
         if s.get("tools"):                      # optional allow-list of tool names
             allowed += [f"mcp__{name}__{t}" for t in s["tools"]]
         else:

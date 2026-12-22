@@ -160,6 +160,16 @@ LaunchPage::LaunchPage(QWidget *parent)
     toolButtons->addWidget(m_toolNote, 1);
     toolButtons->addWidget(m_addTool, 0, Qt::AlignTop);
     m_toolBoxLayout->addLayout(toolButtons);
+    // The code runner is the app's own, not one of your servers: a box of its own.
+    m_runCode = new QCheckBox("Run code in a sandbox (asks you before each run)");
+    m_runCode->setObjectName("runCode");
+    m_runCode->setToolTip("Lets the model run Python, shell, JavaScript, Ruby or Perl in a sandbox on this Mac "
+                          "(macOS Seatbelt): no network, none of your files, writes only to the chat's own "
+                          "workspace. Each run is shown to you first: Allow once, Always for this chat, or Deny. "
+                          "Chats only.");
+    m_runCode->setChecked(QSettings().value("runCode", false).toBool());
+    connect(m_runCode, &QCheckBox::toggled, this, [](bool on) { QSettings().setValue("runCode", on); });
+    m_toolBoxLayout->addWidget(m_runCode);
     rebuildToolRows();
 
     // ---- prompt mode ------------------------------------------------------
@@ -924,6 +934,7 @@ LaunchConfig LaunchPage::config() const {
     c.persistent = c.backend == LaunchConfig::Backend::Codex && !m_persistent->isHidden() && m_persistent->isChecked();
     c.workers = workerChoices();
     c.mode  = m_scriptMode->isChecked() ? LaunchConfig::PromptMode::Script : LaunchConfig::PromptMode::Chat;
+    c.runCode = c.mode == LaunchConfig::PromptMode::Chat && m_runCode->isChecked();
     for (auto it = m_tools.cbegin(); it != m_tools.cend(); ++it)
         if (it->chosen)
             c.tools.append({it.key(), it->location});
@@ -993,6 +1004,8 @@ void LaunchPage::setConfig(const LaunchConfig &config) {
     m_effort->setBackend(c.backend);
     m_effort->setLevel(c.effort);
     setWorkers(c.workers);
+    if (c.mode == LaunchConfig::PromptMode::Chat)
+        m_runCode->setChecked(c.runCode);
     QSettings settings;
     for (auto it = m_tools.begin(); it != m_tools.end(); ++it) {
         const auto chosen = std::find_if(c.tools.cbegin(), c.tools.cend(),
@@ -1056,6 +1069,8 @@ bool LaunchPage::validate(const LaunchConfig &c, QString *why) const {
 void LaunchPage::updateScriptWidgets() {
     const bool script = m_scriptMode->isChecked();
     m_scriptBox->setVisible(script);          // only what the chosen way of prompting needs
+    if (m_runCode)
+        m_runCode->setVisible(!script);       // the code runner asks you in the chat: chats only
     const bool gen = m_scriptGen->isChecked();
     m_scriptPath->setEnabled(!gen);
     m_browse->setEnabled(!gen);

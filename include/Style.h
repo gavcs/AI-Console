@@ -338,6 +338,9 @@ QScrollArea#workPage, #workColumn, QScrollArea#panelPage, #panelColumn { backgro
 QToolButton#panelTab { color: %subtle; background: transparent; border: none; border-radius: 7px; padding: 4px 9px; }
 QToolButton#panelTab:hover { background: %hover; color: %text; }
 QToolButton#panelTab:checked { background: %selected; color: %text; font-weight: 600; }
+QFrame#approvalCard { background: %notice; border: 1px solid %noticeBorder; border-radius: 10px; }
+QLabel#approvalWarning { font-weight: 600; }
+QLabel#approvalState { font-weight: 600; }
 QLabel#jobCard, QLabel#workerCard { background: %window; border: 1px solid %border; border-radius: 8px; padding: 6px 8px; }
 QLabel#workerCard { background: transparent; border: none; padding: 4px 0 0 0; }
 QToolButton#addWorker { color: %accent; background: transparent; border: 1px dashed %border; border-radius: 7px;

@@ -137,6 +137,17 @@ class Worker:
                                         # others at once, with nothing)
 
 
+def worker_servers(servers: list[dict[str, Any]], who: str) -> list[dict[str, Any]]:
+    """The session's MCP servers as a worker gets them: the code runner says which worker
+    asks to run something, so that its approval request in the chat names it."""
+    out = []
+    for s in servers:
+        if s.get("name") == "sandbox" and str(s.get("command", "")) and "--who" not in (s.get("args") or []):
+            s = dict(s, args=list(s.get("args") or []) + ["--who", who])
+        out.append(s)
+    return out
+
+
 @dataclass
 class Settings:
     workers: dict[str, Worker] = field(default_factory=dict)
@@ -151,7 +162,8 @@ class Settings:
     def load(cls, path: str) -> "Settings":
         with open(path, encoding="utf-8") as f:
             raw = json.load(f)
-        s = cls(mcp_servers=[MCPServerConfig.from_json(m) for m in raw.get("mcp_servers", [])],
+        s = cls(mcp_servers=[MCPServerConfig.from_json(m)
+                             for m in worker_servers(raw.get("mcp_servers", []), "a worker")],
                 raw_mcp_servers=list(raw.get("mcp_servers", [])),
                 max_jobs=max(1, int(raw.get("max_jobs", 4) or 4)),
                 status_file=str(raw.get("status_file", "") or ""),
@@ -326,7 +338,7 @@ class Pool:
         w = job.worker
         if not w.claude:
             raise RuntimeError("the claude command was not found; install Claude Code or set it in Settings")
-        conf, allowed = mcp_config(SETTINGS.raw_mcp_servers)
+        conf, allowed = mcp_config(worker_servers(SETTINGS.raw_mcp_servers, w.label or w.name))
         system = WORKER_SYSTEM + f"\n\nYou are the model {w.model}." \
             + (f"\n\n{SETTINGS.system}" if SETTINGS.system.strip() else "")
         message = f"Context:\n{job.context.strip()}\n\nTask:\n{job.task.strip()}" if job.context.strip() \
@@ -390,7 +402,8 @@ class Pool:
         message = f"Context:\n{job.context.strip()}\n\nTask:\n{job.task.strip()}" if job.context.strip() \
             else job.task.strip()
         effort = CLAUDE_EFFORT.get(job.effort, "") or w.effort     # Codex takes Claude's levels: low..max
-        cmd = exec_command(w.codex, model=w.model, effort=effort, servers=SETTINGS.raw_mcp_servers,
+        cmd = exec_command(w.codex, model=w.model, effort=effort,
+                           servers=worker_servers(SETTINGS.raw_mcp_servers, w.label or w.name),
                            instructions=system, subagents=w.subagents, ephemeral=True)
         with tempfile.TemporaryDirectory(prefix="ai-console-worker-") as workdir:
             proc = await asyncio.create_subprocess_exec(

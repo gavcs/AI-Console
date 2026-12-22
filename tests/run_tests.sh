@@ -249,6 +249,12 @@ if "$PYTHON" "$TESTS/delegate_checks.py" "$ROOT" "$TMP/delegate" > "$TMP/delegat
 then ok "$(grep -c '^  ok' "$TMP/delegate_checks.log") delegate checks (list, delegate, results, limits, cancel; keys never shown)"
 else bad "delegate checks"; grep -E "FAILED|Error|error" "$TMP/delegate_checks.log" | head -10; fi
 
+echo "== code runner: the sandbox and its approvals =="
+mkdir -p "$TMP/sandbox"
+if "$PYTHON" "$TESTS/sandbox_checks.py" "$ROOT" "$TMP/sandbox" > "$TMP/sandbox_checks.log" 2>&1
+then ok "$(grep -c '^  ok' "$TMP/sandbox_checks.log") code runner checks (nothing outside its workspace, no network, limits; every run approved)"
+else bad "code runner checks"; grep -E "FAILED|Error|error" "$TMP/sandbox_checks.log" | head -10; fi
+
 # ---- the Python the app downloads on first run (Runtime.h) ------------------------
 echo "== first run: fetching the Python runtime =="
 RUNTIME_DRIVER="$(dirname "$DRIVER")/runtime_driver"

@@ -1,0 +1,425 @@
+#!/usr/bin/env python3
+"""Run a model's code in a sandbox, with limits. Used by mcp_sandbox.py.
+
+For now the sandbox is macOS's own, Seatbelt (`sandbox-exec`, the mechanism
+the App Store sandbox is built on): nothing to install. The profile denies
+everything by default and then allows only what running a program needs:
+
+  - reading the system (/usr, /System, ...) and the interpreter's own folder;
+  - reading and writing the chat's workspace folder (its HOME and TMPDIR);
+  - nothing else in your home folder: not ~/.ssh, ~/.codex, the keychains,
+    your documents. Their names can't even be listed;
+  - no network, unless the user allowed it for this one run;
+  - one folder of yours, read-write, only if the user allowed it for this run.
+
+On top of that: a clean environment (none of the app's API keys), a time
+limit, CPU, file-size and process limits, and memory watched (the run is
+stopped if it uses too much). Every process the code starts runs in the same
+sandbox, and all of them are stopped when the run ends.
+"""
+from __future__ import annotations
+
+import os
+import resource
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+
+SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+MAX_OUTPUT = 40_000              # characters of stdout / stderr kept, each
+MAX_TIMEOUT = 600
+DEFAULT_TIMEOUT = 60
+MAX_MEMORY_MB = 2048             # all of the run's processes together
+MAX_FILE_MB = 200                # largest file the code may write
+MAX_PROCESSES = 64               # processes the run may have besides yours
+
+# What a program needs to read to start at all. Anything not here (or the
+# interpreter's folder, or the workspace) is denied.
+SYSTEM_READ = [
+    "/usr", "/bin", "/sbin", "/System", "/Library/Apple", "/Library/Frameworks",
+    "/Library/Ruby", "/Library/Perl", "/Library/Python", "/Library/Developer/CommandLineTools", "/Applications/Xcode.app/Contents/Developer",
+    "/private/etc", "/private/var/db/dyld", "/private/var/db/timezone", "/private/var/select",
+    "/dev", "/opt/homebrew", "/usr/local",
+]
+SYSTEM_LITERALS = ["/", "/etc", "/var", "/tmp", "/private", "/private/var", "/private/var/db"]
+
+LANGUAGES = {
+    # language: (file name, how to find the program)
+    "python":     ("main.py", "python"),
+    "bash":       ("main.sh", "/bin/bash"),
+    "sh":         ("main.sh", "/bin/sh"),
+    "zsh":        ("main.zsh", "/bin/zsh"),
+    "javascript": ("main.js", "node"),
+    "ruby":       ("main.rb", "ruby"),
+    "perl":       ("main.pl", "perl"),
+}
+ALIASES = {"py": "python", "python3": "python", "shell": "bash", "js": "javascript", "node": "javascript"}
+
+SEARCH_PATH = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+
+
+def available() -> bool:
+    return sys.platform == "darwin" and os.access(SANDBOX_EXEC, os.X_OK)
+
+
+def kind() -> str:
+    return "macOS Seatbelt" if available() else "none"
+
+
+def language_name(language: str) -> str:
+    lang = (language or "").strip().lower()
+    return ALIASES.get(lang, lang)
+
+
+def program_for(language: str) -> str | None:
+    """The interpreter for `language`, or None if there is none on this Mac."""
+    lang = language_name(language)
+    if lang not in LANGUAGES:
+        return None
+    how = LANGUAGES[lang][1]
+    if how == "python":
+        return sys.executable                    # the app's Python: the packages it has
+    if how.startswith("/"):
+        return how if os.access(how, os.X_OK) else None
+    return shutil.which(how, path=os.pathsep.join(SEARCH_PATH + os.environ.get("PATH", "").split(os.pathsep)))
+
+
+def languages() -> list[str]:
+    return [lang for lang in LANGUAGES if program_for(lang)]
+
+
+# ---- the profile ------------------------------------------------------------
+
+def _q(path: str) -> str:
+    return '"' + path.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _ancestors(path: str) -> list[str]:
+    out, p = [], Path(path)
+    while p != p.parent:
+        p = p.parent
+        out.append(str(p))
+    return out
+
+
+def _real(path: str) -> str:
+    return os.path.realpath(os.path.expanduser(path))
+
+
+def program_root(program: str) -> str | None:
+    """The folder an interpreter is installed in, if the sandbox can't read it already."""
+    real = Path(_real(program))
+    if any(str(real).startswith(p.rstrip("/") + "/") for p in SYSTEM_READ):
+        return None                              # /bin/sh, /usr/bin/perl, Homebrew's node ...
+    return str(real.parent.parent if real.parent.name == "bin" else real.parent)
+
+
+def too_wide(path: str) -> bool:
+    """A folder the sandbox must never be given whole: /, your home folder, or one above it."""
+    real = _real(path)
+    home = _real(str(Path.home()))
+    return real == "/" or real == home or home.startswith(real.rstrip("/") + "/")
+
+
+def profile(workspace: str, read: list[str] = (), write: list[str] = (), network: bool = False) -> str:
+    """A deny-by-default Seatbelt profile. `read`/`write`: extra folders (real paths)."""
+    workspace = _real(workspace)
+    read = [_real(p) for p in read if p]
+    write = [_real(p) for p in write if p]
+    for p in read + write + [workspace]:
+        if too_wide(p):
+            raise ValueError(f"refusing to give the sandbox all of {p}")
+    readable = [p for p in SYSTEM_READ if os.path.exists(p)] + read + write + [workspace]
+    literals = set(SYSTEM_LITERALS)
+    for p in readable:
+        literals.update(_ancestors(p))   # to look a path up, its parents' entries must be readable
+    lines = [
+        "(version 1)",
+        "(deny default)",
+        "(allow process-exec process-fork)",
+        "(allow signal (target same-sandbox))",
+        "(allow process-info* (target same-sandbox))",
+        "(allow sysctl-read)",
+        "(allow pseudo-tty)",
+        "(allow ipc-posix-sem)",
+        "(allow ipc-posix-shm-read-data ipc-posix-shm-read-metadata (ipc-posix-name \"apple.shm.notification_center\"))",
+        "(allow mach-lookup (global-name \"com.apple.system.opendirectoryd.libinfo\")"
+        " (global-name \"com.apple.system.logger\") (global-name \"com.apple.system.notification_center\")"
+        " (global-name \"com.apple.logd\") (global-name \"com.apple.diagnosticd\"))",
+        "(allow file-read-metadata " + " ".join(f"(literal {_q(p)})" for p in sorted(literals)) + ")",
+        "(allow file-read* (literal \"/\") " + " ".join(f"(subpath {_q(p)})" for p in readable) + ")",
+        "(allow file-write* " + " ".join(f"(subpath {_q(p)})" for p in write + [workspace]) +
+        " (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\"))",
+        "(allow file-ioctl (literal \"/dev/null\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\"))",
+        # never, whatever else allows it
+        "(deny file-read* file-write* (subpath \"/Library/Keychains\") (subpath \"/private/var/db/sudo\"))",
+    ]
+    if network:
+        lines += [
+            "(allow network*)",
+            "(allow mach-lookup (global-name \"com.apple.dnssd.service\") (global-name \"com.apple.mDNSResponder\")"
+            " (global-name \"com.apple.trustd\") (global-name \"com.apple.trustd.agent\")"
+            " (global-name \"com.apple.SystemConfiguration.configd\") (global-name \"com.apple.networkd\"))",
+            "(allow file-read* (subpath \"/private/var/run\") (literal \"/private/var/run/resolv.conf\"))",
+        ]
+    return "\n".join(lines) + "\n"
+
+
+# ---- one run ----------------------------------------------------------------
+
+@dataclass
+class RunResult:
+    exit_code: int | None = None
+    stdout: str = ""
+    stderr: str = ""
+    seconds: float = 0.0
+    stopped: str = ""                    # why it was stopped early ("time limit", "memory limit", ...)
+    changed: list[tuple[str, int]] = field(default_factory=list)   # files new or changed, with sizes
+    sandbox: str = ""
+    error: str = ""                      # it could not be run at all
+
+
+def _snapshot(root: Path) -> dict[str, tuple[int, int]]:
+    out = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d != ".tmp"]
+        for name in filenames:
+            p = Path(dirpath) / name
+            try:
+                st = p.lstat()
+            except OSError:
+                continue
+            out[str(p.relative_to(root))] = (st.st_size, st.st_mtime_ns)
+            if len(out) > 5000:
+                return out
+    return out
+
+
+def _user_processes() -> int:
+    try:
+        out = subprocess.run(["/bin/ps", "-U", str(os.getuid()), "-o", "pid="], capture_output=True, text=True, timeout=5)
+        return len(out.stdout.split())
+    except (OSError, subprocess.SubprocessError):
+        return 500
+
+
+def _processes() -> list[tuple[int, int, int, int]]:
+    """(pid, parent pid, process group, memory in KB) of every process."""
+    try:
+        out = subprocess.run(["/bin/ps", "-A", "-o", "pid=,ppid=,pgid=,rss="], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    rows = []
+    for line in out.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 4 and all(p.isdigit() for p in parts):
+            rows.append(tuple(int(p) for p in parts))
+    return rows
+
+
+def _track(root: int, known: set[int]) -> tuple[list[tuple[int, int, int, int]], float]:
+    """Add the run's processes to `known` (its group, and everything they started, even
+    a process that left the group), and return the processes now and their memory in MB."""
+    rows = _processes()
+    grew = True
+    while grew:
+        grew = False
+        for pid, ppid, pgid, _ in rows:
+            if pid not in known and (pgid == root or ppid in known):
+                known.add(pid)
+                grew = True
+    mine = [r for r in rows if r[0] in known]
+    return mine, sum(r[3] for r in mine) / 1024
+
+
+RUN_MARK = "AI_CONSOLE_SANDBOX_RUN"
+
+
+def _marked(run_id: str) -> set[int]:
+    """Processes whose environment carries this run's mark."""
+    try:
+        out = subprocess.run(["/bin/ps", "-E", "-A", "-o", "pid=,command="], capture_output=True, text=True,
+                             timeout=5, errors="replace")
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    mark = f"{RUN_MARK}={run_id}"
+    return {int(line.split()[0]) for line in out.stdout.splitlines()
+            if mark in line and line.split() and line.split()[0].isdigit()}
+
+
+def _reader(stream, sink: list[str], limit: int):
+    kept = 0
+    while True:
+        chunk = stream.read(8192)
+        if not chunk:
+            break
+        if kept < limit:               # past the limit it is still read, so the program never blocks
+            text = chunk.decode("utf-8", errors="replace")
+            sink.append(text[: limit - kept])
+            kept += len(text)
+
+
+def run(language: str, code: str, workspace: str, *, files: dict[str, str] | None = None, stdin: str = "",
+        timeout: float = DEFAULT_TIMEOUT, network: bool = False, folder: str = "",
+        memory_mb: int = MAX_MEMORY_MB) -> RunResult:
+    """Run `code` in `language` inside the sandbox, in `workspace` (made if missing)."""
+    res = RunResult(sandbox=kind())
+    if not available():
+        res.error = "no sandbox is available on this computer (it needs macOS's sandbox-exec)"
+        return res
+    lang = language_name(language)
+    program = program_for(lang)
+    if program is None:
+        known = ", ".join(languages())
+        res.error = f"can't run {language!r} here: the languages this Mac has are {known}"
+        return res
+    ws = Path(workspace).expanduser()
+    ws.mkdir(parents=True, exist_ok=True)
+    ws = Path(_real(str(ws)))
+    (ws / ".tmp").mkdir(exist_ok=True)
+    for name, text in (files or {}).items():
+        target = (ws / name).resolve()
+        if target != ws and ws not in target.parents:
+            res.error = f"file {name!r} would be outside the workspace"
+            return res
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+    script = ws / LANGUAGES[lang][0]
+    script.write_text(code, encoding="utf-8")
+
+    writable = []
+    if folder:
+        f = _real(folder)
+        if not os.path.isdir(f):
+            res.error = f"folder {folder!r} does not exist"
+            return res
+        if too_wide(f):
+            res.error = f"{folder} is too wide to hand to the sandbox: choose a folder inside it"
+            return res
+        writable.append(f)
+    try:
+        prof = profile(str(ws), read=[program_root(program)], write=writable, network=network)
+    except ValueError as e:
+        res.error = str(e)
+        return res
+    timeout = max(1.0, min(float(timeout or DEFAULT_TIMEOUT), MAX_TIMEOUT))
+    run_id = uuid.uuid4().hex
+    env = {
+        "PATH": os.pathsep.join([str(Path(program).parent)] + SEARCH_PATH + ["/usr/sbin", "/sbin"]),
+        "HOME": str(ws), "TMPDIR": str(ws / ".tmp"), "LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8",
+        "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUNBUFFERED": "1", "TERM": "dumb",
+        RUN_MARK: run_id,                        # finds what it started, even outside its process group
+    }
+    nproc = _user_processes() + MAX_PROCESSES
+    cpu = int(timeout) + 5
+
+    def limits():
+        os.setsid()
+        for what, value in ((resource.RLIMIT_CPU, cpu), (resource.RLIMIT_FSIZE, MAX_FILE_MB << 20),
+                            (resource.RLIMIT_CORE, 0), (resource.RLIMIT_NPROC, nproc)):
+            try:
+                soft, hard = resource.getrlimit(what)
+                value = value if hard == resource.RLIM_INFINITY else min(value, hard)
+                resource.setrlimit(what, (value, hard))
+            except (ValueError, OSError):
+                pass
+
+    before = _snapshot(ws)
+    start = time.monotonic()
+    try:
+        proc = subprocess.Popen([SANDBOX_EXEC, "-p", prof, program, str(script)], cwd=ws, env=env,
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                preexec_fn=limits)
+    except OSError as e:
+        res.error = f"could not start: {e}"
+        return res
+    out: list[str] = []
+    err: list[str] = []
+    readers = [threading.Thread(target=_reader, args=(proc.stdout, out, MAX_OUTPUT), daemon=True),
+               threading.Thread(target=_reader, args=(proc.stderr, err, MAX_OUTPUT), daemon=True)]
+    for t in readers:
+        t.start()
+    try:
+        if stdin:
+            proc.stdin.write(stdin.encode("utf-8"))
+        proc.stdin.close()
+    except OSError:
+        pass
+    pgid = proc.pid                              # it leads a process group of its own (setsid)
+    known = {proc.pid}
+    next_check = 0.0
+    while proc.poll() is None:
+        now = time.monotonic()
+        if now - start > timeout:
+            res.stopped = f"time limit ({timeout:g} s)"
+            break
+        if now >= next_check:
+            next_check = now + 0.25
+            if _track(pgid, known)[1] > memory_mb:
+                res.stopped = f"memory limit ({memory_mb} MB)"
+                break
+        time.sleep(0.05)
+    # Stop everything it started, the processes that left its group included.
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except OSError:
+        pass
+    stray = {pid for pid, *_ in _track(pgid, known)[0]} | _marked(run_id)
+    for pid in stray:
+        if pid != os.getpid():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    proc.wait()
+    for t in readers:
+        t.join(timeout=2)
+    res.seconds = time.monotonic() - start
+    res.exit_code = proc.returncode
+    if res.exit_code == -signal.SIGXCPU and not res.stopped:
+        res.stopped = "CPU time limit"
+    if res.exit_code == -signal.SIGXFSZ and not res.stopped:
+        res.stopped = f"file size limit ({MAX_FILE_MB} MB)"
+    res.stdout = "".join(out)
+    res.stderr = "".join(err)
+    for name, (size, mtime) in sorted(_snapshot(ws).items()):
+        if name != script.name and before.get(name) != (size, mtime):
+            res.changed.append((name, size))
+    return res
+
+
+def describe(network: bool, folder: str) -> str:
+    """What the run may do, in a few words."""
+    parts = ["network allowed for this run" if network else "no network"]
+    parts.append(f"may change {folder}" if folder else "writes only to its workspace")
+    return ", ".join(parts)
+
+
+def report(res: RunResult, *, network: bool = False, folder: str = "", note: str = "") -> str:
+    """The run, as text for the model (and the chat)."""
+    head = f"sandbox: {res.sandbox} ({describe(network, folder)})"
+    if note:
+        head += f" · {note}"
+    if res.error:
+        return f"{head}\nNOT RUN: {res.error}"
+    lines = [head]
+    status = f"exit code {res.exit_code}" if not res.stopped else f"stopped: {res.stopped}"
+    lines.append(f"{status} · {res.seconds:.2f} s")
+    for label, text in (("stdout", res.stdout), ("stderr", res.stderr)):
+        if text:
+            cut = len(text) >= MAX_OUTPUT
+            lines.append(f"--- {label}{' (cut short)' if cut else ''} ---")
+            lines.append(text.rstrip("\n"))
+    if not res.stdout and not res.stderr:
+        lines.append("(no output)")
+    if res.changed:
+        shown = ", ".join(f"{n} ({s} bytes)" for n, s in res.changed[:40])
+        more = f" and {len(res.changed) - 40} more" if len(res.changed) > 40 else ""
+        lines.append(f"files written in the workspace: {shown}{more}")
+    return "\n".join(lines)

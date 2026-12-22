@@ -172,6 +172,7 @@ struct LaunchConfig {
     PromptMode        mode = PromptMode::Chat;
     QList<ToolChoice> tools;
     QList<WorkerChoice> workers;        // models it may delegate tasks to (none = no delegate tool)
+    bool              runCode = false;  // chat: the code runner (python/mcp_sandbox.py), each run approved in the chat
 
     ScriptSource scriptSource = ScriptSource::ExistingFile;
     QString      scriptPath;      // ExistingFile: the script to run. Generate: where to write it.
@@ -261,6 +262,8 @@ inline QString LaunchConfig::summary() const {
         t << QStringLiteral("%1 (%2)").arg(c.name, c.location);
     if (!t.isEmpty())
         s += QStringLiteral(" · tools: %1").arg(t.join(", "));
+    if (runCode)
+        s += QStringLiteral(" · runs code (sandboxed)");
     QStringList w;
     for (const WorkerChoice &c : workers)
         w << (!claude::name(c.model).isEmpty() ? claude::name(c.model)

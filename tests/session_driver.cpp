@@ -410,6 +410,126 @@ static void checkPersistent() {
     settings::current() = saved;
 }
 
+// ---- the code runner: a box per chat, and a card in the chat for each run ---------
+
+static void writeRequest(const QString &dir, const QString &id, const QJsonObject &extra) {
+    QJsonObject req{{"id", id}, {"pid", qint64(QCoreApplication::applicationPid())}, {"language", "python"},
+                    {"code", "print('hi')"}, {"purpose", "say hi"}, {"network", false}, {"folder", ""},
+                    {"timeout", 60}, {"can_always", true}, {"who", ""}, {"sandbox", "macOS Seatbelt"}};
+    for (auto it = extra.begin(); it != extra.end(); ++it)
+        req[it.key()] = it.value();
+    QFile f(dir + '/' + id + ".json");
+    f.open(QIODevice::WriteOnly);
+    f.write(QJsonDocument(req).toJson());
+}
+
+static QFrame *card(ChatPage *chat, const QString &id) {
+    for (QFrame *c : chat->findChildren<QFrame *>("approvalCard"))
+        if (c->property("request").toString() == id)
+            return c;
+    return nullptr;
+}
+
+static void checkCodeRunner() {
+    fprintf(stderr, "code runner\n");
+    {
+        LaunchPage page;
+        page.show();
+        auto *box = page.findChild<QCheckBox *>("runCode");
+        box->setChecked(true);
+        check(page.config().runCode && page.config().summary().contains("runs code"),
+              "the start page's Run code box turns the code runner on for the chat");
+        byText<QRadioButton>(&page, "Python script")->click();
+        check(!box->isVisibleTo(&page) && !page.config().runCode, "...and is not offered for a script run");
+        byText<QRadioButton>(&page, "Chat")->click();
+        box->setChecked(false);
+    }
+    const QString dir = QDir::tempPath() + "/ai-console-test-coderunner";
+    QDir(dir).removeRecursively();
+    QDir().mkpath(dir);
+    const QString messages = dir + "/messages.json";
+    LaunchConfig c;
+    c.provider = "local";
+    c.model = "test-model";
+    c.runCode = true;
+    QJsonArray servers = readJson(commands::writeSessionConfig(c, messages))["mcp_servers"].toArray();
+    QJsonObject runner;
+    for (const QJsonValue &s : servers)
+        if (s["name"] == "sandbox")
+            runner = s.toObject();
+    const commands::CodeRunnerPaths p = commands::codeRunnerPaths(messages);
+    check(runner["args"].toArray().contains(p.workspace) && runner["args"].toArray().contains(p.approvals) &&
+              runner["tool_timeout"].toInt() >= 900 && runner["args"][0].toString().endsWith("mcp_sandbox.py"),
+          "a chat with Run code gets the code runner, with its workspace and approvals in the chat's folder");
+    c.runCode = false;
+    servers = readJson(commands::writeSessionConfig(c, messages))["mcp_servers"].toArray();
+    check(std::none_of(servers.begin(), servers.end(), [](const QJsonValue &s) { return s["name"] == "sandbox"; }),
+          "...and one without it doesn't");
+    c.runCode = true;
+    check(history::configFromJson(history::configToJson(c), true).runCode &&
+              !history::configFromJson(history::configToJson(c), false).runCode,
+          "the choice is saved with the chat");
+
+    ChatPage chat;
+    chat.resize(900, 700);
+    chat.show();
+    chat.begin(c, Command{"/bin/cat", {}, {}, {}}, QProcessEnvironment::systemEnvironment(), messages);
+    auto *box = chat.findChild<QCheckBox *>("chatRunCode");
+    check(box && box->isChecked() && QFileInfo(p.approvals).isDir(), "the Chat tab shows Run code ticked");
+
+    writeRequest(p.approvals, "r1", {});
+    check(waitFor([&] { return card(&chat, "r1") != nullptr; }, 5000), "a run waiting for approval gets a card in the chat");
+    QFrame *c1 = card(&chat, "r1");
+    bool shows = false;
+    for (QTextBrowser *b : c1->findChildren<QTextBrowser *>())
+        shows |= b->toPlainText().contains("print('hi')");
+    check(shows && byText<QLabel>(c1, "say hi") && c1->findChild<QPushButton *>("approveAlways"),
+          "it shows the code, what it is for, and Allow once / Always / Deny");
+    shot(chat, "coderunner-card");
+    c1->findChild<QPushButton *>("approveOnce")->click();
+    const QJsonObject a1 = readJson(p.approvals + "/r1.answer.json");
+    check(a1["decision"] == "allow" && !a1["always"].toBool() && !QFile::exists(p.allowFile) &&
+              !c1->findChild<QWidget *>("approvalButtons")->isVisibleTo(c1) &&
+              c1->findChild<QLabel *>("approvalState")->text().contains("Allowed once"),
+          "Allow once answers the request, and the card says so");
+    QFile::remove(p.approvals + "/r1.json");
+    QFile::remove(p.approvals + "/r1.answer.json");
+
+    writeRequest(p.approvals, "r2", {});
+    waitFor([&] { return card(&chat, "r2") != nullptr; }, 5000);
+    card(&chat, "r2")->findChild<QPushButton *>("approveAlways")->click();
+    auto *askAgain = chat.findChild<QPushButton *>("askAgain");
+    check(readJson(p.allowFile)["runs"].toBool() && readJson(p.approvals + "/r2.answer.json")["always"].toBool() &&
+              askAgain->isVisibleTo(&chat),
+          "Always for this chat remembers it for the chat; Ask again is offered");
+    askAgain->click();
+    check(!QFile::exists(p.allowFile) && !askAgain->isVisibleTo(&chat), "Ask again forgets it");
+    QFile::remove(p.approvals + "/r2.json");
+
+    writeRequest(p.approvals, "r3", {{"network", true}, {"can_always", false}, {"who", "Claude Code · Haiku 5.5"}});
+    waitFor([&] { return card(&chat, "r3") != nullptr; }, 5000);
+    QFrame *c3 = card(&chat, "r3");
+    check(c3 && !c3->findChild<QPushButton *>("approveAlways") && byText<QLabel>(c3, "⚠ It wants the network") &&
+              c3->findChild<QLabel *>("approvalTitle")->text().contains("Claude Code · Haiku 5.5"),
+          "a run that wants the network warns, says which worker asks, and has no Always");
+    shot(chat, "coderunner-network");
+    c3->findChild<QPushButton *>("approveDeny")->click();
+    check(readJson(p.approvals + "/r3.answer.json")["decision"] == "deny", "Deny answers no");
+
+    writeRequest(p.approvals, "r4", {});
+    waitFor([&] { return card(&chat, "r4") != nullptr; }, 5000);
+    QFile::remove(p.approvals + "/r4.json");
+    check(waitFor([&] { return card(&chat, "r4")->findChild<QLabel *>("approvalState")->text().contains("No longer waiting"); }, 5000),
+          "a request taken back (timed out) says it is no longer waiting");
+
+    writeRequest(p.approvals, "r5", {{"pid", 999999}});
+    waitFor([] { return false; }, 1500);
+    check(!card(&chat, "r5") && !QFile::exists(p.approvals + "/r5.json"),
+          "a request whose server is gone is cleared, not shown");
+    chat.stopAgent();
+    QDir(dir).removeRecursively();
+}
+
 static void checkSettings() {
     fprintf(stderr, "settings\n");
     const AppSettings saved = settings::current();
@@ -638,6 +758,7 @@ int main(int argc, char **argv) {
 
     checkSettings();
     checkPersistent();
+    checkCodeRunner();
     checkShutdown();
 
     QString chatId;

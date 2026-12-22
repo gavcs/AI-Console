@@ -13,6 +13,7 @@
 #include "LaunchConfig.h"
 
 class QButtonGroup;
+class QFileSystemWatcher;
 class QCheckBox;
 class QComboBox;
 class QHBoxLayout;
@@ -151,6 +152,14 @@ private:
     void drawActive();
     void drawWorkers();
     void drawUsage();                         // the Chat tab's Usage section
+    // The code runner (python/mcp_sandbox.py): its requests wait in the chat's
+    // approvals folder; each one gets a card in the transcript.
+    void checkApprovals();                    // new requests -> cards; gone ones -> "no longer waiting"
+    QWidget *approvalCard(const QJsonObject &request);
+    void answerApproval(const QString &id, bool allow, bool always);
+    void withdrawApprovals();                 // the reply was stopped: take back what still waits
+    void markApprovalGone(const QString &id, const QString &why);
+    void drawRunCode();                       // the Chat tab's "Run code" note
     void addToolCall(const QString &name, const QJsonValue &arguments);   // "⚙ Bash  make test"
     void addToolResult(const QJsonValue &content);                       // its first lines; Show all for the rest
     void appendAnswer(const QString &text);
@@ -236,4 +245,15 @@ private:
     QHash<QString, qint64>      m_apiLimitsAt;
     qint64          m_tokensIn = 0, m_tokensOut = 0;   // this chat, since it was opened
     QToolButton    *m_viewButton   = nullptr; // header: View menu (work beside / in the transcript)
+    QCheckBox      *m_runCode      = nullptr; // Chat tab: the code runner, for this chat
+    QLabel         *m_runCodeNote  = nullptr;
+    QPushButton    *m_askAgain     = nullptr; // forget "Always for this chat"
+    QPushButton    *m_openWorkspace = nullptr;
+    QFileSystemWatcher *m_approvalWatch = nullptr;
+    struct Approval {
+        QWidget *buttons = nullptr;
+        QLabel  *state   = nullptr;
+        bool     open    = true;              // still waiting for an answer
+    };
+    QHash<QString, Approval> m_approvals;     // request id -> its card
 };

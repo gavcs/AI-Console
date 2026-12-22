@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""Code runner MCP server (stdio): runs a model's code in a sandbox, after you say yes.
+
+Tools: run_code, list_files, read_file. The code runs in the chat's own
+workspace folder, inside macOS's Seatbelt sandbox (see sandbox.py): no
+network, nothing of yours readable, writes only to the workspace.
+
+Every run asks you first, in the chat. The server writes the request to the
+approvals folder and waits for the app to write the answer next to it:
+
+  <approvals>/<id>.json          the request (what would run, and with what access)
+  <approvals>/<id>.answer.json   {"decision": "allow" | "deny", "always": bool}
+
+"Always for this chat" is kept in --allow-file ({"runs": true}), which the app
+writes and this server only reads: plain runs then go ahead without asking.
+A run that wants the network or one of your folders asks every time.
+
+The same server is handed to a chat's workers, so a worker's runs ask in
+the chat too.
+"""
+from __future__ import annotations
+
+import argparse
+import atexit
+import json
+import os
+import time
+import uuid
+from pathlib import Path
+
+from mcp.server.fastmcp import FastMCP
+
+import sandbox
+
+APPROVAL_WAIT = 15 * 60          # seconds a request waits for an answer
+CODE_SHOWN = 20_000              # characters of the code put in the request
+
+WORKSPACE = Path.home() / ".ai-console-sandbox"
+APPROVALS: Path | None = None
+ALLOW_FILE: Path | None = None
+WHO = ""                          # who asks, shown with the request (a worker's name)
+_pending: set[Path] = set()
+
+mcp = FastMCP("sandbox", log_level="WARNING", instructions=(
+    "Runs code in a sandbox on the user's Mac, in this chat's workspace folder: no network, no access to "
+    "the user's files, writes only to the workspace (files stay there between runs). The user approves "
+    "each run in the chat, so say in `purpose` what the run is for. Ask for network or a folder only "
+    "when the task needs it."))
+
+
+def _write_json(path: Path, obj) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(obj, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _always_allowed() -> bool:
+    try:
+        return bool(ALLOW_FILE and json.loads(ALLOW_FILE.read_text(encoding="utf-8")).get("runs"))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def _cleanup():
+    for p in list(_pending):
+        for f in (p, p.with_name(p.stem + ".answer.json")):
+            try:
+                f.unlink()
+            except OSError:
+                pass
+
+
+atexit.register(_cleanup)
+
+
+def ask(request: dict) -> tuple[bool, str]:
+    """Ask the user about a run. Returns (allowed, how it was decided)."""
+    plain = not request.get("network") and not request.get("folder")
+    if plain and _always_allowed():
+        return True, "allowed for this chat"
+    if APPROVALS is None:
+        return False, "nobody can approve runs here"
+    APPROVALS.mkdir(parents=True, exist_ok=True)
+    rid = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:8]
+    path = APPROVALS / f"{rid}.json"
+    answer = APPROVALS / f"{rid}.answer.json"
+    request = dict(request, id=rid, pid=os.getpid(), created=time.time(), can_always=plain, who=WHO,
+                   sandbox=sandbox.kind(), workspace=str(WORKSPACE))
+    _pending.add(path)
+    _write_json(path, request)
+    try:
+        deadline = time.monotonic() + APPROVAL_WAIT
+        while time.monotonic() < deadline:
+            if answer.exists():
+                try:
+                    a = json.loads(answer.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    time.sleep(0.1)          # being written
+                    continue
+                if a.get("decision") == "allow":
+                    return True, "allowed for this chat" if a.get("always") else "allowed once"
+                why = str(a.get("note") or "").strip()
+                return False, "the user said no" + (f": {why}" if why else "")
+            if not path.exists():            # the app took it back (the chat was stopped)
+                return False, "the request was withdrawn"
+            time.sleep(0.2)
+        return False, f"nobody answered within {APPROVAL_WAIT // 60} minutes"
+    finally:
+        _pending.discard(path)
+        for f in (path, answer):
+            try:
+                f.unlink()
+            except OSError:
+                pass
+
+
+def _inside(rel: str) -> Path:
+    root = WORKSPACE.resolve()
+    p = (root / rel).resolve()
+    if p != root and root not in p.parents:
+        raise ValueError("that path is outside the workspace")
+    return p
+
+
+@mcp.tool()
+def run_code(language: str, code: str, purpose: str = "", files: dict[str, str] | None = None,
+             stdin: str = "", timeout_seconds: int = sandbox.DEFAULT_TIMEOUT, network: bool = False,
+             folder: str = "") -> str:
+    """Run a program in the sandbox, once the user approves it. Returns its output and exit code.
+
+    language: python, bash, sh, zsh, javascript (Node), ruby or perl (what this Mac has).
+    code: the program. It is saved in the workspace as main.<ext> and run from there.
+    purpose: one line for the user: what this run is for.
+    files: other files to put in the workspace first, {"name": "text"}.
+    stdin: text for the program's standard input.
+    timeout_seconds: stop it after this long (at most 600).
+    network: true only if the run must reach the internet (the user is always asked).
+    folder: a folder of the user's that the run may read and change (the user is always asked).
+    """
+    lang = sandbox.language_name(language)
+    if sandbox.program_for(lang) is None:
+        return f"NOT RUN: {language!r} is not available. This Mac has: {', '.join(sandbox.languages())}"
+    if not sandbox.available():
+        return "NOT RUN: no sandbox is available on this computer"
+    folder = os.path.expanduser(folder.strip()) if folder else ""
+    if folder and sandbox.too_wide(folder):
+        return f"NOT RUN: {folder} is too wide to hand to the sandbox: choose a folder inside it"
+    request = {"language": lang, "code": code[:CODE_SHOWN], "code_cut": len(code) > CODE_SHOWN,
+               "purpose": purpose.strip()[:500], "files": sorted((files or {}).keys())[:50],
+               "network": bool(network), "folder": folder,
+               "timeout": max(1, min(int(timeout_seconds or sandbox.DEFAULT_TIMEOUT), sandbox.MAX_TIMEOUT))}
+    allowed, how = ask(request)
+    if not allowed:
+        return f"sandbox: {sandbox.kind()}\nNOT RUN: {how}"
+    res = sandbox.run(lang, code, str(WORKSPACE), files=files, stdin=stdin, timeout=request["timeout"],
+                      network=bool(network), folder=folder)
+    return sandbox.report(res, network=bool(network), folder=folder, note=how)
+
+
+@mcp.tool()
+def list_files(path: str = ".") -> str:
+    """List the workspace (or a folder in it): what earlier runs left there. No approval needed."""
+    try:
+        d = _inside(path)
+    except ValueError as e:
+        return f"ERROR: {e}"
+    if not d.is_dir():
+        return f"ERROR: not a folder in the workspace: {path}"
+    entries = sorted((e for e in d.iterdir() if e.name != ".tmp"), key=lambda e: (not e.is_dir(), e.name.lower()))
+    lines = [f"{e.name}/" if e.is_dir() else f"{e.name}  ({e.stat().st_size} bytes)" for e in entries[:500]]
+    return "\n".join(lines) or "(empty)"
+
+
+@mcp.tool()
+def read_file(path: str, offset: int = 0, limit: int = 400) -> str:
+    """Read a text file from the workspace. `offset`/`limit` are line numbers. No approval needed."""
+    try:
+        f = _inside(path)
+    except ValueError as e:
+        return f"ERROR: {e}"
+    if not f.is_file():
+        return f"ERROR: not a file in the workspace: {path}"
+    lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+    chunk = "\n".join(lines[offset:offset + limit])
+    if len(chunk) > 40_000:
+        chunk = chunk[:40_000] + "\n...(cut short)"
+    return f"{path} (lines {offset}-{min(offset + limit, len(lines))} of {len(lines)})\n{chunk}"
+
+
+def main(argv=None):
+    global WORKSPACE, APPROVALS, ALLOW_FILE, WHO
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--workspace", required=True, help="the chat's workspace folder")
+    ap.add_argument("--approvals", help="folder where requests wait for the app's answer")
+    ap.add_argument("--allow-file", help="JSON the app writes when runs are allowed for the whole chat")
+    ap.add_argument("--who", default="", help="who is asking, shown with each request")
+    a = ap.parse_args(argv)
+    WORKSPACE = Path(a.workspace).expanduser()
+    WORKSPACE.mkdir(parents=True, exist_ok=True)
+    APPROVALS = Path(a.approvals).expanduser() if a.approvals else None
+    ALLOW_FILE = Path(a.allow_file).expanduser() if a.allow_file else None
+    WHO = a.who or os.environ.get("AI_CONSOLE_WORKER", "")
+    mcp.run()
+
+
+if __name__ == "__main__":
+    main()

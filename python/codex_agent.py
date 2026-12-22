@@ -133,6 +133,8 @@ def mcp_args(servers: list[dict[str, Any]]) -> list[str]:
                 out += ["-c", f"{key}.cwd={toml_value(s['cwd'])}"]
         if s.get("tools"):                       # optional allow-list of tool names
             out += ["-c", f"{key}.enabled_tools={toml_value(list(s['tools']))}"]
+        if s.get("tool_timeout"):                # a tool that waits for the user (code runner approvals)
+            out += ["-c", f"{key}.tool_timeout_sec={int(s['tool_timeout'])}"]
         out += ["-c", f'{key}.default_tools_approval_mode="approve"']
     return out
 

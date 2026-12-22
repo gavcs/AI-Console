@@ -119,6 +119,7 @@ private:
     QPushButton  *m_serverButton   = nullptr;   // Start server / Server log (local servers only)
     EffortScale  *m_effort         = nullptr;   // how hard the model thinks (levels follow the provider's kind)
     QCheckBox    *m_persistent     = nullptr;   // Codex's Persistent mode: off for every new session
+    QCheckBox *m_runCode = nullptr;   // the code runner, for a chat
     QHash<QString, bool>        m_up;           // provider id -> answered the last check
     QHash<QString, QStringList> m_served;       // provider id -> the models it reported
     QHash<QString, QString>     m_problem;      // provider id -> why it did not answer

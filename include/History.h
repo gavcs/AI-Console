@@ -79,6 +79,8 @@ inline QJsonObject configToJson(const LaunchConfig &c) {
             {"scriptPath", c.scriptPath}};
     if (c.persistent)
         o["persistent"] = true;
+    if (c.runCode)
+        o["runCode"] = true;
     return o;
 }
 
@@ -91,6 +93,7 @@ inline LaunchConfig configFromJson(const QJsonObject &o, bool chat) {
     c.model       = o["model"].toString();
     c.claudeModel = o["claudeModel"].toString();
     c.persistent  = o["persistent"].toBool();
+    c.runCode     = chat && o["runCode"].toBool();
     c.effort      = effort::clamp(o["effort"].toString(), c.backend);
     c.scriptPath  = o["scriptPath"].toString();
     c.mode        = chat ? LaunchConfig::PromptMode::Chat : LaunchConfig::PromptMode::Script;

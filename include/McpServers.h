@@ -555,6 +555,29 @@ inline QJsonObject delegateServer(const LaunchConfig &c, const QJsonArray &serve
                        {"args", QJsonArray{pythonDir() + "/mcp_delegate.py", "--config", path}}};
 }
 
+// The code runner (python/mcp_sandbox.py) of a chat, kept in the chat's folder
+// next to its messages: the workspace its runs share, the folder where its
+// requests wait for your answer, and the file that says "always for this chat".
+// The sandbox can write only the first of them.
+struct CodeRunnerPaths {
+    QString workspace, approvals, allowFile;
+};
+
+inline CodeRunnerPaths codeRunnerPaths(const QString &messagesPath) {
+    const QString dir = QFileInfo(messagesPath).absolutePath();
+    return {dir + "/sandbox", dir + "/approvals", dir + "/sandbox_allow.json"};
+}
+
+inline QJsonObject codeRunnerServer(const QString &messagesPath) {
+    const CodeRunnerPaths p = codeRunnerPaths(messagesPath);
+    return QJsonObject{{"name", "sandbox"},
+                       {"transport", "stdio"},
+                       {"command", pythonProgram()},
+                       {"args", QJsonArray{pythonDir() + "/mcp_sandbox.py", "--workspace", p.workspace,
+                                           "--approvals", p.approvals, "--allow-file", p.allowFile}},
+                       {"tool_timeout", 1000}};   // a run waits for your answer (up to 15 minutes), then runs
+}
+
 inline QString writeSessionConfig(const LaunchConfig &c, const QString &historyPath = QString(),
                                   bool waitForServer = false) {
     const ProviderConfig provider = providerFor(c);
@@ -563,6 +586,8 @@ inline QString writeSessionConfig(const LaunchConfig &c, const QString &historyP
         if (const McpTool *t = findTool(choice.name))
             if (const ToolLocation *l = t->location(choice.location))
                 servers.append(l->mcpServer);
+    if (c.runCode && c.mode == LaunchConfig::PromptMode::Chat && !historyPath.isEmpty())
+        servers.append(codeRunnerServer(historyPath));   // before the delegate: workers get it too
     const QJsonObject delegate = delegateServer(c, servers);
     if (!delegate.isEmpty())
         servers.append(delegate);

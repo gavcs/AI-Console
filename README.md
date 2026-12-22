@@ -379,6 +379,47 @@ someone logged in at its desktop, since Ghidra opens its window there. The
 remote location runs the bridge with `--tcp-only` so it never falls back to a
 Ghidra that happens to be open on this Mac.
 
+## Running code
+
+Tick **Run code in a sandbox** (in the start page's MCP servers box, or under
+**Run code** on the chat's Chat tab) and the model can run programs:
+Python (the app's own, with its packages), bash, sh, zsh, JavaScript (if
+Node is installed), Ruby and Perl. Its workers get it too. Nothing has to be
+installed: the sandbox is macOS's own, **Seatbelt** (`sandbox-exec`, what the
+App Store sandbox is built on).
+
+**Every run asks you first.** A card in the chat shows the program, what the
+model says it is for, which worker asked (if one did) and what the run may do,
+with **Allow once**, **Always for this chat** and **Deny**. Always lets the
+chat's later runs go ahead without asking, in the same sandbox; **Ask again**
+on the Chat tab undoes it. A run that wants the network or one of your folders
+says so on its card, in bold, and asks every time, Always or not. A request
+nobody answers is dropped after 15 minutes; stopping the reply withdraws it.
+If the app is in the background, its Dock icon bounces.
+
+What a run can do:
+
+- read the system (`/usr`, `/System`, Homebrew, ...) and the interpreter's
+  own folder, and read and write the chat's **workspace**
+  (`history/<id>/sandbox/` in the data folder, its home folder and temporary
+  folder). Files stay there between runs: the model can build on what an
+  earlier run wrote, and read it back with the runner's `list_files` and
+  `read_file`, which need no approval. **Show workspace** opens it in Finder;
+- nothing else of yours: your home folder, `~/.ssh`, `~/.codex`, the
+  keychains and your documents can't be read, nor their names listed;
+- no network, unless you allowed it for that run;
+- one folder of yours, read and write, if you allowed it for that run (never
+  your whole home folder, nor anything above it).
+
+It also gets none of the app's environment (no API keys), and limits: a time
+limit (60 s unless the model asks for more, at most 10 minutes), 2 GB of
+memory for all its processes together, files of at most 200 MB, and 64
+processes. When a run ends, everything it started is stopped, even a process
+that detached itself. Each result starts with the sandbox it ran in.
+
+Seatbelt is the first of three sandboxes planned: Docker, when it is already
+running, and Apple's own containers on macOS 26 and later will follow.
+
 ## Appearance
 
 **Settings… → Appearance** has six themes (Indigo, Graphite, Forest, Ocean,
@@ -589,7 +630,7 @@ folder the first time the app starts (nothing already there is overwritten).
 |---|---|
 | `settings.json` | The providers (with their API keys) and the rest of the Settings dialog. Readable by you only. |
 | `mcp_servers.json` | Your MCP servers. |
-| `history/<id>/` | One folder per saved session: `meta.json` (kind, title, dates, the model, effort and servers it last ran with), and for a chat `messages.json` (the conversation, in OpenAI chat format plus a few `_`-prefixed keys of the app's own that are never sent to a model; attached images are stored inside it) and `claude.json` (which Claude Code session holds it), or for a script run `output.log`. Deleting a folder deletes the session. |
+| `history/<id>/` | One folder per saved session: `meta.json` (kind, title, dates, the model, effort and servers it last ran with), and for a chat `messages.json` (the conversation, in OpenAI chat format plus a few `_`-prefixed keys of the app's own that are never sent to a model; attached images are stored inside it) and `claude.json` (which Claude Code session holds it), or for a script run `output.log`. A chat that runs code also has `sandbox/` (its workspace), `approvals/` (runs waiting for your answer) and `sandbox_allow.json` (you chose Always for this chat). Deleting a folder deletes the session. |
 | `model_traits.json` | What the app has learned about how a model marks its reasoning. |
 | `runtime/` | The Python the app downloaded on first run (with the MCP client). Delete it and the setup window can fetch it again. |
 | `session.json`, `script_session.json`, `delegate.json`, `claude_mcp.json`, `claude_workspace/` | Working files for the session in progress (`delegate.json` holds the workers' addresses and keys). |
@@ -603,6 +644,10 @@ folder the first time the app starts (nothing already there is overwritten).
   snippet before saving it.
 - A model may call any tool of the MCP servers in the session, without
   asking each time. Tick only what you would let it use.
+- The code runner asks before each run, unless you chose Always for the
+  chat. Its sandbox (Seatbelt) keeps a run away from your files and the
+  network, but it is not a virtual machine: a run shares this Mac's kernel,
+  and what you allow on a card (the network, a folder) it really gets.
 - An API key entered in Settings is stored as plain text in `settings.json`.
 - Conversations, including attached images and tool results, are stored
   unencrypted in the data folder.
@@ -653,8 +698,9 @@ make test
 ```
 
 Builds headless drivers from the app's own objects and runs them against a
-fake model server and a fake `claude` CLI, plus the workers' delegate server
-and the first-run Python download against local stand-ins, so no model, login
+fake model server and a fake `claude` CLI, plus the workers' delegate server,
+the code runner's sandbox and approvals, and the first-run Python download
+against local stand-ins, so no model, login
 or network is needed and none of your settings are touched. See [tests/README.md](tests/README.md).
 
 ## Troubleshooting
@@ -687,6 +733,7 @@ or network is needed and none of your settings are touched. See [tests/README.md
 | `python/gen_script.py` | "Write a script with Claude": runs `claude -p` with the agent contract as system prompt and saves the result. |
 | `python/service_watch.sh` | What a server's **Start** button runs when the server needs a background service: checks whether it is listening, starts it if not, prints what it reports about itself, copies new lines from its log, and keeps watching. Runs directly for a local service, or on the remote host through ssh. When the app closes it is told to stop the service it started. |
 | `python/mcp_files.py` | The read-only files MCP server behind the `files` preset. |
+| `python/sandbox.py`, `python/mcp_sandbox.py` | The code runner: the Seatbelt profile, limits and clean-up of one run, and the MCP server that asks you (through files in the chat's `approvals/` folder) before each run. |
 | `python/ghidra_bridge.py` | Helper used by the Ghidra preset: starts the GhidraMCP bridge pointed at one specific Ghidra. |
 | `presets/*.json` | Ready-made server entries offered in the Add dialog. |
 | `include/Settings.h` | The settings and the provider presets. |

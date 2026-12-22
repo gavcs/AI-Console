@@ -75,8 +75,14 @@ def delta(kind, key, text):
 
 
 def result(text="", error=False):
+    # As the real one does after a reply on a Claude plan: how much of its limits is used.
+    out({"type": "rate_limit_event", "rate_limit_info": {
+        "status": "allowed", "unifiedWindows": {"five_hour": {"utilization": 0.16, "resetsAt": 1797930000, "status": "allowed"},
+                                                "seven_day": {"utilization": 0.21, "resetsAt": 1798120800, "status": "allowed"}}}})
     out({"type": "result", "subtype": "error_during_execution" if error else "success",
-         "is_error": error, "result": text})
+         "is_error": error, "result": text,
+         "usage": {"input_tokens": 3, "cache_read_input_tokens": 600, "cache_creation_input_tokens": 100,
+                   "output_tokens": 9}})
 
 
 # stdin is read on a thread, so that an interrupt can arrive in the middle of a reply

@@ -327,8 +327,20 @@ QToolButton#showMore { color: %accent; font-size: 11px; padding: 0 2px; border: 
 QToolButton#workChip { color: %subtle; font-size: 12px; background: transparent; border: 1px solid %border;
                        border-radius: 10px; padding: 3px 10px; margin: 2px 0 4px 0; }
 QToolButton#workChip:hover { background: %hover; color: %text; }
-QFrame#workPanel { background: %card; border: 1px solid %border; border-radius: 12px; }
-QScrollArea#workPage, #workColumn { background: %card; border: none; }
+/* the chat's panel on the right: #sidePanel, its tabs #panelTab, its pages */
+QFrame#sidePanel { background: %card; border: 1px solid %border; border-radius: 12px; }
+QScrollArea#workPage, #workColumn, QScrollArea#panelPage, #panelColumn { background: %card; border: none; }
+QToolButton#panelTab { color: %subtle; background: transparent; border: none; border-radius: 7px; padding: 4px 9px; }
+QToolButton#panelTab:hover { background: %hover; color: %text; }
+QToolButton#panelTab:checked { background: %selected; color: %text; font-weight: 600; }
+QLabel#jobCard, QLabel#workerCard { background: %window; border: 1px solid %border; border-radius: 8px; padding: 6px 8px; }
+QLabel#workerCard { background: transparent; border: none; padding: 4px 0 0 0; }
+QToolButton#addWorker { color: %accent; background: transparent; border: 1px dashed %border; border-radius: 7px;
+                        padding: 3px 10px; }
+QToolButton#addWorker:hover { background: %hover; }
+QToolButton#addWorker::menu-indicator { image: none; width: 0; }
+QProgressBar#usageBar { background: %hover; border: none; border-radius: 3px; }
+QProgressBar#usageBar::chunk { background: %accent; border-radius: 3px; }
 QLabel#workPrompt { font-weight: 600; padding: 2px 0 6px 0; }
 QToolButton#workToggle, QToolButton#chatView { color: %text; background: transparent; border: 1px solid %border;
                                                border-radius: 7px; padding: 3px 10px; }

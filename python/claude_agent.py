@@ -508,7 +508,21 @@ class ClaudeSession:
                               "content": result})
                         calling = None
                         self.history.append({"role": "tool", "tool_call_id": tid, "content": result})
+            elif kind == "rate_limit_event":
+                # How much of the Claude plan's limits is used: the 5-hour and the 7-day windows.
+                info = msg.get("rate_limit_info") or {}
+                windows = {name: {"used": float(w.get("utilization") or 0), "resets_at": w.get("resetsAt"),
+                                  "status": w.get("status", "")}
+                           for name, w in (info.get("unifiedWindows") or {}).items() if isinstance(w, dict)}
+                emit({"type": "usage", "plan": {"windows": windows, "status": info.get("status", ""),
+                                                "overage": info.get("overageStatus", "")}})
             elif kind == "result":
+                u = msg.get("usage") or {}
+                if u:
+                    emit({"type": "usage", "tokens": {
+                        "input": int(u.get("input_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0)
+                                 + int(u.get("cache_creation_input_tokens") or 0),
+                        "output": int(u.get("output_tokens") or 0)}})
                 final = msg.get("result") if isinstance(msg.get("result"), str) else ""
                 if self._stopping and msg.get("is_error"):
                     # The user stopped it: keep what was written, and leave the

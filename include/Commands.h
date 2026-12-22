@@ -76,6 +76,12 @@ inline ProviderConfig providerFor(const LaunchConfig &c) {
                 return p;
         return settings::claudeCodeProvider();
     }
+    if (c.backend == LaunchConfig::Backend::Codex) {
+        for (const ProviderConfig &p : settings::current().providers)
+            if (p.isCodex())
+                return p;
+        return settings::codexProvider();
+    }
     if (const ProviderConfig *p = settings::firstApiProvider())
         return *p;
     return settings::fromPreset(QStringLiteral("vllm-mlx"), QStringLiteral("local"));
@@ -85,7 +91,9 @@ inline ProviderConfig providerFor(const LaunchConfig &c) {
 inline LaunchConfig resolved(LaunchConfig c) {
     const ProviderConfig p = providerFor(c);
     c.provider = p.id;
-    c.backend  = p.isClaudeCode() ? LaunchConfig::Backend::ClaudeCode : LaunchConfig::Backend::LocalModel;
+    c.backend  = p.isClaudeCode() ? LaunchConfig::Backend::ClaudeCode
+               : p.isCodex()      ? LaunchConfig::Backend::Codex
+                                  : LaunchConfig::Backend::LocalModel;
     return c;
 }
 
@@ -356,6 +364,18 @@ inline QString findClaude() {
     return {};
 }
 
+// The `codex` CLI (OpenAI Codex): $AI_CONSOLE_CODEX, the PATH, or where npm and
+// Homebrew put it. Empty if it is not installed.
+inline QString findCodex() {
+    const QByteArray override = qgetenv("AI_CONSOLE_CODEX");
+    if (!override.isEmpty())
+        return QString::fromLocal8Bit(override);
+    QStringList dirs = environment().value(QStringLiteral("PATH")).split(':');
+    dirs << QStringLiteral("/opt/homebrew/bin") << QStringLiteral("/usr/local/bin")
+         << QDir::homePath() + QStringLiteral("/.local/bin") << QDir::homePath() + QStringLiteral("/.npm-global/bin");
+    return QStandardPaths::findExecutable(QStringLiteral("codex"), dirs);
+}
+
 // ---- agent / scripts ------------------------------------------------------
 inline Command agentChatCommand(const QString &configPath) {
     return {pythonProgram(),
@@ -372,6 +392,17 @@ inline Command claudeChatCommand(const QString &configPath, const LaunchConfig &
         args << QStringLiteral("--claude") << claude;
     if (!c.claudeModel.isEmpty())
         args << QStringLiteral("--model") << c.claudeModel;
+    return {pythonProgram(), args, pythonDir()};
+}
+
+// The same chat protocol, answered by OpenAI Codex (python/codex_agent.py).
+inline Command codexChatCommand(const QString &configPath, const LaunchConfig &c) {
+    QStringList args{pythonDir() + "/codex_agent.py", QStringLiteral("chat"), QStringLiteral("--config"), configPath};
+    const QString codexPath = findCodex();
+    if (!codexPath.isEmpty())   // if empty, codex_agent.py reports that it is missing
+        args << QStringLiteral("--codex") << codexPath;
+    if (!c.model.isEmpty())
+        args << QStringLiteral("--model") << c.model;
     return {pythonProgram(), args, pythonDir()};
 }
 

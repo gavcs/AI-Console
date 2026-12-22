@@ -71,6 +71,12 @@ class Handler(BaseHTTPRequestHandler):
             json.dump(dict(self.headers.items()), f, indent=2)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
+        # Rate limits, as OpenAI reports them.
+        self.send_header("x-ratelimit-limit-requests", "500")
+        self.send_header("x-ratelimit-remaining-requests", "499")
+        self.send_header("x-ratelimit-limit-tokens", "30000")
+        self.send_header("x-ratelimit-remaining-tokens", "29000")
+        self.send_header("x-ratelimit-reset-tokens", "2s")
         self.end_headers()
 
         def ev(d):
@@ -85,6 +91,8 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 ev({"choices": [{"delta": {"content": REPLY}}]})
             ev({"choices": [{"delta": {}, "finish_reason": "stop"}]})
+            if (body.get("stream_options") or {}).get("include_usage"):
+                ev({"choices": [], "usage": {"prompt_tokens": 120, "completion_tokens": 7, "total_tokens": 127}})
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):

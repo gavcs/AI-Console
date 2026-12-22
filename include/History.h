@@ -68,7 +68,8 @@ inline QJsonObject configToJson(const LaunchConfig &c) {
     QJsonArray workers;
     for (const WorkerChoice &w : c.workers)
         workers.append(w.toJson());
-    return {{"backend", c.backend == LaunchConfig::Backend::ClaudeCode ? "claude" : "local"},
+    QJsonObject o{{"backend", c.backend == LaunchConfig::Backend::ClaudeCode ? "claude"
+                        : c.backend == LaunchConfig::Backend::Codex ? "codex" : "local"},
             {"provider", c.provider},
             {"workers", workers},
             {"model", c.model},
@@ -76,15 +77,20 @@ inline QJsonObject configToJson(const LaunchConfig &c) {
             {"effort", c.effort},
             {"tools", tools},
             {"scriptPath", c.scriptPath}};
+    if (c.persistent)
+        o["persistent"] = true;
+    return o;
 }
 
 inline LaunchConfig configFromJson(const QJsonObject &o, bool chat) {
     LaunchConfig c;
     c.backend     = o["backend"].toString() == "claude" ? LaunchConfig::Backend::ClaudeCode
+                  : o["backend"].toString() == "codex"  ? LaunchConfig::Backend::Codex
                                                         : LaunchConfig::Backend::LocalModel;
     c.provider    = o["provider"].toString();   // absent in sessions saved before providers: resolved when used
     c.model       = o["model"].toString();
     c.claudeModel = o["claudeModel"].toString();
+    c.persistent  = o["persistent"].toBool();
     c.effort      = effort::clamp(o["effort"].toString(), c.backend);
     c.scriptPath  = o["scriptPath"].toString();
     c.mode        = chat ? LaunchConfig::PromptMode::Chat : LaunchConfig::PromptMode::Script;
@@ -108,7 +114,7 @@ inline bool sameSettings(const LaunchConfig &a, const LaunchConfig &b) {
 // started (it takes the conversation over).
 inline bool sameBackendAndTools(const LaunchConfig &a, const LaunchConfig &b) {
     QJsonObject x = configToJson(a), y = configToJson(b);
-    for (const char *key : {"scriptPath", "model", "claudeModel", "effort"}) {
+    for (const char *key : {"scriptPath", "model", "claudeModel", "effort", "persistent"}) {
         x.remove(QLatin1String(key));
         y.remove(QLatin1String(key));
     }

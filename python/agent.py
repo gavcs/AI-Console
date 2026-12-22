@@ -451,7 +451,9 @@ async def stream_completion(client: httpx.AsyncClient, cfg: Config, messages: li
     if tools:
         body["tools"] = tools
         body["tool_choice"] = "auto"
-    extra = {} if cfg.effort_refused else effort_fields(cfg.effort)
+    # Optional fields a strict server may refuse: the effort level, and a last
+    # chunk with the reply's token counts (shown in the chat's panel).
+    extra = {} if cfg.effort_refused else {**effort_fields(cfg.effort), "stream_options": {"include_usage": True}}
     body.update(extra)
 
     split = split or ThinkSplitter(start_thinking)
@@ -474,13 +476,19 @@ async def stream_completion(client: httpx.AsyncClient, cfg: Config, messages: li
                 if extra and resp.status_code in (400, 422):
                     # Most likely the effort fields (see "Effort"): ask again without them.
                     print(f"[effort] the model server refused the request (HTTP {resp.status_code}); "
-                          f"asking again without an effort level: {detail[:200]}", file=sys.stderr, flush=True)
+                          f"asking again without an effort level or token counts: {detail[:200]}",
+                          file=sys.stderr, flush=True)
                     for key in extra:
                         body.pop(key, None)
                     extra = {}
                     cfg.effort_refused = True
                     continue
                 raise RuntimeError(f"HTTP {resp.status_code} from model server: {detail[:500]}")
+            # Rate limits, as the service reports them (OpenAI: x-ratelimit-*; Anthropic: anthropic-ratelimit-*).
+            limits = {k.lower(): v for k, v in resp.headers.items()
+                      if k.lower().startswith(("x-ratelimit-", "anthropic-ratelimit-"))}
+            if limits:
+                await emit({"type": "usage", "limits": limits})
             async for line in resp.aiter_lines():
                 if not line.startswith("data:"):
                     continue
@@ -488,6 +496,10 @@ async def stream_completion(client: httpx.AsyncClient, cfg: Config, messages: li
                 if data == "[DONE]":
                     break
                 chunk = json.loads(data)
+                if chunk.get("usage"):           # the reply's token counts (stream_options.include_usage)
+                    u = chunk["usage"]
+                    await emit({"type": "usage", "tokens": {"input": int(u.get("prompt_tokens") or 0),
+                                                            "output": int(u.get("completion_tokens") or 0)}})
                 choices = chunk.get("choices") or []
                 if not choices:
                     continue

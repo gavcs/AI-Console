@@ -453,6 +453,10 @@ inline const McpTool *findTool(const QString &name) {
 // the Claude model's tier, or the size in a model's name ("Qwen3.5-9B" is 9B).
 // Empty when there is nothing sound to say.
 inline QString workerHint(const ProviderConfig &p, const QString &model) {
+    if (p.isCodex())
+        return QStringLiteral("OpenAI Codex on your ChatGPT plan: coding and reasoning (%1)")
+            .arg(codex::name(model).isEmpty() ? (model.isEmpty() ? QStringLiteral("its default model") : model)
+                                              : codex::name(model));
     if (p.isClaudeCode()) {
         if (model.contains(QLatin1String("opus")))
             return QStringLiteral("the most capable: hard reasoning, design, large or subtle tasks");
@@ -480,17 +484,34 @@ inline QString workerHint(const ProviderConfig &p, const QString &model) {
     return {};
 }
 
+// The delegate server's status file (its workers and their jobs, for the chat's panel).
+inline QString delegateStatusPath(bool chat) {
+    return paths::dataDir() + (chat ? "/delegate_jobs.json" : "/script_delegate_jobs.json");
+}
+
 inline QJsonObject delegateServer(const LaunchConfig &c, const QJsonArray &servers) {
     QJsonArray workers;
     QStringList names;
     for (const WorkerChoice &w : c.workers) {
         const ProviderConfig *p = settings::findProvider(w.provider);
-        if (!p || !(p->isApi() || p->isClaudeCode()) || w.model.isEmpty())
+        if (!p || w.model.isEmpty())
             continue;
         QString name = w.model.section('/', -1);
         if (names.contains(name))
             name = p->id + '/' + name;
         names << name;
+        if (p->isCodex()) {        // OpenAI Codex on the user's ChatGPT login: one `codex exec` per task
+            const QString shown = codex::name(w.model).isEmpty() ? w.model : codex::name(w.model);
+            workers.append(QJsonObject{{"name", name},
+                                       {"label", QStringLiteral("OpenAI Codex · %1").arg(shown)},
+                                       {"kind", "codex"},
+                                       {"codex", findCodex()},
+                                       {"model", w.model},
+                                       {"subagents", w.subagents},
+                                       {"hint", workerHint(*p, w.model)},
+                                       {"effort", QString()}});
+            continue;
+        }
         if (p->isClaudeCode()) {   // Claude Code on the user's login: one `claude -p` per task
             const QString shown = claude::name(w.model).isEmpty() ? w.model : claude::name(w.model);
             workers.append(QJsonObject{{"name", name},
@@ -516,14 +537,16 @@ inline QJsonObject delegateServer(const LaunchConfig &c, const QJsonArray &serve
             worker["max_parallel"] = 1;
         workers.append(worker);
     }
+    const bool chat = c.mode == LaunchConfig::PromptMode::Chat;
+    QFile::remove(delegateStatusPath(chat));   // the jobs of an earlier session are not this one's
     if (workers.isEmpty())
         return {};
-    const bool chat = c.mode == LaunchConfig::PromptMode::Chat;
     const QString path = paths::dataDir() + (chat ? "/delegate.json" : "/script_delegate.json");
     QFile f(path);
     if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
         f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
-        f.write(QJsonDocument(QJsonObject{{"workers", workers}, {"mcp_servers", servers}, {"max_jobs", 4}})
+        f.write(QJsonDocument(QJsonObject{{"workers", workers}, {"mcp_servers", servers}, {"max_jobs", 4},
+                                          {"status_file", delegateStatusPath(chat)}})
                     .toJson(QJsonDocument::Indented));
     }
     return QJsonObject{{"name", "delegate"},
@@ -549,6 +572,8 @@ inline QString writeSessionConfig(const LaunchConfig &c, const QString &historyP
                     {"mcp_servers", servers}};
     if (!c.effort.isEmpty())
         cfg["effort"] = c.effort;
+    if (c.persistent && c.backend == LaunchConfig::Backend::Codex)
+        cfg["persistent"] = true;
     if (waitForServer)
         cfg["wait_for_server"] = true;
     if (!historyPath.isEmpty())

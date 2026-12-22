@@ -238,6 +238,11 @@ else bad "backend checks"; grep -E "FAILED|Error|error|did not answer" "$TMP/bac
 
 # ---- saved sessions ---------------------------------------------------------
 # ---- workers: python/mcp_delegate.py ------------------------------------------
+echo "== OpenAI Codex as a chat backend (fake codex) =="
+if "$PYTHON" "$TESTS/codex_checks.py" "$ROOT" "$TMP/codex" > "$TMP/codex_checks.log" 2>&1
+then ok "$(grep -c '^  ok' "$TMP/codex_checks.log") Codex checks (tools, usage and plan limits, resume, settings, stop, not signed in)"
+else bad "Codex checks"; grep FAILED "$TMP/codex_checks.log" | head -10; fi
+
 echo "== workers: the delegate MCP server =="
 mkdir -p "$TMP/delegate"
 if "$PYTHON" "$TESTS/delegate_checks.py" "$ROOT" "$TMP/delegate" > "$TMP/delegate_checks.log" 2>&1

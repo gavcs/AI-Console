@@ -84,6 +84,7 @@ private:
     void importServers();
     void applyServers(const QList<ServerConfig> &servers);
     void probeAll();
+    void showPersistent();               // the Persistent box: only for a Codex model that has it
     void probeProvider(const ProviderConfig &p);
     void showWorkerStatus();             // each worker row: is its model server up, and a Start button if not
     LaunchConfig workerConfig(const WorkerChoice &w) const;   // the settings that start that worker's server
@@ -117,6 +118,7 @@ private:
     QLabel       *m_providerStatus = nullptr;
     QPushButton  *m_serverButton   = nullptr;   // Start server / Server log (local servers only)
     EffortScale  *m_effort         = nullptr;   // how hard the model thinks (levels follow the provider's kind)
+    QCheckBox    *m_persistent     = nullptr;   // Codex's Persistent mode: off for every new session
     QHash<QString, bool>        m_up;           // provider id -> answered the last check
     QHash<QString, QStringList> m_served;       // provider id -> the models it reported
     QHash<QString, QString>     m_problem;      // provider id -> why it did not answer

@@ -253,6 +253,13 @@ void MainWindow::buildMenus() {
     m_sidebarAction = view->addAction("Hide Sidebar", this, [this] { setSidebarHidden(m_sidebar->isVisible()); });
     m_sidebarAction->setShortcut(QKeySequence(Qt::CTRL | Qt::META | Qt::Key_S));   // ⌃⌘S, as in macOS apps
     setSidebarHidden(QSettings().value("window/sidebarHidden").toBool());
+    // The chat's panel on the right: hidden and shown the same way.
+    QAction *panel = view->addAction(m_chat->panelVisible() ? "Hide Panel" : "Show Panel", this,
+                                     [this] { m_chat->setPanelVisible(!m_chat->panelVisible()); });
+    panel->setShortcut(QKeySequence(Qt::CTRL | Qt::META | Qt::Key_P));            // ⌃⌘P
+    panel->setToolTip("The chat's panel on the right: model, servers, workers, jobs and the model's work");
+    connect(m_chat, &ChatPage::panelVisibilityChanged, panel,
+            [panel](bool on) { panel->setText(on ? "Hide Panel" : "Show Panel"); });
 
     // Edit: the usual commands, for whichever text has the focus (a message in
     // the chat, the message box, a field). A text field takes these keys itself
@@ -537,7 +544,7 @@ void MainWindow::changeChatSettings(const LaunchConfig &config) {
 bool MainWindow::restartServerFor(const LaunchConfig &config) {
     const ProviderConfig provider = commands::providerFor(config);
     const auto it = m_servers.constFind(provider.id);
-    if (provider.isClaudeCode() || config.model.isEmpty() || it == m_servers.cend() || !it->page->isRunning() ||
+    if (provider.isCli() || config.model.isEmpty() || it == m_servers.cend() || !it->page->isRunning() ||
         config.model == it->model || !provider.startCommand.contains(QLatin1String("{model}")))
         return false;
     m_servers[provider.id].model = config.model;
@@ -585,12 +592,12 @@ void MainWindow::startChat(bool waitForServer) {
     const LaunchConfig &config = m_chatRecord.config;
     const QString messages   = history::messagesPath(m_chatRecord);
     const QString configPath = commands::writeSessionConfig(config, messages, waitForServer);
-    const bool claude = config.backend == LaunchConfig::Backend::ClaudeCode;
     m_chat->setProviderModels(m_launch->providerModels());
     m_chat->setWorkInline(m_chatRecord.workInline, false);   // this conversation's view, before it is drawn
-    m_chat->begin(config,
-                  claude ? commands::claudeChatCommand(configPath, config) : commands::agentChatCommand(configPath),
-                  commands::sessionEnvironment(configPath, config), messages);
+    const Command agent = config.backend == LaunchConfig::Backend::ClaudeCode ? commands::claudeChatCommand(configPath, config)
+                        : config.backend == LaunchConfig::Backend::Codex      ? commands::codexChatCommand(configPath, config)
+                                                                              : commands::agentChatCommand(configPath);
+    m_chat->begin(config, agent, commands::sessionEnvironment(configPath, config), messages);
     m_launch->setOpenConversation(true, m_chatRecord.title);
     showChat();
 }

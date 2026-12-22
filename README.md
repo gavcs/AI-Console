@@ -221,10 +221,12 @@ through an MCP tool rather than through Claude Code itself.
 Choose the **Claude Code** provider on the start page. The chat works the same way,
 but replies come from the `claude` CLI, so no model server is needed.
 [Install Claude Code](https://claude.com/claude-code) and log in once from a
-terminal (`claude`, then `/login`). **Claude model** lists the current models
-by name and number (Fable 5.2, Opus 5.5, Sonnet 5.5, Haiku 5.5), each pinned
-to exactly that model; any other model name or alias (`opus`, `sonnet`, …) can
-be typed, and left empty, Claude Code uses its default.
+terminal (`claude`, then `/login`). **Claude model** lists every version by
+name and number, newest first in each family: Fable 5.2, 5.1 and 5 (these need
+usage credits on a Claude plan), Opus 5.5, 5, 4.8, 4.7, 4.6 and 4.5 (deprecated,
+retiring January 22, 2027), Sonnet 5.5, 5 and 4.6, and Haiku 5.5 and 4.5. Each
+is pinned to exactly that model; any other model name or alias (`opus`,
+`sonnet`, …) can be typed, and left empty, Claude Code uses its default.
 
 - **Tools.** Claude gets the MCP servers in the session and nothing
   else: Claude Code's own tools (shell, file editing, web) are switched off,
@@ -243,6 +245,39 @@ be typed, and left empty, Claude Code uses its default.
 - `claude` is looked for on the `PATH`, in `~/.local/bin` and `~/.claude/local`,
   then inside the VS Code extension. Settings can point at another one.
 - Python scripts always use an API provider.
+
+## OpenAI Codex
+
+Codex is to the OpenAI API what Claude Code is to the Claude API: the `codex`
+CLI with your ChatGPT login, no API key. Install it (`npm install -g
+@openai/codex`), sign in once from a terminal (`codex login`), then add it under
+**Settings > Providers > Add > OpenAI Codex**. Its models are the ones Codex
+lists for your account, then the older ones it still runs but no longer lists
+(marked "older"); empty uses Codex's default. Effort is Codex's reasoning
+effort, low to ultra; a model without a level gets the nearest one below it.
+**Persistent (runs for hours)** is a box of its own, next to the effort, shown
+only for a model that has the mode (GPT-6.3-Astra): the model works on one task
+for hours, up to a day or two, iterating and testing without waiting for new
+prompts, and the reply stays open meanwhile (Stop ends it). It is off for every
+new session and kept only with the chat it was ticked in, so it is never turned
+on by sliding the effort too far.
+
+- **One run per message.** Each message is a `codex exec` run; the next one
+  continues the same Codex thread (`codex exec resume`), so Codex keeps the
+  whole conversation. The app saves it too, as for any chat, so it can be
+  carried on with another model.
+- **Tools.** The session's MCP servers, approved up front (nobody can answer an
+  approval from the chat window). Codex's own shell, ChatGPT apps, browser,
+  computer use and web search are switched off; it runs in a read-only sandbox,
+  in its own empty folder (`codex_workspace` in the app's data folder), and none
+  of your `~/.codex/config.toml` is read.
+- **Usage.** The panel's Usage section shows your ChatGPT plan's windows (how
+  much is used, when it resets) as Codex records them after each reply, and the
+  tokens each reply used.
+- **As a worker.** Codex can be a worker too (one `codex exec` per task, not
+  kept in Codex's history), with **Sub-agents** for Codex's own.
+- `codex` is looked for on the `PATH`, then in `/opt/homebrew/bin`,
+  `/usr/local/bin`, `~/.local/bin` and `~/.npm-global/bin`.
 
 ## MCP servers
 
@@ -372,20 +407,37 @@ theme's colours while it runs.
 - Text fields take the usual macOS keys, including ⌘⌫ / ⌘⌦ (delete to the
   start / end of the line) and ⌥↑ / ⌥↓ (by paragraph), and the **Edit** menu
   has Undo, Cut, Copy, Paste and Select All.
-- Under the input are the **model picker** and the **effort scale**. Both apply
-  from your next message on, in the same conversation; see below.
+### The chat's panel
+
+On the right of a chat is its panel (**Panel** at the top, **View > Hide
+Panel** or ⌃⌘P hides and shows it; the app remembers), with four tabs:
+
+- **Chat**: what the chat runs with. The **model** (any provider's) and the
+  **effort** apply from your next message on, in the same conversation; see
+  below. **Usage** shows how much of your limits is used: for Claude Code, the
+  Claude plan's 5-hour and 7-day windows (as Claude Code reports them after each
+  reply, so they appear after the first one); for an API provider such as
+  OpenAI, its requests and tokens left this minute (from the headers of its
+  last reply); and the tokens this chat has used since it was opened. Tick the
+  **MCP servers** it should have, add or remove **workers**
+  (and their Sub-agents), then **Apply**: the agent starts again with them and
+  carries on with the same conversation. **Undo** forgets the changes.
+- **Active**: the reply being written (its prompt, tool calls and time so far),
+  and the worker jobs running or waiting, with their times.
+- **History**: the model's work for each prompt (see below).
+- **Workers**: each worker, what it is suited to, and all of its jobs, newest
+  first; hover over a job for its answer or its error.
 
 ### The model's work, apart from its answers
 
 By default the transcript holds your prompts and the model's answers only. What
 the model did on the way (its reasoning, each tool call and result, and what it
-wrote between them) goes into the **Work** panel beside the transcript, one
-page per prompt:
+wrote between them) goes to the panel's **History** tab, one page per prompt:
 
 - Under each prompt that took work, one line says what it took
   ("⚙ 7 tool calls · reasoning · 2 min ›"); click it to open that prompt's page.
-- The panel opens by itself while a reply is being worked on, and follows it.
-  **Work** at the top shows or hides it, and the menu at its top picks a prompt.
+- While a reply is being worked on, the panel opens (unless you closed it) and
+  shows **Active**; the menu at the top of **History** picks a prompt.
 - **View** at the top chooses, for this conversation, between **Work beside the
   answers** and **Work in the transcript** (everything in one column, in the
   order it happened). The choice is kept with the conversation, and switching

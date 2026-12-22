@@ -12,6 +12,8 @@
 #include "Commands.h"
 #include "LaunchConfig.h"
 
+class QButtonGroup;
+class QCheckBox;
 class QComboBox;
 class QHBoxLayout;
 class QLabel;
@@ -34,24 +36,33 @@ class EffortScale;
 // model's answers are rendered as Markdown), a collapsible "Thinking" block
 // for the model's reasoning, and one line per tool call / result.
 //
+// On the right, beside the whole chat, is the chat's panel (Panel, at the top,
+// shows or hides it), with four tabs:
+//   Chat     what the chat runs with: the model (any provider's), the effort,
+//            its MCP servers and workers. A model or effort change applies
+//            from the next message; servers and workers are applied together
+//            (Apply), which starts the agent again on the same conversation.
+//   Active   the reply being written, and the worker jobs running or waiting
+//   History  the model's work for each prompt (see below)
+//   Workers  each worker and its jobs
+// Worker jobs come from the delegate server's status file (mcp_delegate.py).
+//
 // The model's work (its reasoning, tool calls and results, and what it wrote
 // between them) is kept apart from its answers by default: the transcript
 // shows each prompt, one line for the work done on it ("⚙ 7 steps · 2 min",
-// a button), and the answer; the work itself is in the Work panel beside it,
-// one page per prompt, which opens while a reply is being worked on and on a
-// click on that line. The View menu puts the work back in the transcript
-// instead, for this conversation (workViewChanged; the owner keeps it with the
-// conversation and calls setWorkInline when it is opened again).
+// a button), and the answer; the work itself is on the History tab, one page
+// per prompt, which a click on that line opens. The View menu puts the work
+// back in the transcript instead, for this conversation (workViewChanged; the
+// owner keeps it with the conversation and calls setWorkInline when it is
+// opened again).
 //
 // The input takes several lines (Shift+Enter for a new line, Enter sends).
 // While a reply is being written the Send button is a Stop button; Esc does
 // the same.
 //
-// Under the input are the model picker and the effort scale. Changing either
-// applies from the next message on, in the same conversation. The page only
-// asks for the change (settingsChangeRequested); its owner answers with
-// applySettings() when the running agent can take it (same backend), or with
-// begin() when another backend has to be started.
+// Every change is only asked for (settingsChangeRequested); the owner answers
+// with applySettings() when the running agent can take it (same backend, tools
+// and workers), or with begin() when another one has to be started.
 class ChatPage : public QWidget {
     Q_OBJECT
 public:
@@ -86,6 +97,10 @@ public:
     void setWorkInline(bool inlineWork, bool redraw = true);
     bool workInline() const { return m_workInline; }
 
+    // The panel on the right (the app remembers whether it is shown).
+    void setPanelVisible(bool visible);
+    bool panelVisible() const;
+
 signals:
     void backRequested();
     // The user picked another model or effort level; `config` is the session's with that change.
@@ -94,6 +109,7 @@ signals:
     void userMessageSent(const QString &text);   // the user sent a message (text may be empty: attachments only)
     void turnFinished();                         // the reply to it is complete
     void workViewChanged(bool inlineWork);       // the user chose where this conversation's work is shown
+    void panelVisibilityChanged(bool visible);
 
 private:
     void submit();
@@ -123,7 +139,18 @@ private:
     void finishTurn();
     void moveTextsToWork();                   // what was written before a tool call is work, not the answer
     void updateChip(int turn);
-    void showWork(int turn);                  // open the Work panel on that prompt's page
+    void showWork(int turn);                  // open the History tab on that prompt's page
+
+    // the panel
+    enum PanelTab { ChatTab, ActiveTab, HistoryTab, WorkersTab };
+    void showPanel(PanelTab tab);
+    void buildResources();                    // the Chat tab's MCP servers and workers, from m_config
+    void resourcesChanged();                  // a box was ticked: enable Apply
+    LaunchConfig chosenResources() const;     // m_config with the servers and workers ticked
+    void refreshJobs();                       // read the delegate's status file; redraw Active and Workers
+    void drawActive();
+    void drawWorkers();
+    void drawUsage();                         // the Chat tab's Usage section
     void addToolCall(const QString &name, const QJsonValue &arguments);   // "⚙ Bash  make test"
     void addToolResult(const QJsonValue &content);                       // its first lines; Show all for the rest
     void appendAnswer(const QString &text);
@@ -154,6 +181,7 @@ private:
     QPushButton    *m_attach = nullptr;       // "Attach…" button
     QComboBox      *m_modelBox = nullptr;     // who answers; itemData: {"local" | "claude", model id}
     EffortScale    *m_effort   = nullptr;
+    QCheckBox      *m_persistent = nullptr;   // Codex's Persistent mode, for this chat
     QWidget        *m_attachStrip  = nullptr; // row of chips for files queued for the next message
     QHBoxLayout    *m_attachLayout = nullptr;
     QStringList     m_pendingPaths;           // files queued for the next message (for display)
@@ -185,9 +213,27 @@ private:
     bool            m_workInline   = false;
     bool            m_workWanted   = true;    // open the panel when work starts (until the user closes it)
     QString         m_messagesPath;           // to draw the conversation again in the other view
-    QWidget        *m_workPanel    = nullptr;
+    QWidget        *m_workPanel    = nullptr; // the History tab
     QComboBox      *m_workPicker   = nullptr; // which prompt's work is shown
     QStackedWidget *m_workPages    = nullptr;
-    QToolButton    *m_workToggle   = nullptr; // header: show / hide the panel
+    QToolButton    *m_workToggle   = nullptr; // header: show / hide the panel ("Panel")
+    QWidget        *m_sidePanel    = nullptr;
+    QStackedWidget *m_panelPages   = nullptr;
+    QButtonGroup   *m_panelTabs    = nullptr;
+    QVBoxLayout    *m_toolRows     = nullptr; // Chat tab: one box per MCP server
+    QVBoxLayout    *m_workerRows   = nullptr; // Chat tab: one row per worker
+    QToolButton    *m_addWorker    = nullptr;
+    QPushButton    *m_applyResources = nullptr;
+    QLabel         *m_resourcesNote = nullptr;
+    QList<WorkerChoice> m_chosenWorkers;      // the Chat tab's workers, until applied
+    QVBoxLayout    *m_activeList   = nullptr; // Active tab
+    QVBoxLayout    *m_workersList  = nullptr; // Workers tab
+    QTimer          m_jobsTimer;              // reads the status file while the agent runs
+    QByteArray      m_jobsSeen;               // its last content
+    QJsonObject     m_jobs;                   // ...as JSON
+    QVBoxLayout    *m_usageRows    = nullptr; // Chat tab: limits and tokens
+    QHash<QString, QJsonObject> m_apiLimits;  // provider id -> its last rate-limit headers
+    QHash<QString, qint64>      m_apiLimitsAt;
+    qint64          m_tokensIn = 0, m_tokensOut = 0;   // this chat, since it was opened
     QToolButton    *m_viewButton   = nullptr; // header: View menu (work beside / in the transcript)
 };

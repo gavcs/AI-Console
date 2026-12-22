@@ -117,6 +117,10 @@ ProvidersPanel::ProvidersPanel(const QList<ProviderConfig> &providers, QWidget *
                                             [](const ProviderConfig &p) { return p.isClaudeCode(); });
         QAction *claude = menu->addAction("Claude Code", this, &ProvidersPanel::addClaudeCode);
         claude->setEnabled(!haveClaude);
+        const bool haveCodex = std::any_of(m_providers.cbegin(), m_providers.cend(),
+                                           [](const ProviderConfig &p) { return p.isCodex(); });
+        QAction *codexAction = menu->addAction("OpenAI Codex (your ChatGPT login)", this, &ProvidersPanel::addCodex);
+        codexAction->setEnabled(!haveCodex);
         menu->addSeparator();
         for (const ProviderPreset &pre : settings::presets())
             menu->addAction(pre.name, this, [this, id = pre.id] { addFromPreset(id); });
@@ -236,6 +240,14 @@ void ProvidersPanel::addClaudeCode() {
     m_list->setCurrentRow(0);
 }
 
+void ProvidersPanel::addCodex() {
+    store();
+    m_providers.append(settings::codexProvider());
+    m_current = -1;
+    refreshList();
+    m_list->setCurrentRow(int(m_providers.size()) - 1);
+}
+
 void ProvidersPanel::addFromPreset(const QString &presetId) {
     store();
     const QString id = settings::freeId(settings::preset(presetId).cloud() || presetId == QLatin1String("other")
@@ -259,7 +271,7 @@ void ProvidersPanel::showSelected() {
     m_editor->setEnabled(any);
     m_remove->setEnabled(any);
     const ProviderConfig p = any ? m_providers[m_current] : ProviderConfig{};
-    const bool claude = any && p.isClaudeCode();
+    const bool claude = any && p.isCli();       // Claude Code or Codex: nothing to fill in but a name
     const ProviderPreset &pre = settings::preset(p.preset);
     m_name->setText(p.name);
     m_baseUrl->setText(p.baseUrl);
@@ -268,11 +280,15 @@ void ProvidersPanel::showSelected() {
     m_start->setCursorPosition(0);
     m_stop->setText(p.stopCommand);
     m_models->setPlainText(p.models.join('\n'));
-    m_about->setText(!any    ? QStringLiteral("No providers. Add one: Claude Code, or an API.")
-                     : claude ? QStringLiteral("The claude command, with your Claude Code login (no API key). Its "
-                                               "models are listed by name on the start page; where the command is "
-                                               "can be set under Programs and folders.")
-                              : pre.note);
+    m_about->setText(!any          ? QStringLiteral("No providers. Add one: Claude Code, OpenAI Codex, or an API.")
+                     : p.isCodex() ? QStringLiteral("The codex command (npm install -g @openai/codex), with your ChatGPT "
+                                                    "login (codex login; no API key). Its models are the ones Codex "
+                                                    "lists for your account. It runs with the chat's MCP servers only, "
+                                                    "in a read-only sandbox.")
+                     : claude      ? QStringLiteral("The claude command, with your Claude Code login (no API key). Its "
+                                                    "models are listed by name on the start page; where the command is "
+                                                    "can be set under Programs and folders.")
+                                   : pre.note);
     m_keyLink->setText(pre.cloud() ? QStringLiteral("Get a key at <a href='%1'>%2</a>. It is kept in settings.json, "
                                                     "readable by you only.")
                                          .arg(pre.keyUrl, QUrl(pre.keyUrl).host())
@@ -292,7 +308,7 @@ void ProvidersPanel::store() {
         return;
     ProviderConfig &p = m_providers[m_current];
     p.name = m_name->text().trimmed();
-    if (p.isClaudeCode())
+    if (p.isCli())
         return;
     p.baseUrl      = m_baseUrl->text().trimmed();
     p.apiKey       = m_apiKey->text().trimmed();
@@ -341,7 +357,7 @@ bool ProvidersPanel::validate(QString *why) const {
             *why = "Every provider needs a name.";
             return false;
         }
-        if (p.isClaudeCode())
+        if (p.isCli())
             continue;
         const QUrl url(p.baseUrl);
         if (!url.isValid() || url.host().isEmpty() || (url.scheme() != "http" && url.scheme() != "https")) {

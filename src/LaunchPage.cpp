@@ -83,8 +83,16 @@ LaunchPage::LaunchPage(QWidget *parent)
     providerRow->addWidget(m_serverButton);
 
     m_effort = new EffortScale(false);
+    // Persistent mode (Codex, on a model that has it): a box of its own, off for
+    // every new session, so that a run of hours is never started by accident.
+    m_persistent = new QCheckBox("Persistent (runs for hours)");
+    m_persistent->setObjectName("persistent");
+    m_persistent->setToolTip("Persistent mode: Codex works on this one task for hours (up to a day or two), iterating and testing without waiting for you, and it keeps using your ChatGPT plan meanwhile. Stop ends it. Only GPT-6.3-Astra has it; it is never turned on by itself.");
+    m_persistent->hide();
+    connect(m_model, &QComboBox::currentTextChanged, this, [this] { showPersistent(); });
     auto *effortRow = new QHBoxLayout;
     effortRow->addWidget(m_effort);
+    effortRow->addWidget(m_persistent);
     effortRow->addStretch(1);
 
     auto *form = new QFormLayout;
@@ -97,9 +105,13 @@ LaunchPage::LaunchPage(QWidget *parent)
     m_provider->setCurrentIndex(qMax(0, saved));
     providerChanged();
     connect(m_provider, &QComboBox::currentIndexChanged, this, &LaunchPage::providerChanged);
-    m_effort->setLevel(effort::clamp(settings.value("effort").toString(),
-                                     currentProvider().isClaudeCode() ? LaunchConfig::Backend::ClaudeCode
-                                                                      : LaunchConfig::Backend::LocalModel));
+    {
+        const ProviderConfig p = currentProvider();
+        m_effort->setLevel(effort::clamp(settings.value("effort").toString(),
+                                         p.isClaudeCode() ? LaunchConfig::Backend::ClaudeCode
+                                         : p.isCodex()    ? LaunchConfig::Backend::Codex
+                                                          : LaunchConfig::Backend::LocalModel));
+    }
 
     // ---- workers ------------------------------------------------------------
     // Other models the session's model may hand tasks to (python/mcp_delegate.py).
@@ -208,8 +220,10 @@ LaunchPage::LaunchPage(QWidget *parent)
     m_start->setObjectName("primary");
     connect(m_start, &QPushButton::clicked, this, [this] {
         const LaunchConfig c = config();
-        if (confirmStart(c))
+        if (confirmStart(c)) {
+            m_persistent->setChecked(false);   // the next session asks for it again
             emit startRequested(c);
+        }
     });
     // Only while a chat is open: carry on with it, using whatever is selected above.
     m_continue = new QPushButton("Continue chat");
@@ -305,11 +319,23 @@ void LaunchPage::providerChanged() {
     m_model->clear();
     if (p.isClaudeCode()) {
         m_model->addItem(QString(), QString());   // empty = Claude Code's own default
-        for (const ClaudeModel &m : claude::models())
+        for (const ClaudeModel &m : claude::models()) {
             m_model->addItem(QString::fromLatin1(m.name), QString::fromLatin1(m.id));
+            if (m.note)
+                m_model->setItemData(m_model->count() - 1, QString::fromLatin1(m.note), Qt::ToolTipRole);
+        }
         m_model->lineEdit()->setPlaceholderText("Claude Code's default");
         m_model->setToolTip("Which Claude answers. Pick one by name, type any other model name or alias, "
                             "or leave it empty for Claude Code's own default.");
+    } else if (p.isCodex()) {
+        m_model->addItem(QString(), QString());   // empty = Codex's own default
+        for (const codex::Model &m : codex::models()) {
+            m_model->addItem(m.older ? m.name + QStringLiteral(" (older)") : m.name, m.id);
+            m_model->setItemData(m_model->count() - 1, m.description, Qt::ToolTipRole);
+        }
+        m_model->lineEdit()->setPlaceholderText("Codex's default");
+        m_model->setToolTip("Which model Codex uses: the ones it lists for your ChatGPT account, any other model "
+                            "id typed in, or empty for Codex's own default.");
     } else {
         QStringList ids = p.models;
         for (const QString &id : m_served.value(p.id))
@@ -321,13 +347,16 @@ void LaunchPage::providerChanged() {
         m_model->setToolTip(QStringLiteral("A model %1 serves. Any other model id can be typed.").arg(p.name));
     }
     const QString remembered = settings.value("model/" + p.id).toString();
-    if (!remembered.isEmpty() || p.isClaudeCode())
+    if (!remembered.isEmpty() || p.isCli())
         showModel(remembered);
     else if (m_model->count())
         m_model->setCurrentIndex(0);
     if (m_effort)
-        m_effort->setBackend(p.isClaudeCode() ? LaunchConfig::Backend::ClaudeCode : LaunchConfig::Backend::LocalModel);
+        m_effort->setBackend(p.isClaudeCode() ? LaunchConfig::Backend::ClaudeCode
+                             : p.isCodex()    ? LaunchConfig::Backend::Codex
+                                              : LaunchConfig::Backend::LocalModel);
     showProviderStatus();
+    showPersistent();
     if (!m_start)                         // still being built: the constructor does the rest
         return;
     updateSetupNote();
@@ -368,9 +397,9 @@ void LaunchPage::settingsChanged() {
 
 // ---- workers ---------------------------------------------------------------------------
 
-// Who can be a worker: any API provider, and Claude Code.
-static bool canWork(const ProviderConfig &p) {
-    return p.isApi() || p.isClaudeCode();
+// Who can be a worker: any provider (an API's models, Claude Code's, Codex's).
+static bool canWork(const ProviderConfig &) {
+    return true;
 }
 
 // The models a worker of `p` can be: (shown name, model id).
@@ -379,6 +408,9 @@ static QList<QPair<QString, QString>> workerModels(const ProviderConfig &p, cons
     if (p.isClaudeCode()) {
         for (const ClaudeModel &m : claude::models())
             list.append({QString::fromLatin1(m.name), QString::fromLatin1(m.id)});
+    } else if (p.isCodex()) {
+        for (const codex::Model &m : codex::models())
+            list.append({m.older ? m.name + QStringLiteral(" (older)") : m.name, m.id});
     } else {
         for (const QString &id : apiModels)
             list.append({id, id});
@@ -508,7 +540,7 @@ QList<WorkerChoice> LaunchPage::workerChoices() const {
     for (const WorkerRow &r : m_workerRows) {
         const ProviderConfig *p = settings::findProvider(r.provider->currentData().toString());
         const WorkerChoice w{r.provider->currentData().toString(), chosenModel(r.model),
-                             p && p->isClaudeCode() && r.subagents->isChecked()};
+                             p && p->isCli() && r.subagents->isChecked()};
         if (!w.provider.isEmpty() && !w.model.isEmpty() && !list.contains(w))
             list.append(w);
     }
@@ -868,16 +900,28 @@ void LaunchPage::applyServers(const QList<ServerConfig> &servers) {
     probeAll();
 }
 
+void LaunchPage::showPersistent() {
+    if (!m_persistent)
+        return;
+    const bool can = currentProvider().isCodex() && codex::hasPersistent(modelId());
+    m_persistent->setVisible(can);
+    if (!can)
+        m_persistent->setChecked(false);
+}
+
 LaunchConfig LaunchPage::config() const {
     LaunchConfig c;
     const ProviderConfig p = currentProvider();
     c.provider = p.id;
-    c.backend  = p.isClaudeCode() ? LaunchConfig::Backend::ClaudeCode : LaunchConfig::Backend::LocalModel;
+    c.backend  = p.isClaudeCode() ? LaunchConfig::Backend::ClaudeCode
+               : p.isCodex()      ? LaunchConfig::Backend::Codex
+                                  : LaunchConfig::Backend::LocalModel;
     if (p.isClaudeCode())
         c.claudeModel = modelId();
     else
         c.model = modelId();
     c.effort  = effort::clamp(m_effort->level(), c.backend);
+    c.persistent = c.backend == LaunchConfig::Backend::Codex && !m_persistent->isHidden() && m_persistent->isChecked();
     c.workers = workerChoices();
     c.mode  = m_scriptMode->isChecked() ? LaunchConfig::PromptMode::Script : LaunchConfig::PromptMode::Chat;
     for (auto it = m_tools.cbegin(); it != m_tools.cend(); ++it)
@@ -974,10 +1018,10 @@ void LaunchPage::setOpenConversation(bool open, const QString &title) {
 }
 
 bool LaunchPage::validate(const LaunchConfig &c, QString *why) const {
-    const bool claude = c.backend == LaunchConfig::Backend::ClaudeCode;
-    if (claude && c.mode == LaunchConfig::PromptMode::Script) {
+    const bool cli = c.backend != LaunchConfig::Backend::LocalModel;
+    if (cli && c.mode == LaunchConfig::PromptMode::Script) {
         *why = "Scripts run against an API provider (a local server, OpenAI, …). Pick one of those to run a "
-               "script, or \"Chat\" to talk to Claude Code.";
+               "script, or \"Chat\" to talk to Claude Code or Codex.";
         return false;
     }
     for (const WorkerChoice &w : c.workers)
@@ -986,11 +1030,16 @@ bool LaunchPage::validate(const LaunchConfig &c, QString *why) const {
                    "Settings.";
             return false;
         }
-    if (claude && commands::findClaude().isEmpty()) {
+    if (c.backend == LaunchConfig::Backend::ClaudeCode && commands::findClaude().isEmpty()) {
         *why = "The claude command was not found. Install Claude Code, or choose it in Settings.";
         return false;
     }
-    if (!claude && c.model.isEmpty()) { *why = "Pick or type a model."; return false; }
+    if (c.backend == LaunchConfig::Backend::Codex && commands::findCodex().isEmpty()) {
+        *why = "The codex command was not found. Install it (npm install -g @openai/codex) and sign in with "
+               "codex login.";
+        return false;
+    }
+    if (!cli && c.model.isEmpty()) { *why = "Pick or type a model."; return false; }
     if (c.mode == LaunchConfig::PromptMode::Script) {
         if (c.scriptSource == LaunchConfig::ScriptSource::ExistingFile && !QFile::exists(c.scriptPath)) {
             *why = c.scriptPath.isEmpty() ? "Choose the script to run." : "Script not found:\n" + c.scriptPath;
@@ -1167,7 +1216,7 @@ void LaunchPage::showWorkerStatus() {
     for (int row = 0; row < m_workerRows.size(); ++row) {
         const WorkerRow &r = m_workerRows[row];
         const ProviderConfig *p = settings::findProvider(r.provider->currentData().toString());
-        r.subagents->setVisible(p && p->isClaudeCode());   // only Claude Code has sub-agents of its own
+        r.subagents->setVisible(p && p->isCli());   // Claude Code and Codex have sub-agents of their own
         if (!p) {
             r.status->clear();
             r.server->hide();
@@ -1181,6 +1230,16 @@ void LaunchPage::showWorkerStatus() {
         if (twice) {
             r.status->setText(QStringLiteral("%1 already a worker").arg(kRedDot));
             r.status->setToolTip(QStringLiteral("Another row has this model: it counts once."));
+            r.server->hide();
+            continue;
+        }
+        if (p->isCodex()) {
+            const QString path = commands::findCodex();
+            r.status->setText(path.isEmpty() ? QStringLiteral("%1 codex not found").arg(kRedDot)
+                                             : QStringLiteral("%1 on your ChatGPT login").arg(kGreenDot));
+            r.status->setToolTip(path.isEmpty() ? QStringLiteral("Install it: npm install -g @openai/codex, then codex login.")
+                                                : QStringLiteral("Runs as OpenAI Codex (%1), on your ChatGPT login, with "
+                                                                 "the session's MCP servers.").arg(path));
             r.server->hide();
             continue;
         }
@@ -1231,6 +1290,15 @@ void LaunchPage::showProviderStatus() {
         m_providerStatus->setText(path.isEmpty() ? QStringLiteral("%1 claude command not found").arg(kRedDot)
                                                  : QStringLiteral("%1 claude command found").arg(kGreenDot));
         m_providerStatus->setToolTip(path);   // the path can be long (e.g. inside a VS Code extension)
+        m_serverButton->hide();
+        return;
+    }
+    if (p.isCodex()) {
+        const QString path = commands::findCodex();
+        m_providerStatus->setText(path.isEmpty() ? QStringLiteral("%1 codex command not found").arg(kRedDot)
+                                                 : QStringLiteral("%1 codex command found").arg(kGreenDot));
+        m_providerStatus->setToolTip(path.isEmpty() ? QStringLiteral("npm install -g @openai/codex, then codex login")
+                                                    : path);
         m_serverButton->hide();
         return;
     }

@@ -36,6 +36,7 @@ public:
     bool validate(QString *why) const;    // every provider usable as entered
 
     void addClaudeCode();
+    void addCodex();
     void addFromPreset(const QString &presetId);
     void select(const QString &id);
 

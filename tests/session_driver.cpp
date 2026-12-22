@@ -44,7 +44,9 @@
 #include <QPushButton>
 #include <QRadioButton>
 #include <QCheckBox>
+#include <QDateTime>
 #include <QDir>
+#include <QFile>
 #include <QMenu>
 #include <QToolButton>
 #include <QJsonArray>
@@ -365,6 +367,49 @@ static QJsonObject readJson(const QString &path) {
     return f.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(f.readAll()).object() : QJsonObject();
 }
 
+// ---- Codex's Persistent mode: a box of its own, off unless ticked --------------
+
+static void checkPersistent() {
+    fprintf(stderr, "codex persistent mode\n");
+    const AppSettings saved = settings::current();
+    const QByteArray home = qgetenv("CODEX_HOME");
+    const QString dir = QDir::tempPath() + QStringLiteral("/ai-console-test-codex-home");
+    QDir().mkpath(dir);
+    QFile cache(dir + "/models_cache.json");
+    cache.open(QIODevice::WriteOnly | QIODevice::Truncate);
+    cache.write(R"({"models": [
+        {"slug": "gpt-6.3-astra", "display_name": "GPT-6.3-Astra", "visibility": "list",
+         "supported_reasoning_levels": [{"effort": "max"}, {"effort": "ultra"}, {"effort": "persistent"}]},
+        {"slug": "gpt-6-luna", "display_name": "GPT-6-Luna", "visibility": "list",
+         "supported_reasoning_levels": [{"effort": "max"}]}]})");
+    cache.close();
+    qputenv("CODEX_HOME", dir.toUtf8());
+    settings::current().providers.append(settings::codexProvider());
+    {
+        LaunchPage page;
+        page.show();
+        pickProvider(&page, "codex");
+        auto *model = page.findChild<QComboBox *>("modelPicker");
+        auto *box = page.findChild<QCheckBox *>("persistent");
+        model->setCurrentIndex(model->findData("gpt-6.3-astra"));
+        check(box && box->isVisibleTo(&page) && !box->isChecked() && !page.config().persistent,
+              "a Codex model with Persistent mode shows its box, unticked");
+        check(!effort::levels(LaunchConfig::Backend::Codex).contains("persistent"),
+              "Persistent is not a level on the effort scale");
+        box->setChecked(true);
+        check(page.config().persistent && page.config().summary().contains("persistent"),
+              "ticked, the session asks for Persistent mode");
+        model->setCurrentIndex(model->findData("gpt-6-luna"));
+        check(!box->isVisibleTo(&page) && !box->isChecked() && !page.config().persistent,
+              "a model without it hides the box, and untick it");
+    }
+    if (home.isEmpty())
+        qunsetenv("CODEX_HOME");
+    else
+        qputenv("CODEX_HOME", home);
+    settings::current() = saved;
+}
+
 static void checkSettings() {
     fprintf(stderr, "settings\n");
     const AppSettings saved = settings::current();
@@ -592,6 +637,7 @@ int main(int argc, char **argv) {
         QSettings().remove(key);                  // "model" is also a group: model/<provider>
 
     checkSettings();
+    checkPersistent();
     checkShutdown();
 
     QString chatId;
@@ -624,6 +670,17 @@ int main(int argc, char **argv) {
         startButton(launch)->click();
         check(pages->currentWidget() == chat, "chat page shown");
         check(say(chat, "first question"), "first turn answered");
+        auto usageText = [&] {
+            QStringList t;
+            for (QWidget *row : chat->findChildren<QWidget *>("usageRow"))
+                for (QLabel *l : row->findChildren<QLabel *>())
+                    t << l->text();
+            return t.join(" | ");
+        };
+        check(usageText().contains("Requests") && usageText().contains("499 of 500 left") &&
+                  usageText().contains("29,000 of 30,000 left") && usageText().contains("127") == false &&
+                  usageText().contains("120 tokens in"),
+              "the Chat tab shows the API's rate limits and this chat's tokens");
         check(list->count() == 1 && list->item(0)->text().startsWith("first question"), "chat listed under its first message");
         chatId = list->count() ? list->item(0)->data(Qt::UserRole).toString() : QString();
         shot(window, "2-chat-local");
@@ -643,6 +700,9 @@ int main(int argc, char **argv) {
         check(speakers(chat) == 2, "earlier turn shown again after the restart");
         check(say(chat, "second question"), "second turn answered by Claude Code");
         check(byText<QToolButton>(chat, "Thought for") != nullptr, "Claude's reasoning shown as a Thinking block");
+        check(usageText().contains("5-hour window") && usageText().contains("16% used") &&
+                  usageText().contains("7-day window") && usageText().contains("21% used"),
+              "the Chat tab shows how much of the Claude plan's 5-hour and 7-day windows is used");
         check(notes(chat, "⚙ demo · lookup  q x") == 1 && notes(chat, "↳ found x") == 1,
               "Claude's tool call shown by its server and tool, then its answer");
 
@@ -670,7 +730,11 @@ int main(int argc, char **argv) {
         check(chip && chip->text().contains("1 tool call") && chip->text().contains("reasoning") &&
                   !chip->text().contains("working"),
               "the transcript has one line for the work done on the prompt");
-        check(chat->findChild<QWidget *>("workPanel")->isVisibleTo(chat), "the Work panel opened while Claude worked");
+        auto *panelPages = chat->findChild<QWidget *>("sidePanel")->findChild<QStackedWidget *>();
+        check(chat->findChild<QWidget *>("sidePanel")->isVisibleTo(chat) && panelPages->currentIndex() == 1,
+              "while Claude worked the panel showed what was going on (Active)");
+        chip->click();
+        check(chat->findChild<QWidget *>("workPanel")->isVisibleTo(chat), "the line for the work opens it (History)");
         shot(window, "4a-work-beside");
         auto viewAction = [&](const char *name) {
             for (QAction *a : chat->findChild<QToolButton *>("chatView")->menu()->actions())
@@ -687,6 +751,88 @@ int main(int argc, char **argv) {
         waitFor([] { return false; }, 100);
         check(inTranscript(call) == 0 && inPanel(call) == 1 && !history::list().first().workInline,
               "...and View > Work beside the answers moves it out again");
+
+        // The Chat tab: the chat's MCP servers and workers, applied together.
+        QToolButton *chatTab = nullptr;
+        for (QToolButton *b : chat->findChildren<QToolButton *>("panelTab"))
+            if (b->text() == "Chat")
+                chatTab = b;
+        chatTab->click();
+        auto *apply = byText<QPushButton>(chat->findChild<QWidget *>("sidePanel"), "Apply");
+        const QList<QCheckBox *> toolBoxes = chat->findChildren<QCheckBox *>("chatTool");
+        check(int(toolBoxes.size()) == int(commands::allTools().size()) &&
+                  chat->findChild<QComboBox *>("chatModel")->isVisibleTo(chat) && apply && !apply->isEnabled(),
+              "the Chat tab has the model, a box for each MCP server, and nothing to apply yet");
+        if (!toolBoxes.isEmpty()) {
+            toolBoxes.first()->toggle();
+            check(apply->isEnabled(), "ticking a server makes the change ready to apply");
+            byText<QPushButton>(chat->findChild<QWidget *>("sidePanel"), "Undo")->click();
+            check(!apply->isEnabled(), "Undo takes it back");
+        }
+        QToolButton *addWorker = chat->findChild<QToolButton *>("addWorker");
+        addWorker->menu()->aboutToShow();
+        QAction *haiku = nullptr;
+        for (QAction *a : addWorker->menu()->actions())
+            if (a->text() == "Claude Haiku 5.5")
+                haiku = a;
+        if (haiku)
+            haiku->trigger();
+        check(haiku && apply->isEnabled() && chat->findChildren<QWidget *>("chatWorker").size() >= 1,
+              "a worker can be added from the Chat tab (Claude Haiku), ready to apply");
+        shot(window, "4c-chat-tab");
+        byText<QPushButton>(chat->findChild<QWidget *>("sidePanel"), "Undo")->click();
+        check(!apply->isEnabled(), "...and Undo takes that back too");
+
+        // Active and Workers draw what the delegate server's status file says.
+        {
+            const double now = QDateTime::currentMSecsSinceEpoch() / 1000.0;
+            QFile f(commands::delegateStatusPath(true));
+            f.open(QIODevice::WriteOnly | QIODevice::Truncate);
+            f.write(QJsonDocument(QJsonObject{
+                {"max_jobs", 4},
+                {"workers", QJsonArray{QJsonObject{{"name", "qwen"}, {"label", "vllm-mlx · Qwen3.5-9B"},
+                                                   {"hint", "a small model (9B) on this Mac"}},
+                                       QJsonObject{{"name", "claude-opus-5-5"}, {"label", "Claude Code · Opus 5.5"}}}},
+                {"jobs", QJsonArray{
+                    QJsonObject{{"id", 1}, {"worker", "qwen"}, {"state", "done"}, {"task", "Capital of Australia?"},
+                                {"effort", "off"}, {"created_at", now - 30}, {"started_at", now - 30},
+                                {"finished_at", now - 27}, {"answer", "Canberra"}},
+                    QJsonObject{{"id", 2}, {"worker", "claude-opus-5-5"}, {"state", "running"},
+                                {"task", "Design a rate limiter"}, {"created_at", now - 20}, {"started_at", now - 20},
+                                {"tool_calls", 2}},
+                    QJsonObject{{"id", 3}, {"worker", "qwen"}, {"state", "queued"}, {"task", "Write a haiku"},
+                                {"created_at", now - 5}}}}}).toJson());
+        }
+        QToolButton *workersTab = nullptr, *activeTab = nullptr;
+        for (QToolButton *b : chat->findChildren<QToolButton *>("panelTab")) {
+            if (b->text() == "Workers")
+                workersTab = b;
+            if (b->text() == "Active")
+                activeTab = b;
+        }
+        workersTab->click();
+        waitFor([] { return false; }, 300);
+        auto cards = [&] {
+            QStringList texts;
+            for (QLabel *l : chat->findChildren<QLabel *>("jobCard"))
+                if (l->isVisibleTo(chat))
+                    texts << l->text();
+            return texts;
+        };
+        QStringList shownCards = cards();
+        check(shownCards.size() == 3 && shownCards.join(" ").contains("Canberra") == false &&
+                  shownCards.join(" ").contains("done in 3 s") && shownCards.join(" ").contains("running 2"),
+              "Workers lists each worker's jobs, with their state and times");
+        shot(window, "4d-workers-tab");
+        activeTab->click();
+        waitFor([] { return false; }, 300);
+        shownCards = cards();
+        check(shownCards.size() == 2 && shownCards.join(" ").contains("job 2") && shownCards.join(" ").contains("job 3") &&
+                  !shownCards.join(" ").contains("job 1"),
+              "Active lists the jobs running or waiting");
+        shot(window, "4e-active-tab");
+        QFile::remove(commands::delegateStatusPath(true));
+        chatTab->click();
         check(list->count() == 1, "still one saved chat");
         shot(window, "4-chat-claude");
 

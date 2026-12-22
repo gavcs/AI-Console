@@ -41,11 +41,11 @@ struct ProviderPreset {
 };
 
 // One provider the user has set up. Claude Code is the `claude` CLI with its
-// own login; every other provider is an OpenAI-compatible chat API, answered
-// through python/agent.py.
+// own login, OpenAI Codex the `codex` CLI with the user's ChatGPT login; every
+// other provider is an OpenAI-compatible chat API, answered through python/agent.py.
 struct ProviderConfig {
     QString     id;             // unique and stable: "claude-code", "openai", "local", ...
-    QString     kind;           // "claude-code" or "api"
+    QString     kind;           // "claude-code", "codex" or "api"
     QString     preset;         // the ProviderPreset it was made from (api only)
     QString     name;           // shown in the app
     QString     baseUrl;
@@ -54,7 +54,9 @@ struct ProviderConfig {
     QString     stopCommand;
     QStringList models;         // offered for this provider (anything else can be typed)
     bool isClaudeCode() const { return kind == QLatin1String("claude-code"); }
-    bool isApi() const { return !isClaudeCode(); }
+    bool isCodex() const { return kind == QLatin1String("codex"); }
+    bool isCli() const { return isClaudeCode() || isCodex(); }   // a program with its own login, not an API
+    bool isApi() const { return !isCli(); }
 };
 
 struct AppSettings {
@@ -126,6 +128,14 @@ inline ProviderConfig claudeCodeProvider() {
     return p;
 }
 
+inline ProviderConfig codexProvider() {
+    ProviderConfig p;
+    p.id   = QStringLiteral("codex");
+    p.kind = QStringLiteral("codex");
+    p.name = QStringLiteral("OpenAI Codex");
+    return p;
+}
+
 // A provider filled in from a preset, with the given id.
 inline ProviderConfig fromPreset(const QString &presetId, const QString &id) {
     const ProviderPreset &pre = preset(presetId);
@@ -182,8 +192,8 @@ inline QJsonObject toJson(const ProviderConfig &p) {
 inline ProviderConfig providerFromJson(const QJsonObject &o) {
     ProviderConfig p;
     p.id           = o["id"].toString().trimmed();
-    p.kind         = o["kind"].toString() == QLatin1String("claude-code") ? QStringLiteral("claude-code")
-                                                                         : QStringLiteral("api");
+    const QString kind = o["kind"].toString();
+    p.kind         = kind == QLatin1String("claude-code") || kind == QLatin1String("codex") ? kind : QStringLiteral("api");
     p.preset       = o["preset"].toString();
     p.name         = o["name"].toString().trimmed();
     p.baseUrl      = o["baseUrl"].toString().trimmed();
@@ -194,7 +204,7 @@ inline ProviderConfig providerFromJson(const QJsonObject &o) {
         if (!v.toString().trimmed().isEmpty())
             p.models << v.toString().trimmed();
     if (p.name.isEmpty())
-        p.name = p.isClaudeCode() ? QStringLiteral("Claude Code") : p.id;
+        p.name = p.isClaudeCode() ? QStringLiteral("Claude Code") : p.isCodex() ? QStringLiteral("OpenAI Codex") : p.id;
     return p;
 }
 

@@ -19,6 +19,12 @@
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QActionGroup>
+#include <QButtonGroup>
+#include <QCheckBox>
+#include <QDateTime>
+#include <QLocale>
+#include <QProgressBar>
+#include <QSettings>
 #include <QMenu>
 #include <QShortcut>
 #include <QStackedWidget>
@@ -35,7 +41,10 @@
 #include <functional>
 
 #include "EffortScale.h"
+#include "History.h"
+#include "McpServers.h"
 #include "MessageView.h"
+#include "Style.h"
 #include "ProcessUtil.h"
 
 namespace {
@@ -287,12 +296,17 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent) {
     m_viewButton->setMenu(viewMenu);
     m_workToggle = new QToolButton;
     m_workToggle->setObjectName("workToggle");
-    m_workToggle->setText("Work");
+    m_workToggle->setText("Panel");
     m_workToggle->setCheckable(true);
-    m_workToggle->setToolTip("Show or hide the model's work: its reasoning, tool calls and results, per prompt");
+    m_workToggle->setToolTip("Show or hide the chat's panel: its model, servers and workers, what is running, "
+                             "and the model's work for each prompt");
     connect(m_workToggle, &QToolButton::toggled, this, [this](bool on) {
-        m_workPanel->setVisible(on);
+        m_sidePanel->setVisible(on);
         m_workWanted = on;
+        QSettings().setValue("chat/panelHidden", !on);
+        if (on)
+            refreshJobs();
+        emit panelVisibilityChanged(on);
     });
 
     auto *headerRow = new QHBoxLayout;
@@ -327,28 +341,19 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent) {
     m_log->setPlaceholderText("agent log (stderr)");
     m_log->setObjectName("log");
 
-    // The Work panel: one page per prompt, picked at its top.
-    m_workPanel = new QFrame;
+    // History tab: the model's work, one page per prompt, picked at its top.
+    m_workPanel = new QWidget;
     m_workPanel->setObjectName("workPanel");
     auto *panelLayout = new QVBoxLayout(m_workPanel);
-    panelLayout->setContentsMargins(10, 8, 6, 6);
+    panelLayout->setContentsMargins(0, 0, 0, 0);
     panelLayout->setSpacing(6);
-    auto *panelTitle = new QLabel("WORK");
-    panelTitle->setObjectName("workTitle");
     m_workPicker = new QComboBox;
     m_workPicker->setObjectName("workPicker");
     m_workPicker->setToolTip("Which prompt's work to show");
     m_workPicker->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     m_workPicker->setMinimumContentsLength(12);
-    auto *closePanel = new QToolButton;
-    closePanel->setText("✕");
-    closePanel->setAutoRaise(true);
-    closePanel->setToolTip("Hide the Work panel (Work, at the top, shows it again)");
-    connect(closePanel, &QToolButton::clicked, this, [this] { m_workToggle->setChecked(false); });
     auto *panelTop = new QHBoxLayout;
-    panelTop->addWidget(panelTitle);
     panelTop->addWidget(m_workPicker, 1);
-    panelTop->addWidget(closePanel);
     m_workPages = new QStackedWidget;
     auto *nothing = new QLabel("The model's reasoning, tool calls and their results show here, one page per "
                                "prompt.");
@@ -361,19 +366,9 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent) {
     });
     panelLayout->addLayout(panelTop);
     panelLayout->addWidget(m_workPages, 1);
-    m_workPanel->setMinimumWidth(260);
-    m_workPanel->hide();
-
-    auto *chatSplit = new QSplitter(Qt::Horizontal);
-    chatSplit->setChildrenCollapsible(false);
-    chatSplit->addWidget(m_scroll);
-    chatSplit->addWidget(m_workPanel);
-    chatSplit->setStretchFactor(0, 3);
-    chatSplit->setStretchFactor(1, 2);
-    chatSplit->setSizes({640, 400});
 
     auto *split = new QSplitter(Qt::Vertical);
-    split->addWidget(chatSplit);
+    split->addWidget(m_scroll);
     split->addWidget(m_log);
     split->setStretchFactor(0, 4);
     split->setStretchFactor(1, 1);
@@ -443,18 +438,205 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent) {
         c.effort = level;
         requestSettings(c);
     });
-    auto *optionsRow = new QHBoxLayout;
-    optionsRow->setSpacing(18);
-    optionsRow->addWidget(m_modelBox);
-    optionsRow->addWidget(m_effort);
-    optionsRow->addStretch(1);
 
-    auto *layout = new QVBoxLayout(this);
+    // ---- the panel on the right: tabs at its top ----------------------------------
+    m_sidePanel = new QFrame;
+    m_sidePanel->setObjectName("sidePanel");
+    auto *side = new QVBoxLayout(m_sidePanel);
+    side->setContentsMargins(10, 8, 8, 8);
+    side->setSpacing(8);
+    auto *tabRow = new QHBoxLayout;
+    tabRow->setSpacing(2);
+    m_panelTabs = new QButtonGroup(this);
+    m_panelPages = new QStackedWidget;
+    const char *tabNames[] = {"Chat", "Active", "History", "Workers"};
+    const char *tabTips[] = {"What this chat runs with: model, effort, MCP servers and workers",
+                             "The reply being written, and the worker jobs running or waiting",
+                             "The model's reasoning, tool calls and results, for each prompt",
+                             "Each worker and its jobs"};
+    for (int i = 0; i < 4; ++i) {
+        auto *tab = new QToolButton;
+        tab->setObjectName("panelTab");
+        tab->setText(QString::fromLatin1(tabNames[i]));
+        tab->setToolTip(QString::fromLatin1(tabTips[i]));
+        tab->setCheckable(true);
+        // Wide enough for the name in bold (the chosen tab), so it is never cut short.
+        QFont bold = tab->font();
+        bold.setWeight(QFont::DemiBold);
+        tab->setMinimumWidth(QFontMetrics(bold).horizontalAdvance(tab->text()) + 22);
+        m_panelTabs->addButton(tab, i);
+        tabRow->addWidget(tab);
+    }
+    tabRow->addStretch(1);
+    auto *closePanel = new QToolButton;
+    closePanel->setText("✕");
+    closePanel->setAutoRaise(true);
+    closePanel->setToolTip("Hide the panel (Panel, at the top, shows it again)");
+    connect(closePanel, &QToolButton::clicked, this, [this] { m_workToggle->setChecked(false); });
+    tabRow->addWidget(closePanel);
+    connect(m_panelTabs, &QButtonGroup::idClicked, this, [this](int id) { showPanel(PanelTab(id)); });
+
+    // A tab's page: a scrolling column (the History tab scrolls each prompt's page itself).
+    auto scrolling = [](QWidget *content) {
+        auto *area = new QScrollArea;
+        area->setObjectName("panelPage");
+        area->setWidgetResizable(true);
+        area->setFrameShape(QFrame::NoFrame);
+        area->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        area->setWidget(content);
+        return area;
+    };
+    auto section = [](QVBoxLayout *to, const QString &title) {
+        auto *label = new QLabel(title.toUpper());
+        label->setObjectName("workTitle");
+        label->setContentsMargins(0, 8, 0, 0);
+        to->addWidget(label);
+    };
+
+    // Chat tab: the model, the effort, the MCP servers and the workers.
+    auto *chatTab = new QWidget;
+    chatTab->setObjectName("panelColumn");
+    auto *chatCol = new QVBoxLayout(chatTab);
+    chatCol->setContentsMargins(0, 0, 6, 0);
+    chatCol->setSpacing(6);
+    section(chatCol, "Model");
+    m_modelBox->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);   // fits the panel
+    m_modelBox->setMinimumContentsLength(14);
+    m_modelBox->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    chatCol->addWidget(m_modelBox);
+    chatCol->addWidget(m_effort);
+    // Persistent mode (Codex, on a model that has it): a box of its own, never the end of the effort scale.
+    m_persistent = new QCheckBox("Persistent (runs for hours)");
+    m_persistent->setObjectName("chatPersistent");
+    m_persistent->setToolTip("Persistent mode: Codex works on this one task for hours (up to a day or two), iterating and testing without waiting for you, and it keeps using your ChatGPT plan meanwhile. Stop ends it. Only GPT-6.3-Astra has it; it is never turned on by itself.");
+    m_persistent->hide();
+    connect(m_persistent, &QCheckBox::clicked, this, [this](bool on) {
+        LaunchConfig c = m_config;
+        c.persistent = on;
+        requestSettings(c);
+    });
+    chatCol->addWidget(m_persistent);
+    section(chatCol, "Usage");
+    m_usageRows = new QVBoxLayout;
+    m_usageRows->setSpacing(3);
+    chatCol->addLayout(m_usageRows);
+    section(chatCol, "MCP servers");
+    m_toolRows = new QVBoxLayout;
+    m_toolRows->setSpacing(4);
+    chatCol->addLayout(m_toolRows);
+    section(chatCol, "Workers");
+    m_workerRows = new QVBoxLayout;
+    m_workerRows->setSpacing(4);
+    chatCol->addLayout(m_workerRows);
+    m_addWorker = new QToolButton;
+    m_addWorker->setObjectName("addWorker");
+    m_addWorker->setText("＋  Add worker");
+    m_addWorker->setPopupMode(QToolButton::InstantPopup);
+    m_addWorker->setMenu(new QMenu(m_addWorker));
+    connect(m_addWorker->menu(), &QMenu::aboutToShow, this, [this] {
+        // The models that are not workers yet: Claude Code's, and every API provider's.
+        QMenu *menu = m_addWorker->menu();
+        menu->clear();
+        for (const ProviderConfig &p : settings::current().providers) {
+            QList<QPair<QString, QString>> models;
+            if (p.isClaudeCode()) {
+                for (const ClaudeModel &m : claude::models())
+                    models.append({QStringLiteral("Claude %1").arg(QLatin1String(m.name)), QString::fromLatin1(m.id)});
+            } else if (p.isCodex()) {
+                for (const codex::Model &m : codex::models())
+                    models.append({QStringLiteral("Codex %1%2").arg(m.name, m.older ? QStringLiteral(" (older)") : QString()), m.id});
+            } else if (p.isApi()) {
+                QStringList ids = m_providerModels.contains(p.id) ? m_providerModels.value(p.id) : p.models;
+                ids.removeAll(QString());
+                for (const QString &id : ids)
+                    models.append({id.section('/', -1), id});
+            }
+            bool any = false;
+            for (const auto &[name, id] : models) {
+                if (m_chosenWorkers.contains(WorkerChoice{p.id, id}))
+                    continue;
+                if (!any)
+                    menu->addSection(p.name);
+                any = true;
+                menu->addAction(name, this, [this, provider = p.id, id = id] {
+                    m_chosenWorkers.append({provider, id});
+                    buildResources();
+                    resourcesChanged();
+                });
+            }
+        }
+        if (menu->isEmpty())
+            menu->addAction("Every model is a worker already")->setEnabled(false);
+    });
+    chatCol->addWidget(m_addWorker, 0, Qt::AlignLeft);
+    m_resourcesNote = new QLabel;
+    m_resourcesNote->setObjectName("subtle");
+    m_resourcesNote->setWordWrap(true);
+    m_applyResources = new QPushButton("Apply");
+    m_applyResources->setObjectName("primary");
+    m_applyResources->setToolTip("Start the agent again with these MCP servers and workers. The conversation is kept.");
+    connect(m_applyResources, &QPushButton::clicked, this, [this] { requestSettings(chosenResources()); });
+    auto *undo = new QPushButton("Undo");
+    undo->setObjectName("undoResources");
+    connect(undo, &QPushButton::clicked, this, [this] {
+        m_chosenWorkers = m_config.workers;
+        buildResources();
+        resourcesChanged();
+    });
+    auto *applyRow = new QHBoxLayout;
+    applyRow->addStretch(1);
+    applyRow->addWidget(undo);
+    applyRow->addWidget(m_applyResources);
+    chatCol->addWidget(m_resourcesNote);
+    chatCol->addLayout(applyRow);
+    chatCol->addStretch(1);
+
+    // Active tab: the reply being written, and the worker jobs running or waiting.
+    auto *activeTab = new QWidget;
+    activeTab->setObjectName("panelColumn");
+    m_activeList = new QVBoxLayout(activeTab);
+    m_activeList->setContentsMargins(0, 0, 6, 0);
+    m_activeList->setSpacing(8);
+    drawActive();
+    // Workers tab: each worker and its jobs.
+    auto *workersTab = new QWidget;
+    workersTab->setObjectName("panelColumn");
+    m_workersList = new QVBoxLayout(workersTab);
+    m_workersList->setContentsMargins(0, 0, 6, 0);
+    m_workersList->setSpacing(8);
+
+    m_panelPages->addWidget(scrolling(chatTab));
+    m_panelPages->addWidget(scrolling(activeTab));
+    m_panelPages->addWidget(m_workPanel);
+    m_panelPages->addWidget(scrolling(workersTab));
+    side->addLayout(tabRow);
+    side->addWidget(m_panelPages, 1);
+    m_sidePanel->setMinimumWidth(340);
+
+    auto *chatColumn = new QWidget;
+    auto *layout = new QVBoxLayout(chatColumn);
+    layout->setContentsMargins(0, 0, 0, 0);
     layout->addLayout(headerRow);
     layout->addWidget(split, 1);
     layout->addWidget(m_attachStrip);
     layout->addLayout(inputRow);
-    layout->addLayout(optionsRow);
+
+    auto *page = new QSplitter(Qt::Horizontal);
+    page->setObjectName("chatSplit");
+    page->setChildrenCollapsible(false);
+    page->addWidget(chatColumn);
+    page->addWidget(m_sidePanel);
+    page->setStretchFactor(0, 3);
+    page->setStretchFactor(1, 1);
+    page->setSizes({760, 360});
+    auto *outer = new QVBoxLayout(this);
+    outer->addWidget(page);
+
+    m_jobsTimer.setInterval(1000);
+    connect(&m_jobsTimer, &QTimer::timeout, this, &ChatPage::refreshJobs);
+    showPanel(ChatTab);
+    m_workToggle->setChecked(!QSettings().value("chat/panelHidden").toBool());
+    m_sidePanel->setVisible(m_workToggle->isChecked());
 
     // Re-rendering Markdown on every token would be wasteful; do it at most
     // every 60 ms while text is streaming in.
@@ -504,6 +686,13 @@ void ChatPage::begin(const LaunchConfig &config, const Command &agentCommand, co
     m_turnActive = false;
     m_configuring = false;
     syncControls();
+    m_chosenWorkers = config.workers;
+    buildResources();
+    m_jobs = {};
+    m_jobsSeen.clear();
+    m_jobsTimer.start();
+    m_tokensIn = m_tokensOut = 0;
+    drawUsage();
     m_header->setText(QStringLiteral("<b>Chat</b> — %1").arg(config.summary().toHtmlEscaped()));
     m_readyStatus.clear();
     m_status->setText("starting agent…");
@@ -603,9 +792,12 @@ void ChatPage::syncControls() {
             heading(p.name);
             const int first = m_modelBox->count();
             m_modelBox->addItem("Claude Code · its default model", QStringList{p.id, QString()});
-            for (const ClaudeModel &m : claude::models())
+            for (const ClaudeModel &m : claude::models()) {
                 m_modelBox->addItem(QStringLiteral("Claude %1").arg(QLatin1String(m.name)),
                                     QStringList{p.id, QString::fromLatin1(m.id)});
+                if (m.note)
+                    m_modelBox->setItemData(m_modelBox->count() - 1, QString::fromLatin1(m.note), Qt::ToolTipRole);
+            }
             if (claudeNow && shown.provider == p.id && !shown.claudeModel.isEmpty() &&
                 claude::name(shown.claudeModel).isEmpty())
                 m_modelBox->addItem(shown.shortModel(), QStringList{p.id, shown.claudeModel});
@@ -614,6 +806,26 @@ void ChatPage::syncControls() {
                 for (int i = first; i < m_modelBox->count(); ++i) {
                     items->item(i)->setEnabled(false);
                     items->item(i)->setToolTip("The claude command was not found: install Claude Code, or choose it in Settings.");
+                }
+            continue;
+        }
+        if (p.isCodex()) {
+            const bool codexNow = shown.backend == LaunchConfig::Backend::Codex;
+            heading(p.name);
+            const int first = m_modelBox->count();
+            m_modelBox->addItem("Codex · its default model", QStringList{p.id, QString()});
+            for (const codex::Model &m : codex::models()) {
+                m_modelBox->addItem(QStringLiteral("Codex %1%2").arg(m.name, m.older ? QStringLiteral(" (older)") : QString()),
+                                    QStringList{p.id, m.id});
+                m_modelBox->setItemData(m_modelBox->count() - 1, m.description, Qt::ToolTipRole);
+            }
+            if (codexNow && shown.provider == p.id && !shown.model.isEmpty() && codex::name(shown.model).isEmpty())
+                m_modelBox->addItem(shown.shortModel(), QStringList{p.id, shown.model});
+            if (commands::findCodex().isEmpty() && !codexNow && items)
+                for (int i = first; i < m_modelBox->count(); ++i) {
+                    items->item(i)->setEnabled(false);
+                    items->item(i)->setToolTip("The codex command was not found: npm install -g @openai/codex, "
+                                               "then codex login.");
                 }
             continue;
         }
@@ -635,12 +847,16 @@ void ChatPage::syncControls() {
 
     m_effort->setBackend(shown.backend);
     m_effort->setLevel(shown.effort);
+    if (m_persistent) {
+        const bool can = shown.backend == LaunchConfig::Backend::Codex && codex::hasPersistent(shown.model);
+        m_persistent->setVisible(can);
+        m_persistent->setChecked(can && shown.persistent);
+    }
 }
 
 void ChatPage::requestSettings(LaunchConfig config) {
     config.effort = effort::clamp(config.effort, config.backend);   // "off" means nothing to Claude, "max" nothing locally
-    const bool same = config.provider == m_config.provider && config.model == m_config.model &&
-                      config.claudeModel == m_config.claudeModel && config.effort == m_config.effort;
+    const bool same = history::sameSettings(config, m_config);
     if (same || !m_ready || m_turnActive || m_configuring) {
         syncControls();
         return;
@@ -665,7 +881,8 @@ void ChatPage::applySettings(const LaunchConfig &config, bool waitForServer) {
     QJsonObject msg{{"type", "configure"},
                     {"model", claude ? config.claudeModel : config.model},
                     {"label", config.shortModel()},
-                    {"effort", config.effort}};
+                    {"effort", config.effort},
+                    {"persistent", config.persistent}};
     if (waitForServer)
         msg["wait_for_server"] = true;
     m_agent.write(QJsonDocument(msg).toJson(QJsonDocument::Compact) + '\n');
@@ -715,6 +932,8 @@ void ChatPage::handleEvent(const QJsonObject &ev) {
             changed << QStringLiteral("effort: %1").arg(effort::label(m_pendingConfig.effort).toLower());
         m_config = m_pendingConfig;
         m_configuring = false;
+        resourcesChanged();
+        drawUsage();
         m_header->setText(QStringLiteral("<b>Chat</b> — %1").arg(m_config.summary().toHtmlEscaped()));
         const int n = ev["tools"].toArray().size();
         m_readyStatus = n == 1 ? QStringLiteral("ready · 1 tool")
@@ -728,6 +947,25 @@ void ChatPage::handleEvent(const QJsonObject &ev) {
         syncControls();
         setBusy(false);
         emit settingsChanged(m_config);
+    } else if (type == "usage") {
+        // Limits and token counts, as the backend reports them (claude_agent.py, agent.py).
+        if (ev.contains("plan")) {                 // the Claude plan's windows: kept, also for the next chat
+            QSettings().setValue("usage/claudePlan", QJsonDocument(ev["plan"].toObject()).toJson(QJsonDocument::Compact));
+            QSettings().setValue("usage/claudePlanAt", QDateTime::currentSecsSinceEpoch());
+        }
+        if (ev.contains("codex_plan")) {          // the ChatGPT plan's limits, as Codex recorded them
+            QSettings().setValue("usage/codexPlan", QJsonDocument(ev["codex_plan"].toObject()).toJson(QJsonDocument::Compact));
+            QSettings().setValue("usage/codexPlanAt", QDateTime::currentSecsSinceEpoch());
+        }
+        if (ev.contains("limits")) {
+            m_apiLimits[m_config.provider] = ev["limits"].toObject();
+            m_apiLimitsAt[m_config.provider] = QDateTime::currentSecsSinceEpoch();
+        }
+        if (ev.contains("tokens")) {
+            m_tokensIn += ev["tokens"].toObject()["input"].toInteger();
+            m_tokensOut += ev["tokens"].toObject()["output"].toInteger();
+        }
+        drawUsage();
     } else if (type == "status") {
         if (m_turnActive)
             m_status->setText(ev["message"].toString());
@@ -801,7 +1039,9 @@ void ChatPage::setBusy(bool busy) {
     m_attach->setEnabled(!busy && m_ready);
     m_modelBox->setEnabled(!busy && m_ready);     // a change applies between messages, not during a reply
     m_effort->setEnabled(!busy && m_ready);
+    m_persistent->setEnabled(!busy && m_ready);
     m_viewButton->setEnabled(!m_turnActive);    // the view is drawn again from the saved conversation
+    resourcesChanged();
     updateSendButton();
     if (!busy && m_ready)
         m_input->setFocus();
@@ -1135,11 +1375,9 @@ void ChatPage::addNote(const QString &text, bool work) {
 void ChatPage::setWorkInline(bool inlineWork, bool redraw) {
     for (QAction *a : m_viewButton->menu()->actions())
         a->setChecked(a->objectName() == (inlineWork ? "viewWorkInline" : "viewWorkBeside"));
-    m_workToggle->setVisible(!inlineWork);
-    if (inlineWork)
-        m_workPanel->hide();
-    else
-        m_workPanel->setVisible(m_workToggle->isChecked());
+    m_panelTabs->button(HistoryTab)->setVisible(!inlineWork);   // the work is in the transcript instead
+    if (inlineWork && m_panelPages->currentIndex() == HistoryTab)
+        showPanel(ActiveTab);
     if (inlineWork == m_workInline)
         return;
     m_workInline = inlineWork;
@@ -1222,9 +1460,15 @@ void ChatPage::addWork(QWidget *block) {
         t.empty = nullptr;
     }
     t.column->insertWidget(t.column->count() - 1, block);
-    if (t.live && m_workWanted && !m_workPanel->isVisible()) {
-        m_workToggle->setChecked(true);         // opens the panel while the model works...
-        m_workPicker->setCurrentIndex(i);       // ...on this prompt
+    if (t.live) {
+        // While the model works, the panel opens (unless it was closed) and shows
+        // what is going on, instead of the settings it was left on.
+        if (m_workWanted && !m_sidePanel->isVisible())
+            m_workToggle->setChecked(true);
+        if (m_panelPages->currentIndex() == ChatTab)
+            showPanel(ActiveTab);
+        m_workPicker->setCurrentIndex(i);
+        drawActive();
     }
     updateChip(i);
 }
@@ -1277,6 +1521,426 @@ void ChatPage::showWork(int turn) {
         return;
     m_workPicker->setCurrentIndex(turn);
     m_workToggle->setChecked(true);
+    showPanel(HistoryTab);
+}
+
+// ---- the panel ------------------------------------------------------------------
+
+void ChatPage::setPanelVisible(bool visible) {
+    m_workToggle->setChecked(visible);
+}
+
+bool ChatPage::panelVisible() const {
+    return m_workToggle->isChecked();
+}
+
+void ChatPage::showPanel(PanelTab tab) {
+    m_panelPages->setCurrentIndex(tab);
+    if (QAbstractButton *b = m_panelTabs->button(tab))
+        b->setChecked(true);
+    if (tab == ActiveTab || tab == WorkersTab)
+        refreshJobs();
+}
+
+// The Chat tab's MCP servers (a box each, ticked if the chat has it) and
+// workers (the chat's, plus any added and not applied yet).
+void ChatPage::buildResources() {
+    for (QVBoxLayout *rows : {m_toolRows, m_workerRows})
+        while (QLayoutItem *item = rows->takeAt(0)) {
+            delete item->widget();
+            delete item;
+        }
+    const QList<McpTool> &tools = commands::allTools();
+    for (const McpTool &tool : tools) {
+        auto *box = new QCheckBox(tool.name);
+        box->setObjectName("chatTool");
+        box->setProperty("tool", tool.name);
+        const auto chosen = std::find_if(m_config.tools.cbegin(), m_config.tools.cend(),
+                                         [&](const ToolChoice &t) { return t.name == tool.name; });
+        box->setChecked(chosen != m_config.tools.cend());
+        QString where = chosen != m_config.tools.cend() ? chosen->location : QString();
+        if (where.isEmpty())
+            where = QSettings().value("tool/" + tool.name + "/location", tool.locations.first().id).toString();
+        box->setProperty("location", where);
+        const ToolLocation *loc = tool.location(where);
+        box->setToolTip(tool.description + (loc ? QStringLiteral("\n%1").arg(loc->label) : QString()));
+        connect(box, &QCheckBox::toggled, this, &ChatPage::resourcesChanged);
+        m_toolRows->addWidget(box);
+    }
+    if (tools.isEmpty()) {
+        auto *none = new QLabel("No MCP servers are set up (Add…, on the start page).");
+        none->setObjectName("subtle");
+        none->setWordWrap(true);
+        m_toolRows->addWidget(none);
+    }
+    for (int i = 0; i < m_chosenWorkers.size(); ++i) {
+        const WorkerChoice w = m_chosenWorkers[i];
+        const ProviderConfig *p = settings::findProvider(w.provider);
+        auto *row = new QWidget;
+        row->setObjectName("chatWorker");
+        auto *h = new QHBoxLayout(row);
+        h->setContentsMargins(0, 0, 0, 0);
+        const QString model = !claude::name(w.model).isEmpty() ? QStringLiteral("Claude %1").arg(claude::name(w.model))
+                            : !codex::name(w.model).isEmpty()  ? QStringLiteral("Codex %1").arg(codex::name(w.model))
+                                                               : w.model.section('/', -1);
+        auto *name = new QLabel(QStringLiteral("%1<br><span style='color:%2'>%3</span>")
+                                    .arg(model.toHtmlEscaped(), style::subtleColor(),
+                                         p ? p->name.toHtmlEscaped() : QStringLiteral("?")));
+        name->setMinimumWidth(80);
+        name->setToolTip(w.model);
+        h->addWidget(name, 1);
+        if (p && p->isCli()) {
+            auto *sub = new QCheckBox("Sub-agents");
+            sub->setChecked(w.subagents);
+            sub->setToolTip(p->isCodex() ? "Let this Codex worker split a task among Codex's own sub-agents. "
+                                           "Each one uses your ChatGPT plan too."
+                                         : "Let this Claude worker split a task among Claude Code's own sub-agents. "
+                                           "Each one uses your Claude plan too.");
+            connect(sub, &QCheckBox::toggled, this, [this, i](bool on) {
+                if (i < m_chosenWorkers.size())
+                    m_chosenWorkers[i].subagents = on;
+                resourcesChanged();
+            });
+            h->addWidget(sub);
+        }
+        auto *remove = new QToolButton;
+        remove->setText("✕");
+        remove->setToolTip("Take this worker out of the chat");
+        connect(remove, &QToolButton::clicked, this, [this, w] {
+            m_chosenWorkers.removeAll(w);
+            buildResources();
+            resourcesChanged();
+        });
+        h->addWidget(remove);
+        m_workerRows->addWidget(row);
+    }
+    if (m_chosenWorkers.isEmpty()) {
+        auto *none = new QLabel("No workers: the model does every task itself.");
+        none->setObjectName("subtle");
+        m_workerRows->addWidget(none);
+    }
+    resourcesChanged();
+}
+
+LaunchConfig ChatPage::chosenResources() const {
+    LaunchConfig c = m_config;
+    c.tools.clear();
+    for (int i = 0; i < m_toolRows->count(); ++i)
+        if (auto *box = qobject_cast<QCheckBox *>(m_toolRows->itemAt(i)->widget()); box && box->isChecked())
+            c.tools.append({box->property("tool").toString(), box->property("location").toString()});
+    c.workers = m_chosenWorkers;
+    return c;
+}
+
+void ChatPage::resourcesChanged() {
+    const bool changed = !history::sameSettings(chosenResources(), m_config);
+    const bool can = m_ready && !m_turnActive && !m_configuring;
+    m_applyResources->setEnabled(changed && can);
+    if (QPushButton *undo = findChild<QPushButton *>("undoResources"))
+        undo->setEnabled(changed);
+    m_resourcesNote->setText(!changed ? QString()
+                             : can   ? QStringLiteral("Apply starts the agent again with these; the conversation is kept.")
+                                     : QStringLiteral("Can be applied when the reply is finished."));
+}
+
+void ChatPage::refreshJobs() {
+    QFile f(commands::delegateStatusPath(true));
+    QByteArray data;
+    if (f.open(QIODevice::ReadOnly))
+        data = f.readAll();
+    if (data != m_jobsSeen) {
+        m_jobsSeen = data;
+        m_jobs = QJsonDocument::fromJson(data).object();
+    }
+    if (m_sidePanel->isVisible()) {
+        if (m_panelPages->currentIndex() == ActiveTab)
+            drawActive();
+        else if (m_panelPages->currentIndex() == WorkersTab)
+            drawWorkers();
+    }
+}
+
+namespace {
+QString seconds(double s) {
+    const qint64 n = qMax<qint64>(0, qint64(s));
+    return n < 120 ? QStringLiteral("%1 s").arg(n) : QStringLiteral("%1 min %2 s").arg(n / 60).arg(n % 60);
+}
+
+// One job, for the Active and Workers tabs: state, times, the task, and the
+// answer or error in its tooltip.
+QWidget *jobCard(const QJsonObject &j, bool withWorker) {
+    const QString state = j["state"].toString();
+    const double now = QDateTime::currentMSecsSinceEpoch() / 1000.0;
+    const double started = j["started_at"].toDouble(), finished = j["finished_at"].toDouble();
+    QString when;
+    if (state == "queued")
+        when = QStringLiteral("waiting %1").arg(seconds(now - j["created_at"].toDouble()));
+    else if (state == "running")
+        when = QStringLiteral("running %1").arg(seconds(now - started));
+    else if (started > 0)
+        when = QStringLiteral("%1 in %2").arg(state, seconds(finished - started));
+    else
+        when = state;
+    const QString dot = state == "running" ? QStringLiteral("#3fb950") : state == "queued" ? style::subtleColor()
+                      : state == "done"    ? QStringLiteral("#3fb950") : QStringLiteral("#d1453b");
+    QStringList bits{QStringLiteral("<b>job %1</b>").arg(j["id"].toInt())};
+    if (withWorker)
+        bits << j["worker"].toString().toHtmlEscaped();
+    bits << when;
+    if (!j["effort"].toString().isEmpty())
+        bits << QStringLiteral("effort %1").arg(j["effort"].toString());
+    if (j["tool_calls"].toInt())
+        bits << QStringLiteral("%1 tool call(s)").arg(j["tool_calls"].toInt());
+    QString task = j["task"].toString().simplified();
+    if (task.size() > 160)
+        task = task.left(160) + QStringLiteral("…");
+    auto *card = new QLabel(QStringLiteral("<span style='color:%1'>●</span> %2<br><span style='color:%3'>%4</span>")
+                                .arg(dot, bits.join(QStringLiteral(" · ")), style::subtleColor(), task.toHtmlEscaped()));
+    card->setObjectName("jobCard");
+    card->setWordWrap(true);
+    card->setTextFormat(Qt::RichText);
+    const QString more = state == "failed" ? j["error"].toString() : j["answer"].toString();
+    card->setToolTip(more.isEmpty() ? j["task"].toString() : more.left(600));
+    return card;
+}
+
+void clearList(QVBoxLayout *list) {
+    while (QLayoutItem *item = list->takeAt(0)) {
+        delete item->widget();
+        delete item;
+    }
+}
+
+QLabel *subtleLine(const QString &text) {
+    auto *l = new QLabel(text);
+    l->setObjectName("subtle");
+    l->setWordWrap(true);
+    return l;
+}
+
+QLabel *heading(const QString &text) {
+    auto *l = new QLabel(text.toUpper());
+    l->setObjectName("workTitle");
+    l->setContentsMargins(0, 6, 0, 0);
+    return l;
+}
+} // namespace
+
+void ChatPage::drawUsage() {
+    clearList(m_usageRows);
+    const QLocale locale;
+    auto line = [this](const QString &label, const QString &detail, int percentUsed = -1) {
+        auto *row = new QWidget;
+        row->setObjectName("usageRow");
+        auto *v = new QVBoxLayout(row);
+        v->setContentsMargins(0, 0, 0, 2);
+        v->setSpacing(2);
+        auto *text = new QLabel(QStringLiteral("%1 <span style='color:%2'>%3</span>")
+                                    .arg(label.toHtmlEscaped(), style::subtleColor(), detail.toHtmlEscaped()));
+        text->setWordWrap(true);
+        v->addWidget(text);
+        if (percentUsed >= 0) {
+            auto *bar = new QProgressBar;
+            bar->setObjectName("usageBar");
+            bar->setRange(0, 100);
+            bar->setValue(qBound(0, percentUsed, 100));
+            bar->setTextVisible(false);
+            bar->setFixedHeight(6);
+            v->addWidget(bar);
+        }
+        m_usageRows->addWidget(row);
+    };
+    auto ago = [](qint64 at) {
+        const qint64 s = QDateTime::currentSecsSinceEpoch() - at;
+        return s < 90 ? QStringLiteral("just now") : s < 5400 ? QStringLiteral("%1 min ago").arg(s / 60)
+                                                              : QStringLiteral("%1 h ago").arg(s / 3600);
+    };
+    bool any = false;
+
+    // The Claude plan: Claude Code reports its 5-hour and 7-day windows after each reply.
+    const bool claudeUsed = m_config.backend == LaunchConfig::Backend::ClaudeCode ||
+                            std::any_of(m_config.workers.cbegin(), m_config.workers.cend(), [](const WorkerChoice &w) {
+                                const ProviderConfig *p = settings::findProvider(w.provider);
+                                return p && p->isClaudeCode();
+                            });
+    const QJsonObject plan = QJsonDocument::fromJson(QSettings().value("usage/claudePlan").toByteArray()).object();
+    if (claudeUsed && !plan.isEmpty()) {
+        any = true;
+        auto *head = new QLabel(QStringLiteral("Claude plan <span style='color:%1'>· %2</span>")
+                                    .arg(style::subtleColor(), ago(QSettings().value("usage/claudePlanAt").toLongLong())));
+        m_usageRows->addWidget(head);
+        const QJsonObject windows = plan["windows"].toObject();
+        const std::pair<const char *, const char *> names[] = {{"five_hour", "5-hour window"}, {"seven_day", "7-day window"}};
+        for (const auto &[key, name] : names) {
+            const QJsonObject w = windows[QLatin1String(key)].toObject();
+            if (w.isEmpty())
+                continue;
+            const int used = qRound(w["used"].toDouble() * 100);
+            const QDateTime resets = QDateTime::fromSecsSinceEpoch(w["resets_at"].toInteger());
+            const QString when = resets.date() == QDate::currentDate() ? locale.toString(resets.time(), QLocale::ShortFormat)
+                                                                       : locale.toString(resets, QStringLiteral("ddd h:mm ap"));
+            line(QString::fromLatin1(name), QStringLiteral("%1% used · resets %2").arg(used).arg(when), used);
+        }
+        if (plan["status"].toString() == "rejected")
+            line("Limit reached", "Claude Code waits until the window resets");
+    } else if (claudeUsed) {
+        any = true;
+        line("Claude plan", "shown after Claude's first reply");
+    }
+
+    // The ChatGPT plan, for Codex: its windows as Codex recorded them after its last reply.
+    const bool codexUsed = m_config.backend == LaunchConfig::Backend::Codex ||
+                           std::any_of(m_config.workers.cbegin(), m_config.workers.cend(), [](const WorkerChoice &w) {
+                               const ProviderConfig *p = settings::findProvider(w.provider);
+                               return p && p->isCodex();
+                           });
+    const QJsonObject cplan = QJsonDocument::fromJson(QSettings().value("usage/codexPlan").toByteArray()).object();
+    if (codexUsed && !cplan.isEmpty()) {
+        any = true;
+        const QString planName = cplan["plan"].toString();
+        m_usageRows->addWidget(new QLabel(QStringLiteral("ChatGPT plan%1 <span style='color:%2'>· %3</span>")
+                                              .arg(planName.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(planName.toHtmlEscaped()),
+                                                   style::subtleColor(), ago(QSettings().value("usage/codexPlanAt").toLongLong()))));
+        const QJsonObject windows = cplan["windows"].toObject();
+        for (const char *key : {"primary", "secondary"}) {
+            const QJsonObject w = windows[QLatin1String(key)].toObject();
+            if (w.isEmpty())
+                continue;
+            const int minutes = w["minutes"].toInt();
+            const QString span = minutes >= 1440 ? QStringLiteral("%1-day window").arg(minutes / 1440)
+                               : minutes >= 60   ? QStringLiteral("%1-hour window").arg(minutes / 60)
+                                                 : QStringLiteral("%1-minute window").arg(minutes);
+            const int used = qRound(w["used"].toDouble() * 100);
+            const QDateTime resets = QDateTime::fromSecsSinceEpoch(w["resets_at"].toInteger());
+            const QString when = resets.date() == QDate::currentDate() ? locale.toString(resets.time(), QLocale::ShortFormat)
+                                                                       : locale.toString(resets, QStringLiteral("MMM d, h:mm ap"));
+            line(span, QStringLiteral("%1% used · resets %2").arg(used).arg(when), used);
+        }
+        if (!cplan["reached"].toString().isEmpty())
+            line("Limit reached", "Codex waits until the window resets");
+    } else if (codexUsed) {
+        any = true;
+        line("ChatGPT plan", "shown after Codex's first reply");
+    }
+
+    // An API provider: its rate limits, from the headers of its last reply.
+    const ProviderConfig provider = commands::providerFor(m_config);
+    if (provider.isApi() && m_apiLimits.contains(provider.id)) {
+        any = true;
+        const QJsonObject h = m_apiLimits.value(provider.id);
+        m_usageRows->addWidget(new QLabel(QStringLiteral("%1 <span style='color:%2'>· %3</span>")
+                                              .arg(provider.name.toHtmlEscaped(), style::subtleColor(),
+                                                   ago(m_apiLimitsAt.value(provider.id)))));
+        auto limit = [&](const QString &what, const QString &prefix) {
+            for (const QString &p : {QStringLiteral("x-ratelimit-"), QStringLiteral("anthropic-ratelimit-")}) {
+                const QString lim = h[p + "limit-" + prefix].toString(h[p + prefix + "-limit"].toString());
+                const QString left = h[p + "remaining-" + prefix].toString(h[p + prefix + "-remaining"].toString());
+                const QString reset = h[p + "reset-" + prefix].toString(h[p + prefix + "-reset"].toString());
+                if (lim.isEmpty() || left.isEmpty())
+                    continue;
+                const double l = lim.toDouble(), r = left.toDouble();
+                QString detail = QStringLiteral("%1 of %2 left").arg(locale.toString(qint64(r)), locale.toString(qint64(l)));
+                if (!reset.isEmpty())
+                    detail += QStringLiteral(" · resets %1").arg(reset.contains('T') ? reset : QStringLiteral("in ") + reset);
+                line(what, detail, l > 0 ? qRound((l - r) * 100 / l) : -1);
+                return;
+            }
+        };
+        limit("Requests", "requests");
+        limit("Tokens", "tokens");
+        limit("Input tokens", "input-tokens");
+        limit("Output tokens", "output-tokens");
+    }
+
+    if (m_tokensIn || m_tokensOut) {
+        any = true;
+        line("This chat", QStringLiteral("%1 tokens in · %2 out, since it was opened")
+                              .arg(locale.toString(m_tokensIn), locale.toString(m_tokensOut)));
+    }
+    if (!any)
+        m_usageRows->addWidget(subtleLine("Limits and token counts show here after the first reply."));
+}
+
+void ChatPage::drawActive() {
+    clearList(m_activeList);
+    m_activeList->addWidget(heading("Reply"));
+    if (m_turnActive && !m_turns.isEmpty()) {
+        const WorkTurn &t = m_turns.last();
+        QStringList bits;
+        if (t.steps)
+            bits << (t.steps == 1 ? QStringLiteral("1 tool call") : QStringLiteral("%1 tool calls").arg(t.steps));
+        if (t.reasoned)
+            bits << QStringLiteral("reasoning");
+        if (t.clock.isValid())
+            bits << seconds(t.clock.elapsed() / 1000.0);
+        auto *now = new QLabel(QStringLiteral("<b>%1</b><br><span style='color:%2'>%3</span>")
+                                   .arg(t.prompt.left(200).toHtmlEscaped(), style::subtleColor(),
+                                        bits.isEmpty() ? QStringLiteral("starting…") : bits.join(QStringLiteral(" · "))));
+        now->setObjectName("jobCard");
+        now->setWordWrap(true);
+        m_activeList->addWidget(now);
+        if (!m_workInline) {
+            auto *open = new QToolButton;
+            open->setObjectName("showMore");
+            open->setText("Show its work");
+            connect(open, &QToolButton::clicked, this, [this] { showWork(int(m_turns.size()) - 1); });
+            m_activeList->addWidget(open, 0, Qt::AlignLeft);
+        }
+    } else {
+        m_activeList->addWidget(subtleLine(m_turnActive ? QStringLiteral("Starting…") : QStringLiteral("No reply is being written.")));
+    }
+    m_activeList->addWidget(heading("Worker jobs"));
+    int shown = 0;
+    for (const QJsonValue &v : m_jobs["jobs"].toArray()) {
+        const QJsonObject j = v.toObject();
+        if (j["state"] == "running" || j["state"] == "queued") {
+            m_activeList->addWidget(jobCard(j, true));
+            ++shown;
+        }
+    }
+    if (!shown)
+        m_activeList->addWidget(subtleLine(m_config.workers.isEmpty() ? QStringLiteral("This chat has no workers (add some on the Chat tab).")
+                                                                    : QStringLiteral("None running or waiting.")));
+    m_activeList->addStretch(1);
+}
+
+void ChatPage::drawWorkers() {
+    clearList(m_workersList);
+    QJsonArray workers = m_jobs["workers"].toArray();
+    if (workers.isEmpty())                       // the delegate server has not started yet
+        for (const WorkerChoice &w : m_config.workers)
+            workers.append(QJsonObject{{"name", w.model.section('/', -1)}, {"label", w.model}});
+    if (workers.isEmpty()) {
+        m_workersList->addWidget(subtleLine("This chat has no workers. Add some on the Chat tab."));
+        m_workersList->addStretch(1);
+        return;
+    }
+    const QJsonArray jobs = m_jobs["jobs"].toArray();
+    for (const QJsonValue &wv : workers) {
+        const QJsonObject w = wv.toObject();
+        const QString name = w["name"].toString();
+        QList<QJsonObject> mine;
+        QHash<QString, int> counts;
+        for (const QJsonValue &jv : jobs)
+            if (jv.toObject()["worker"].toString() == name) {
+                mine.prepend(jv.toObject());     // newest first
+                ++counts[jv.toObject()["state"].toString()];
+            }
+        QStringList tally;
+        for (const char *st : {"running", "queued", "done", "failed", "cancelled"})
+            if (counts.value(QLatin1String(st)))
+                tally << QStringLiteral("%1 %2").arg(counts.value(QLatin1String(st))).arg(QLatin1String(st));
+        auto *head = new QLabel(QStringLiteral("<b>%1</b><br><span style='color:%2'>%3</span>")
+                                    .arg(w["label"].toString(name).toHtmlEscaped(), style::subtleColor(),
+                                         (w["hint"].toString().isEmpty() ? QString() : w["hint"].toString().toHtmlEscaped() + "<br>") +
+                                             (tally.isEmpty() ? QStringLiteral("no jobs yet") : tally.join(QStringLiteral(" · ")))));
+        head->setObjectName("workerCard");
+        head->setWordWrap(true);
+        m_workersList->addWidget(head);
+        for (const QJsonObject &j : std::as_const(mine))
+            m_workersList->addWidget(jobCard(j, false));
+    }
+    m_workersList->addStretch(1);
 }
 
 void ChatPage::appendAnswer(const QString &text) {

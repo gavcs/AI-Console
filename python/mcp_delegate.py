@@ -9,7 +9,8 @@ worker can use MCP tools just like the main session.
 A worker of kind "claude-code" is Claude Code instead, on the user's own
 login: each task is one `claude -p` run, with the same MCP servers (never this
 delegate server, so a worker cannot hand tasks on) and none of Claude Code's
-own tools.
+own tools. A worker of kind "codex" is OpenAI Codex on the user's ChatGPT
+login, the same way: one `codex exec` run per task (see codex_agent.py).
 
     python3 mcp_delegate.py --config delegate.json
 
@@ -26,6 +27,8 @@ Config file (JSON), written by the app:
     ],
     "mcp_servers": [ ...same entries as "mcp_servers" in agent.py's session config... ],
     "max_jobs": 4,                       (optional: how many jobs may run at once)
+    "status_file": "/path/jobs.json",    (optional: kept up to date with the workers and their jobs,
+                                          for the app to show; written whole, then renamed into place)
     "system": "optional extra system prompt for workers"
   }
 `name` is unique; `api_key` may be empty. API keys are never printed, logged or
@@ -124,8 +127,9 @@ class Worker:
     model: str
     api_key: str = ""
     effort: str = ""
-    kind: str = "api"                   # "api" (OpenAI-compatible) or "claude-code"
+    kind: str = "api"                   # "api" (OpenAI-compatible), "claude-code" or "codex"
     claude: str = ""                    # kind "claude-code": the claude command
+    codex: str = ""                     # kind "codex": the codex command
     subagents: bool = False             # kind "claude-code": may use Claude Code's own sub-agents
     hint: str = ""                      # what it is suited to (for the main model)
     max_parallel: int = 0               # its own limit on jobs at once (0: none); 1 for a local server,
@@ -140,6 +144,7 @@ class Settings:
     raw_mcp_servers: list[dict[str, Any]] = field(default_factory=list)   # as in the file, for Claude Code
     max_jobs: int = 4
     system: str = ""
+    status_file: str = ""
     secrets: list[str] = field(default_factory=list)   # every api_key, to blank out of any output
 
     @classmethod
@@ -149,6 +154,7 @@ class Settings:
         s = cls(mcp_servers=[MCPServerConfig.from_json(m) for m in raw.get("mcp_servers", [])],
                 raw_mcp_servers=list(raw.get("mcp_servers", [])),
                 max_jobs=max(1, int(raw.get("max_jobs", 4) or 4)),
+                status_file=str(raw.get("status_file", "") or ""),
                 system=str(raw.get("system", "") or ""))
         for w in raw.get("workers", []):
             name = str(w.get("name", "")).strip()
@@ -163,6 +169,7 @@ class Settings:
                                      base_url=str(w.get("base_url", "") or Config.base_url).rstrip("/"),
                                      model=str(w["model"]), api_key=key, effort=str(w.get("effort", "") or ""),
                                      kind=str(w.get("kind", "") or "api"), claude=str(w.get("claude", "") or ""),
+                                     codex=str(w.get("codex", "") or ""),
                                      subagents=bool(w.get("subagents", False)), hint=str(w.get("hint", "") or ""),
                                      max_parallel=max(0, int(w.get("max_parallel", 0) or 0)))
             if key:
@@ -214,6 +221,9 @@ class Job:
     waits: bool = False                 # it was queued when it was handed out
     effort: str = ""                    # how hard it is thought about ("" = the worker's usual)
     queued_for: float = 0.0             # seconds it waited before it started
+    created_at: float = field(default_factory=time.time)    # wall-clock times, for the status file
+    started_at: float = 0.0
+    finished_at: float = 0.0
     answer: str = ""
     error: str = ""
     tool_calls: int = 0
@@ -367,6 +377,58 @@ class Pool:
             raise RuntimeError(f"Claude Code: {data.get('result') or data.get('subtype') or 'error'}")
         return str(data.get("result") or "")
 
+    async def _run_codex(self, job: Job) -> str:
+        """Run one task as `codex exec`; returns its answer, or raises with Codex's reason."""
+        from codex_agent import exec_command   # the same command line a Codex chat uses
+
+        w = job.worker
+        if not w.codex:
+            raise RuntimeError("the codex command was not found; install it (npm install -g @openai/codex) "
+                               "and sign in with codex login")
+        system = WORKER_SYSTEM + f"\n\nYou are the model {w.model or 'Codex'}." \
+            + (f"\n\n{SETTINGS.system}" if SETTINGS.system.strip() else "")
+        message = f"Context:\n{job.context.strip()}\n\nTask:\n{job.task.strip()}" if job.context.strip() \
+            else job.task.strip()
+        effort = CLAUDE_EFFORT.get(job.effort, "") or w.effort     # Codex takes Claude's levels: low..max
+        cmd = exec_command(w.codex, model=w.model, effort=effort, servers=SETTINGS.raw_mcp_servers,
+                           instructions=system, subagents=w.subagents, ephemeral=True)
+        with tempfile.TemporaryDirectory(prefix="ai-console-worker-") as workdir:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, cwd=workdir, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE, limit=64 * 1024 * 1024)
+            assert proc.stdin and proc.stdout and proc.stderr
+            proc.stdin.write(message.encode("utf-8"))
+            await proc.stdin.drain()
+            proc.stdin.close()
+            err_task = asyncio.create_task(proc.stderr.read())
+            texts: list[str] = []
+            failed = ""
+            try:
+                async for raw in proc.stdout:
+                    with contextlib.suppress(ValueError):
+                        ev = json.loads(raw)
+                        item = ev.get("item") or {}
+                        if ev.get("type") == "item.started" and item.get("type") == "mcp_tool_call":
+                            job.tool_calls += 1
+                            job.last_tool = f"{item.get('server', '')}__{item.get('tool', '')}"
+                            write_status()
+                        elif ev.get("type") == "item.completed" and item.get("type") == "agent_message":
+                            texts.append(str(item.get("text") or ""))
+                        elif ev.get("type") in ("turn.failed", "error"):
+                            failed = str((ev.get("error") or {}).get("message") or ev.get("message") or ev["type"])
+                await proc.wait()
+            except asyncio.CancelledError:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                await proc.wait()
+                raise
+            err = (await err_task).decode("utf-8", "replace").strip()
+        if failed:
+            raise RuntimeError(f"Codex: {failed}")
+        if proc.returncode and not texts:
+            raise RuntimeError("Codex: " + (err.splitlines()[-1] if err else f"exit code {proc.returncode}"))
+        return "\n\n".join(t for t in texts if t.strip())
+
     async def _work(self, job: Job) -> None:
         agent: AsyncAgent | None = None
         if self._slots is None:                 # (made on this loop, which runs every job)
@@ -384,21 +446,23 @@ class Pool:
                     own.release()
                 raise
         except asyncio.CancelledError:          # cancelled while it waited
-            job.state, job.finished = "cancelled", time.monotonic()
+            job.state, job.finished, job.finished_at = "cancelled", time.monotonic(), time.time()
             _log(f"job {job.id} ({job.worker.name}): cancelled while queued")
+            write_status()
             return
         now = time.monotonic()
         job.queued_for = now - job.started      # (started was when it was handed out)
-        job.state, job.started = "running", now
+        job.state, job.started, job.started_at = "running", now, time.time()
+        write_status()
         try:
             registry = await self._tools()
             w = job.worker
-            if w.kind == "claude-code":
-                answer = await self._run_claude(job)
+            if w.kind in ("claude-code", "codex"):
+                answer = await (self._run_claude(job) if w.kind == "claude-code" else self._run_codex(job))
                 if answer.strip():
                     job.state, job.answer = "done", scrub(answer)
                 else:
-                    job.state, job.error = "failed", "Claude Code answered with nothing"
+                    job.state, job.error = "failed", f"{'Claude Code' if w.kind == 'claude-code' else 'Codex'} answered with nothing"
                 return
             system = WORKER_SYSTEM + f"\n\nYou are the model {w.model}." \
                 + (f"\n\n{SETTINGS.system}" if SETTINGS.system.strip() else "")
@@ -410,6 +474,7 @@ class Pool:
                 if ev["type"] == "tool_call":
                     job.tool_calls += 1
                     job.last_tool = str(ev.get("name", ""))
+                    write_status()
                 elif ev["type"] == "error":
                     errors.append(str(ev.get("message", "")))
 
@@ -445,7 +510,8 @@ class Pool:
             self._slots.release()
             if own is not None:
                 own.release()
-            job.finished = time.monotonic()
+            job.finished, job.finished_at = time.monotonic(), time.time()
+            write_status()
             if agent is not None:
                 try:
                     await agent.http.aclose()
@@ -484,8 +550,9 @@ class Pool:
             job = Job(id=self.next_id, worker=worker, task=task, context=context, effort=effort)
             self.next_id += 1
             self.jobs[job.id] = job
-        job.future = asyncio.run_coroutine_threadsafe(self._work(job), self.loop)
         job.waits = waits
+        write_status()
+        job.future = asyncio.run_coroutine_threadsafe(self._work(job), self.loop)
         _log(f"job {job.id} {'queued' if waits else 'started'} on {worker.name}")
         return job
 
@@ -521,6 +588,32 @@ class Pool:
 
 
 POOL: Pool | None = None
+_STATUS_LOCK = threading.Lock()
+
+
+def write_status() -> None:
+    """Keep SETTINGS.status_file up to date: the workers, and every job with its state and times
+    (wall-clock, so the reader can count up a running job's time). Never raises."""
+    if not SETTINGS.status_file:
+        return
+    jobs = []
+    for j in list(POOL.jobs.values()) if POOL else []:
+        jobs.append({"id": j.id, "worker": j.worker.name, "state": j.state, "effort": j.effort,
+                     "task": scrub(j.task.strip())[:300], "created_at": j.created_at,
+                     "started_at": j.started_at, "finished_at": j.finished_at,
+                     "queued_s": round(j.queued_for, 1), "tool_calls": j.tool_calls, "last_tool": j.last_tool,
+                     "error": scrub(j.error)[:300], "answer": scrub(j.answer.strip())[:600]})
+    workers = [{"name": w.name, "label": w.label, "model": w.model, "kind": w.kind, "hint": w.hint,
+                "max_parallel": w.max_parallel, "subagents": w.subagents} for w in SETTINGS.workers.values()]
+    data = {"updated": time.time(), "max_jobs": SETTINGS.max_jobs, "workers": workers, "jobs": jobs}
+    try:
+        with _STATUS_LOCK:
+            tmp = SETTINGS.status_file + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+            os.replace(tmp, SETTINGS.status_file)
+    except OSError as e:
+        _log(f"cannot write the status file: {type(e).__name__}")
 
 
 def pool() -> Pool:
@@ -545,11 +638,12 @@ def list_workers() -> str:
         if w.hint:
             line += f". Suited to: {w.hint}"
         if w.subagents:
-            line += ". Can use Claude Code's own sub-agents for parts of a task"
+            line += (". Can use Codex's own sub-agents for parts of a task" if w.kind == "codex"
+                     else ". Can use Claude Code's own sub-agents for parts of a task")
         if w.max_parallel:
             line += (f". Takes {w.max_parallel} job at a time (more wait their turn)" if w.max_parallel == 1
                      else f". Takes up to {w.max_parallel} jobs at a time")
-        line += (". Effort: low to max (\"off\" is its lowest level, low)" if w.kind == "claude-code"
+        line += (". Effort: low to max (\"off\" is its lowest level, low)" if w.kind in ("claude-code", "codex")
                  else ". Effort: off (no reasoning, fastest) to high")
         times = [j.finished - j.started for j in pool().jobs.values()
                  if j.worker.name == w.name and j.state == "done" and j.finished] if POOL else []
@@ -709,6 +803,7 @@ def main(argv: list[str] | None = None) -> int:
         _log(f"cannot read the config {args.config}: {type(e).__name__}")
         return 2
     _log(f"{len(SETTINGS.workers)} worker(s): {', '.join(SETTINGS.workers) or 'none'}")
+    write_status()                              # the workers, before any job
     try:
         mcp.run(transport="stdio")
     except KeyboardInterrupt:

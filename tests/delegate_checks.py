@@ -85,7 +85,9 @@ async def run(config, log_path):
                                        args=[os.path.join(ROOT, "python", "mcp_delegate.py"), "--config", config],
                                        # as under Claude Code, which marks what it starts
                                        env={**os.environ, "CLAUDECODE": "1",
-                                            "FAKE_CLAUDE_CAPTURE": os.path.join(TMP, "claude_worker_cap.json")},
+                                            "FAKE_CLAUDE_CAPTURE": os.path.join(TMP, "claude_worker_cap.json"),
+                                            "FAKE_CODEX_CAPTURE": os.path.join(TMP, "codex_worker_cap.json"),
+                                            "CODEX_HOME": os.path.join(TMP, "codex_home")},
                                        cwd=TMP)
         async with stdio_client(params, errlog=log) as (read, write):
             async with ClientSession(read, write) as session:
@@ -157,6 +159,18 @@ async def run(config, log_path):
                 check("You are the model claude-haiku-5-5." in argv[argv.index("--append-system-prompt") + 1]
                       and "Context:\nA test." in cap["stdin"], "it is told what it is, and given the context")
                 del mcp
+
+                # a Codex worker: one `codex exec` run per task, not kept in Codex's history
+                text = await call(session, "job_result", wait_seconds=30, job=job_id(
+                    await call(session, "delegate", task="Say hi.", worker="gpt-6-luna", effort="max")))
+                cx = json.load(open(os.path.join(TMP, "codex_worker_cap.json")))[-1]
+                configs = [cx["argv"][i + 1] for i, x in enumerate(cx["argv"]) if x == "-c"]
+                check(": done" in text and "codex says: Say hi." in text, "a Codex worker runs the task and answers")
+                check("--ephemeral" in cx["argv"] and "--subagents" in cx["argv"]
+                      and cx["argv"][cx["argv"].index("-m") + 1] == "gpt-6-luna" and 'model_reasoning_effort="max"' in configs
+                      and any(c.startswith("mcp_servers.files.command=") for c in configs)
+                      and not any(c.startswith("mcp_servers.delegate") for c in configs),
+                      "...as codex exec, not saved, with its sub-agents, model, effort and the session's MCP servers")
 
                 # effort, chosen per task by the main model
                 text = await call(session, "job_result", wait_seconds=30, job=job_id(
@@ -276,6 +290,24 @@ async def run(config, log_path):
                 check(": done" in text and "in the queue" in text,
                       "when the first is done the second runs, and its time says how long it waited")
 
+                # the status file the app shows: workers and jobs, kept up to date
+                status = json.load(open(os.path.join(TMP, "delegate_jobs.json")))
+                states = {j["id"]: j["state"] for j in status["jobs"]}
+                names = [w["name"] for w in status["workers"]]
+                check("alpha" in names and "epsilon" in names and status["max_jobs"] == 2,
+                      "the status file lists the workers")
+                check(len(states) >= 10 and {"done", "failed", "cancelled"} <= set(states.values())
+                      and all(j["finished_at"] >= j["started_at"] for j in status["jobs"] if j["finished_at"]),
+                      "...and every job, with its state and times")
+                live = job_id(await call(session, "delegate", task="a slow one please", worker="alpha"))
+                await asyncio.sleep(0.5)
+                status = json.load(open(os.path.join(TMP, "delegate_jobs.json")))
+                check(any(str(j["id"]) == live and j["state"] == "running" and j["started_at"] > 0
+                          for j in status["jobs"]), "a running job shows as running, as it runs")
+                await call(session, "cancel_job", job=live)
+                status_text = open(os.path.join(TMP, "delegate_jobs.json")).read()
+                check(KEY not in status_text, "the API key is not in the status file")
+
     check(not any(KEY in r for r in results), "the API key appears in no tool result")
     check(KEY not in open(log_path).read(), "the API key appears in no log line")
 
@@ -302,6 +334,8 @@ def main():
                      "model": "delta-model"},
                     {"name": "epsilon", "label": "One at a time", "base_url": f"http://127.0.0.1:{port_e}/v1",
                      "model": "epsilon-model", "max_parallel": 1},
+                    {"name": "gpt-6-luna", "label": "OpenAI Codex · GPT-6-Luna", "kind": "codex",
+                     "codex": os.path.join(ROOT, "tests", "fake_codex.py"), "model": "gpt-6-luna", "subagents": True},
                     {"name": "claude-haiku-5-5", "label": "Claude Code · Haiku 5.5", "kind": "claude-code",
                      "claude": os.path.join(ROOT, "tests", "fake_claude.py"), "model": "claude-haiku-5-5",
                      "effort": "low", "subagents": True, "hint": "fast and light: simple, well-defined tasks"},
@@ -309,6 +343,7 @@ def main():
                 "mcp_servers": [{"name": "files", "transport": "stdio", "command": sys.executable,
                                  "args": [os.path.join(ROOT, "python", "mcp_files.py"), "--root", TMP]}],
                 "max_jobs": 2,
+                "status_file": os.path.join(TMP, "delegate_jobs.json"),
                 "system": "Extra worker instructions.",
             }, f)
         print("delegate")

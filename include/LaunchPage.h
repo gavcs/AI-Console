@@ -84,6 +84,9 @@ private:
     void importServers();
     void applyServers(const QList<ServerConfig> &servers);
     void probeAll();
+    void probeProvider(const ProviderConfig &p);
+    void showWorkerStatus();             // each worker row: is its model server up, and a Start button if not
+    LaunchConfig workerConfig(const WorkerChoice &w) const;   // the settings that start that worker's server
     void setProviderStatus(const QString &providerId, bool up, const QStringList &models, const QString &error);
     void showProviderStatus();
     void setToolStatus(const QString &name, bool up);
@@ -98,6 +101,8 @@ private:
     void    showModel(const QString &id);
     void addWorkerRow(const WorkerChoice &w);
     void fillWorkerModels(int row, const QString &keep);
+    bool takenByOtherRow(int row, const QString &provider, const QString &model) const;
+    WorkerChoice unusedWorker() const;
     QList<WorkerChoice> workerChoices() const;
     void setWorkers(const QList<WorkerChoice> &workers);
     void updateWorkersBox();
@@ -122,6 +127,9 @@ private:
         QWidget   *row      = nullptr;
         QComboBox *provider = nullptr;
         QComboBox *model    = nullptr;
+        QLabel      *status = nullptr;
+        QPushButton *server = nullptr;   // Start server / Server log, for a local server
+        QCheckBox   *subagents = nullptr;   // Claude Code: may use its own sub-agents
     };
     QList<WorkerRow> m_workerRows;
     QVBoxLayout     *m_workerLayout = nullptr;

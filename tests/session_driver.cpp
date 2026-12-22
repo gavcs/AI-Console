@@ -180,6 +180,7 @@ static bool listening(int port) {
 // ---- closing the app: nothing it started is left behind -----------------------
 
 static ProviderConfig &localProvider();
+static QJsonObject readJson(const QString &path);
 
 // A little HTTP server that starts listening at once (tests/quick_server.py;
 // `python3 -m http.server` can take ~35 s to on GitHub's macOS runners).
@@ -253,8 +254,78 @@ static void checkShutdown() {
         for (ProcessPage *page : window.findChildren<ProcessPage *>())      // the page of "kept" was only shown idle
             if (page->output().contains("already answers"))
                 byText<QPushButton>(page, "Run again")->click();
-        pickProvider(launch, "local");
-        emit launch->serverPageRequested(launch->config(), false);
+        // The model server is started from a worker's row: the model answering is
+        // Claude Code, and a worker runs on the local server, which is not up yet.
+        const QByteArray portOverride = qgetenv("AI_CONSOLE_SERVER_PORT");
+        qunsetenv("AI_CONSOLE_SERVER_PORT");     // so the worker's server is looked for on its own port
+        localProvider().baseUrl = QStringLiteral("http://127.0.0.1:%1/v1").arg(workerPort);
+        pickProvider(launch, "claude-code");
+        LaunchConfig withWorker = launch->config();
+        withWorker.workers = {{"local", "worker-model"}};
+        launch->setConfig(withWorker);
+        auto workerButton = [&] { return launch->findChild<QPushButton *>("workerServer"); };
+        auto workerStatus = [&] {
+            QLabel *l = launch->findChild<QLabel *>("workerStatus");
+            return l ? l->text() : QString();
+        };
+        check(waitFor([&] { return workerButton() && workerButton()->isVisibleTo(launch) &&
+                                   workerButton()->text() == "Start server" && workerStatus().contains("not running"); },
+                      5000),
+              "a worker whose local model server is down: \"not running\", and Start server next to it");
+        for (ProcessPage *page : window.findChildren<ProcessPage *>())   // back to the start page, for the picture
+            if (page->isVisible())
+                emit page->backRequested();
+        shot(window, "0-worker-not-running");
+        if (workerButton())
+            workerButton()->click();
+        qputenv("AI_CONSOLE_SERVER_PORT", portOverride);
+
+        // Workers: never the same one twice, and Claude Code can be one.
+        LaunchConfig twice = launch->config();
+        twice.workers = {{"claude-code", "claude-sonnet-5-5"}, {"claude-code", "claude-sonnet-5-5"}, {"local", "worker-model"}};
+        launch->setConfig(twice);
+        waitFor([] { return false; }, 100);
+        int rows = 0;
+        for (QLabel *l : launch->findChildren<QLabel *>("workerStatus"))
+            rows += l->isVisibleTo(launch);
+        check(launch->config().workers.size() == 2 && rows == 2,
+              "the same worker given twice is added once");
+        QPushButton *addWorker = byText<QPushButton>(launch, "Add worker");
+        const int before = int(launch->config().workers.size());
+        addWorker->click();
+        waitFor([] { return false; }, 100);
+        const QList<WorkerChoice> now = launch->config().workers;
+        check(now.size() == before + 1 && QSet<QString>{now[0].model, now[1].model, now[2].model}.size() == 3,
+              "Add worker picks a model that is not a worker yet");
+        check(now.contains(WorkerChoice{"local", "worker-model"}), "a model typed into a worker's box is kept");
+        bool claudeStatus = false;
+        for (QLabel *l : launch->findChildren<QLabel *>("workerStatus"))
+            claudeStatus |= l->isVisibleTo(launch) && l->text().contains("on your login");
+        check(claudeStatus && now.first().provider == "claude-code", "Claude Code can be a worker, on your login");
+        int subagentBoxes = 0;
+        for (QCheckBox *b : launch->findChildren<QCheckBox *>("workerSubagents"))
+            subagentBoxes += b->isVisibleTo(launch) && !b->isChecked();
+        check(subagentBoxes == 2, "Claude Code workers (only) have a Sub-agents option, off at first");
+        for (ProcessPage *page : window.findChildren<ProcessPage *>())   // back to the start page, for the picture
+            if (page->isVisible())
+                emit page->backRequested();
+        shot(window, "0b-workers");
+        LaunchConfig withClaude = launch->config();
+        withClaude.workers = {{"claude-code", "claude-sonnet-5-5", true}, {"local", "mlx-community/Qwen3.5-9B-MLX-4bit"}};
+        const QJsonObject delegate = commands::delegateServer(withClaude, {});
+        const QJsonObject written = readJson(paths::dataDir() + "/delegate.json");
+        const QJsonObject worker = written["workers"].toArray().first().toObject();
+        const QJsonObject local = written["workers"].toArray().last().toObject();
+        check(!delegate.isEmpty() && worker["kind"] == "claude-code" && worker["model"] == "claude-sonnet-5-5" &&
+                  worker["label"] == "Claude Code · Sonnet 5.5" && !worker["claude"].toString().isEmpty() &&
+                  worker["subagents"].toBool(),
+              "a Claude Code worker is handed to the delegate server with the claude command to run, and sub-agents");
+        check(worker["hint"].toString().startsWith("strong and quick") &&
+                  local["hint"].toString().startsWith("a small model (9B) on this Mac") &&
+                  local["max_parallel"].toInt() == 1 && !worker.contains("max_parallel"),
+              "each worker comes with what it is suited to: Sonnet strong and quick, a 9B local model small tasks");
+        launch->setConfig(withClaude);
+        check(launch->config().workers.first().subagents, "the Sub-agents choice is kept with the worker");
         check(waitFor([&] { return listening(servicePort); }, 15000), "the service is started from the app");
         check(waitFor([&] { return listening(workerPort); }, 15000), "the model server is started, and starts its worker");
         if (!listening(servicePort) || !listening(workerPort))
@@ -559,6 +630,8 @@ int main(int argc, char **argv) {
         check(speakers(chat) == 2, "earlier turn shown again after the restart");
         check(say(chat, "second question"), "second turn answered by Claude Code");
         check(byText<QToolButton>(chat, "Thought for") != nullptr, "Claude's reasoning shown as a Thinking block");
+        check(notes(chat, "⚙ demo · lookup  q x") == 1 && notes(chat, "↳ found x") == 1,
+              "Claude's tool call shown by its server and tool, then its answer");
         check(list->count() == 1, "still one saved chat");
         shot(window, "4-chat-claude");
 

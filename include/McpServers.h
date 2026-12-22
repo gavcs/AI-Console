@@ -449,23 +449,72 @@ inline const McpTool *findTool(const QString &name) {
 // workers: its config file (with the workers' API keys, so readable by you
 // only) and the server entry for the session. Workers get the same MCP
 // servers as the session's own model.
+// What a worker is suited to, for the main model to share out work by: from
+// the Claude model's tier, or the size in a model's name ("Qwen3.5-9B" is 9B).
+// Empty when there is nothing sound to say.
+inline QString workerHint(const ProviderConfig &p, const QString &model) {
+    if (p.isClaudeCode()) {
+        if (model.contains(QLatin1String("opus")))
+            return QStringLiteral("the most capable: hard reasoning, design, large or subtle tasks");
+        if (model.contains(QLatin1String("sonnet")))
+            return QStringLiteral("strong and quick: most coding, analysis and writing");
+        if (model.contains(QLatin1String("haiku")))
+            return QStringLiteral("fast and light: simple, well-defined tasks");
+        return {};
+    }
+    double billions = 0;
+    static const QRegularExpression size(QStringLiteral("(\\d+(?:\\.\\d+)?)[bB](?![a-zA-Z])"));
+    for (auto it = size.globalMatch(model.section('/', -1)); it.hasNext();)
+        billions = it.next().captured(1).toDouble();
+    const QString b = QString::number(billions);
+    if (isLocal(p)) {
+        if (billions > 0 && billions <= 15)
+            return QStringLiteral("a small model (%1B) on this Mac, slower and less capable than a cloud model: "
+                                  "small, simple, self-contained tasks").arg(b);
+        if (billions > 0)
+            return QStringLiteral("a %1B model on this Mac: routine work that does not need the strongest model").arg(b);
+        return QStringLiteral("a model on this Mac: routine, self-contained tasks");
+    }
+    if (billions > 0 && billions <= 15)
+        return QStringLiteral("a small model (%1B): simple, well-defined tasks").arg(b);
+    return {};
+}
+
 inline QJsonObject delegateServer(const LaunchConfig &c, const QJsonArray &servers) {
     QJsonArray workers;
     QStringList names;
     for (const WorkerChoice &w : c.workers) {
         const ProviderConfig *p = settings::findProvider(w.provider);
-        if (!p || !p->isApi() || w.model.isEmpty())
+        if (!p || !(p->isApi() || p->isClaudeCode()) || w.model.isEmpty())
             continue;
         QString name = w.model.section('/', -1);
         if (names.contains(name))
             name = p->id + '/' + name;
         names << name;
-        workers.append(QJsonObject{{"name", name},
-                                   {"label", QStringLiteral("%1 · %2").arg(p->name, w.model)},
-                                   {"base_url", serverBaseUrl(*p)},
-                                   {"api_key", p->apiKey},
-                                   {"model", w.model},
-                                   {"effort", QString()}});
+        if (p->isClaudeCode()) {   // Claude Code on the user's login: one `claude -p` per task
+            const QString shown = claude::name(w.model).isEmpty() ? w.model : claude::name(w.model);
+            workers.append(QJsonObject{{"name", name},
+                                       {"label", QStringLiteral("Claude Code · %1").arg(shown)},
+                                       {"kind", "claude-code"},
+                                       {"claude", findClaude()},
+                                       {"model", w.model},
+                                       {"subagents", w.subagents},
+                                       {"hint", workerHint(*p, w.model)},
+                                       {"effort", QString()}});
+            continue;
+        }
+        QJsonObject worker{{"name", name},
+                           {"label", QStringLiteral("%1 · %2").arg(p->name, w.model)},
+                           {"base_url", serverBaseUrl(*p)},
+                           {"api_key", p->apiKey},
+                           {"model", w.model},
+                           {"hint", workerHint(*p, w.model)},
+                           {"effort", QString()}};
+        // A model server on this Mac answers one request at a time (vllm-mlx
+        // answers any other at once, with nothing): its jobs take turns.
+        if (isLocal(*p))
+            worker["max_parallel"] = 1;
+        workers.append(worker);
     }
     if (workers.isEmpty())
         return {};

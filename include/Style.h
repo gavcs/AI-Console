@@ -315,6 +315,8 @@ QLabel#speaker { color: %subtle; font-size: 11px; font-weight: 700; }
 QFrame#userBubble { background: %bubble; border-radius: 12px; }
 QTextBrowser { background: transparent; border: none; }
 QTextBrowser#note { font-family: Menlo, Monaco, monospace; font-size: 11px; }
+QToolButton#showMore { color: %accent; font-size: 11px; padding: 0 2px; border: none; background: transparent; }
+QToolButton#showMore:hover { text-decoration: underline; }
 QFrame#chip { background: %hover; border-radius: 8px; }
 
 /* the effort scale (EffortScale): #effortSlider and the level's name #effortName; chat model picker #chatModel */

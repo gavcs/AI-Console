@@ -172,14 +172,38 @@ to.
 ## Workers
 
 A session's model can hand tasks to other models: the **Workers** box on the
-start page lists them (any API provider's models; **Add worker**). The model
-then gets four tools from a small MCP server the app adds
+start page lists them (Claude Code's models, or any API provider's; **Add worker**
+adds one that is not a worker yet, and a model can be a worker only once). The model
+then gets five tools from a small MCP server the app adds
 (`python/mcp_delegate.py`): `list_workers`, `delegate` (start a task on a
-worker), `job_result` (wait for it, up to two minutes per call) and
-`cancel_job`. A task runs in the background, so the model can start several
-and collect them; each worker runs its task as its own agent, with the same
-MCP servers as the session. So Claude Code can, for example, plan the work and
+worker), `job_result` (wait for one job, up to two minutes per call),
+`next_result` (wait for whichever job finishes first) and `cancel_job`. A task
+runs in the background, so the model can hand out several and take the results
+as they come. Four run at once; more wait in a queue (up to 20) and start as
+others finish. Each worker runs its task as its own agent, with the same MCP
+servers as the session. So Claude Code can, for example, plan the work and
 have an OpenAI model or a local model do parts of it.
+
+`list_workers` also says what each worker is suited to, and how long its last
+jobs took, and asks the model to match tasks to workers: demanding work to the
+strongest (Opus: hard reasoning and design; Sonnet: most coding and analysis),
+small, well-defined work to Haiku or to a small local model (judged by the size
+in its name, e.g. the 9B in `Qwen3.5-9B`), whose answers it should check.
+
+Each worker's row shows whether its model server answers. For a local server
+that is not running, **Start server** next to it starts it with that worker's
+model (the provider's start command); once it runs, the button shows the
+server's log. **Start** asks first if a worker's server is down, and a task
+given to such a worker fails with a message saying so.
+
+A Claude Code worker runs each task as its own `claude -p`, on your Claude
+login, with the session's MCP servers and none of Claude Code's own tools. So
+Claude can hand work to Claude too, for example Opus planning and Haiku or
+Sonnet doing the parts. Tick **Sub-agents** on a Claude Code worker to let it
+split a task among Claude Code's own sub-agents (Claude models, one level deep:
+they cannot start more); each one uses your Claude plan too, so it is off at
+first. A worker never gets the delegate tool itself, so it cannot hand tasks
+on to other workers.
 
 Claude Code's own subagents can only run Claude models, which is why workers go
 through an MCP tool rather than through Claude Code itself.
@@ -329,8 +353,17 @@ theme's colours while it runs.
 - **Attach…** adds files to the next message: images go to the model as images
   (large ones are scaled down first), text files are inlined, and other files
   are passed as a path that a tool can open.
-- Answers are rendered as Markdown; each tool call and its result is shown as
-  one line.
+- Answers are rendered as Markdown. Each code block is a card with its
+  language and a **Copy** link; right-click a reply for **Copy Code** or
+  **Copy as Markdown**. Copying a selection gives plain text with the line
+  breaks kept, and dragging a selection past the top or bottom of the
+  transcript scrolls it.
+- Each tool call is one line, with the tool and what it was asked (the command,
+  the file …; hover for all of it). Its result shows its first few lines, with
+  **Show all** for the rest.
+- Text fields take the usual macOS keys, including ⌘⌫ / ⌘⌦ (delete to the
+  start / end of the line) and ⌥↑ / ⌥↓ (by paragraph), and the **Edit** menu
+  has Undo, Cut, Copy, Paste and Select All.
 - Under the input are the **model picker** and the **effort scale**. Both apply
   from your next message on, in the same conversation; see below.
 

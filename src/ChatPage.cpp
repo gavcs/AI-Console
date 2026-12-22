@@ -32,6 +32,7 @@
 #include <functional>
 
 #include "EffortScale.h"
+#include "MessageView.h"
 #include "ProcessUtil.h"
 
 namespace {
@@ -111,69 +112,6 @@ QJsonObject fileAttachment(const QString &path, QString *err) {
     return o;
 }
 } // namespace
-
-// A piece of text in the transcript: as tall as its content (the page scrolls,
-// not the block), selectable, and able to show Markdown.
-class ChatMessageView : public QTextBrowser {
-public:
-    ChatMessageView() {
-        setFrameShape(QFrame::NoFrame);
-        setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-        setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);   // wide code blocks / tables
-        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-        setOpenExternalLinks(true);
-        setWordWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
-        viewport()->setAutoFillBackground(false);              // sit on the page's background
-        document()->setDocumentMargin(2);
-        connect(document()->documentLayout(), &QAbstractTextDocumentLayout::documentSizeChanged, this,
-                [this] { fitHeight(); });
-    }
-
-    void showMarkdown(const QString &markdown) {
-        // NoHTML: text such as <stdio.h> or <tool_call> is shown, not swallowed as a tag.
-        document()->setMarkdown(markdown, QTextDocument::MarkdownFeatures(QTextDocument::MarkdownDialectGitHub |
-                                                                         QTextDocument::MarkdownNoHTML));
-        fitHeight();
-    }
-
-    void showPlain(const QString &text) {
-        setPlainText(text);
-        fitHeight();
-    }
-
-    void dim() {   // secondary text: reasoning, tool activity
-        QPalette p = palette();
-        p.setColor(QPalette::Text, p.color(QPalette::PlaceholderText));
-        setPalette(p);
-    }
-
-protected:
-    void resizeEvent(QResizeEvent *e) override {
-        QTextBrowser::resizeEvent(e);
-        fitHeight();
-    }
-
-    // Vertical scrolling belongs to the page; only sideways scrolling of an
-    // over-wide block is handled here.
-    void wheelEvent(QWheelEvent *e) override {
-        const QPoint d = e->angleDelta();
-        if (std::abs(d.x()) > std::abs(d.y()) && horizontalScrollBar()->maximum() > 0)
-            QTextBrowser::wheelEvent(e);
-        else
-            e->ignore();
-    }
-
-private:
-    void fitHeight() {
-        int h = int(std::ceil(document()->size().height())) + 2 * frameWidth();
-        if (horizontalScrollBar()->maximum() > 0)
-            h += horizontalScrollBar()->sizeHint().height();
-        // Compare with the height we asked for, not height(): the layout may
-        // not have applied the previous request yet.
-        if (h != minimumHeight() || h != maximumHeight())
-            setFixedHeight(h);
-    }
-};
 
 // The model's reasoning: one line ("Thinking." -> ".." -> "..." while it is
 // still coming in, then "Thought for N s") that opens to show the text.
@@ -737,9 +675,9 @@ void ChatPage::handleEvent(const QJsonObject &ev) {
     } else if (type == "tool_call") {
         closeThinking();
         closeAnswer();
-        addNote(QStringLiteral("⚙ %1(%2)").arg(ev["name"].toString(), compactJson(ev["arguments"], 300)));
+        addToolCall(ev["name"].toString(), ev["arguments"]);
     } else if (type == "tool_result") {
-        addNote(QStringLiteral("↳ %1").arg(compactJson(ev["content"], 300)));
+        addToolResult(ev["content"]);
     } else if (type == "error") {
         closeThinking();
         closeAnswer();
@@ -960,13 +898,102 @@ void ChatPage::replay(const QString &messagesPath) {
                 addNote("[stopped]");
             for (const QJsonValue &call : m["tool_calls"].toArray()) {
                 const QJsonObject fn = call.toObject()["function"].toObject();
-                addNote(QStringLiteral("⚙ %1(%2)").arg(fn["name"].toString(), compactJson(fn["arguments"], 300)));
+                addToolCall(fn["name"].toString(), fn["arguments"]);
             }
         } else if (role == "tool") {
-            addNote(QStringLiteral("↳ %1").arg(compactJson(m["content"], 300)));
+            addToolResult(m["content"]);
         }
     }
     m_replayed = !messages.isEmpty();
+}
+
+// A tool call, by its name and the argument that says what it does (the
+// command, the file, the pattern ...); all of its arguments are in the tooltip.
+void ChatPage::addToolCall(const QString &name, const QJsonValue &arguments) {
+    QJsonObject args = arguments.toObject();
+    if (arguments.isString())                       // a saved conversation keeps them as JSON text
+        args = QJsonDocument::fromJson(arguments.toString().toUtf8()).object();
+    QString shown = name;
+    shown.replace(QLatin1String("__"), QStringLiteral(" · "));   // an MCP server's tool: "files · read_file"
+    QString what;
+    static const char *const keys[] = {"command", "file_path", "notebook_path", "path", "pattern", "url",
+                                       "query", "task", "description", "prompt", "name"};
+    for (const char *key : keys) {
+        const QJsonValue v = args.value(QLatin1String(key));
+        if (v.isString() && !v.toString().trimmed().isEmpty()) {
+            what = v.toString().simplified();
+            break;
+        }
+    }
+    if (what.isEmpty() && !args.isEmpty()) {
+        // Short arguments read as "job 1 · wait_seconds 60"; anything else stays JSON.
+        QStringList pairs;
+        for (auto it = args.constBegin(); it != args.constEnd(); ++it) {
+            const QJsonValue v = it.value();
+            if (v.isString() || v.isDouble() || v.isBool())
+                pairs << it.key() + QLatin1Char(' ') + v.toVariant().toString().simplified();
+            else
+                pairs.clear();
+            if (pairs.isEmpty())
+                break;
+        }
+        what = pairs.isEmpty() ? compactJson(args, 300) : pairs.join(QStringLiteral(" · "));
+    }
+    if (what.size() > 300)
+        what = what.left(300) + QStringLiteral("…");
+    auto *note = new ChatMessageView;
+    note->setObjectName("note");
+    note->dim();
+    note->showPlain(what.isEmpty() ? QStringLiteral("⚙ %1").arg(shown) : QStringLiteral("⚙ %1  %2").arg(shown, what));
+    if (!args.isEmpty())
+        note->setToolTip(QString::fromUtf8(QJsonDocument(args).toJson(QJsonDocument::Indented)).left(4000));
+    addBlock(note);
+}
+
+// What a tool answered: its first few lines, and a button that shows the rest.
+void ChatPage::addToolResult(const QJsonValue &content) {
+    QString text = (content.isString() ? content.toString() : compactJson(content, 1 << 20)).trimmed();
+    // MCP servers often wrap a tool's text answer as {"result": "..."}: show the text.
+    if (text.startsWith(QLatin1Char('{'))) {
+        const QJsonObject o = QJsonDocument::fromJson(text.toUtf8()).object();
+        if (o.size() == 1 && o.value(QLatin1String("result")).isString())
+            text = o.value(QLatin1String("result")).toString().trimmed();
+    }
+    if (text.isEmpty()) {
+        addNote(QStringLiteral("↳ (no output)"));
+        return;
+    }
+    const QStringList lines = text.split(QLatin1Char('\n'));
+    constexpr int kLines = 4, kChars = 400;
+    QString preview = lines.mid(0, kLines).join(QLatin1Char('\n'));
+    if (preview.size() > kChars)
+        preview = preview.left(kChars) + QStringLiteral("…");
+    if (preview == text) {
+        addNote(QStringLiteral("↳ ") + text);
+        return;
+    }
+    auto *box = new QWidget;
+    auto *layout = new QVBoxLayout(box);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+    auto *note = new ChatMessageView;
+    note->setObjectName("note");
+    note->dim();
+    note->showPlain(QStringLiteral("↳ ") + preview);
+    auto *more = new QToolButton;
+    more->setObjectName("showMore");
+    more->setAutoRaise(true);
+    more->setCheckable(true);
+    const QString all = lines.size() > kLines ? QStringLiteral("Show all %1 lines").arg(lines.size())
+                                              : QStringLiteral("Show all");
+    more->setText(all);
+    connect(more, &QToolButton::toggled, note, [note, more, preview, text, all](bool open) {
+        note->showPlain(QStringLiteral("↳ ") + (open ? text : preview));
+        more->setText(open ? QStringLiteral("Show less") : all);
+    });
+    layout->addWidget(note);
+    layout->addWidget(more, 0, Qt::AlignLeft);
+    addBlock(box);
 }
 
 void ChatPage::addNote(const QString &text) {

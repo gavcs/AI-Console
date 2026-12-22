@@ -200,6 +200,27 @@ void MainWindow::buildMenus() {
     prefs->setMenuRole(QAction::PreferencesRole);
     QAction *about = file->addAction("About AI Console", this, &MainWindow::showAbout);
     about->setMenuRole(QAction::AboutRole);
+
+    // Edit: the usual commands, for whichever text has the focus (a message in
+    // the chat, the message box, a field). A text field takes these keys itself
+    // first; the menu is for the mouse, for text that is only selectable, and
+    // so that macOS adds its own entries (Emoji & Symbols, Dictation).
+    QMenu *edit = menuBar()->addMenu("Edit");
+    auto command = [edit](const QString &name, QKeySequence::StandardKey key, const char *slot) {
+        QAction *a = edit->addAction(name, edit, [slot] {
+            QWidget *w = QApplication::focusWidget();
+            if (w && w->metaObject()->indexOfSlot(QByteArray(slot) + "()") >= 0)
+                QMetaObject::invokeMethod(w, slot);
+        });
+        a->setShortcut(key);
+    };
+    command("Undo", QKeySequence::Undo, "undo");
+    command("Redo", QKeySequence::Redo, "redo");
+    edit->addSeparator();
+    command("Cut", QKeySequence::Cut, "cut");
+    command("Copy", QKeySequence::Copy, "copy");
+    command("Paste", QKeySequence::Paste, "paste");
+    command("Select All", QKeySequence::SelectAll, "selectAll");
 }
 
 void MainWindow::openSettings() {

@@ -83,7 +83,10 @@ async def run(config, log_path):
     with open(log_path, "w") as log:
         params = StdioServerParameters(command=sys.executable,
                                        args=[os.path.join(ROOT, "python", "mcp_delegate.py"), "--config", config],
-                                       env=dict(os.environ), cwd=TMP)
+                                       # as under Claude Code, which marks what it starts
+                                       env={**os.environ, "CLAUDECODE": "1",
+                                            "FAKE_CLAUDE_CAPTURE": os.path.join(TMP, "claude_worker_cap.json")},
+                                       cwd=TMP)
         async with stdio_client(params, errlog=log) as (read, write):
             async with ClientSession(read, write) as session:
                 await session.initialize()
@@ -96,6 +99,11 @@ async def run(config, log_path):
                 text = await call(session, "list_workers")
                 check("alpha" in text and "Alpha worker" in text and "beta" in text and "Beta worker" in text,
                       "list_workers lists the workers with their labels")
+                check("tools of this session's MCP servers: files" in text,
+                      "and says which tools the workers have")
+                check("Suited to: fast and light" in text and "Match each task to a worker" in text
+                      and "sub-agents" in text,
+                      "and what each is suited to, which may use sub-agents, and to match tasks to workers")
 
                 # a quick job, with context
                 started = time.time()
@@ -113,6 +121,7 @@ async def run(config, log_path):
                 check(msgs[0]["role"] == "system" and "worker" in msgs[0]["content"]
                       and "Extra worker instructions." in msgs[0]["content"],
                       "the worker gets a worker system prompt, with the configured extra")
+                check("You are the model alpha-model." in msgs[0]["content"], "and is told which model it is")
                 user = msgs[-1]["content"] if isinstance(msgs[-1]["content"], str) else json.dumps(msgs[-1]["content"])
                 check(msgs[-1]["role"] == "user" and "We are doing arithmetic." in user
                       and "What is six times seven?" in user and len(msgs) == 2,
@@ -129,6 +138,26 @@ async def run(config, log_path):
                 check(": done" in text and "***" in text and KEY not in text,
                       "an API key in a worker's answer is blanked out")
 
+                # a Claude Code worker: one `claude -p` run per task
+                text = await call(session, "delegate", task="Say hi to the coordinator.", worker="claude-haiku-5-5",
+                                  context="A test.")
+                text = await call(session, "job_result", job=job_id(text), wait_seconds=30)
+                check(": done" in text and "claude worker answer: Say hi to the coordinator." in text,
+                      "a Claude Code worker runs the task and returns its answer")
+                cap = json.load(open(os.path.join(TMP, "claude_worker_cap.json")))
+                argv = cap["argv"]
+                check(argv[argv.index("--model") + 1] == "claude-haiku-5-5" and "--no-session-persistence" in argv
+                      and argv[argv.index("--effort") + 1] == "low" and argv[argv.index("--tools") + 1] == "Task",
+                      "with its model and effort, only Claude Code's sub-agents (it may use them), nothing saved")
+                mcp = json.load(open(argv[argv.index("--mcp-config") + 1])) if os.path.exists(
+                    argv[argv.index("--mcp-config") + 1]) else None
+                allowed = argv[argv.index("--allowedTools") + 1] if "--allowedTools" in argv else ""
+                check("mcp__files" in allowed and "Task" in allowed and "delegate" not in allowed,
+                      "it gets the session's MCP servers, and not the delegate server (no handing tasks on)")
+                check("You are the model claude-haiku-5-5." in argv[argv.index("--append-system-prompt") + 1]
+                      and "Context:\nA test." in cap["stdin"], "it is told what it is, and given the context")
+                del mcp
+
                 # errors
                 text = await call(session, "delegate", task="anything", worker="nobody")
                 check(text.startswith("ERROR") and "alpha" in text, "an unknown worker gives an error naming the workers")
@@ -137,6 +166,8 @@ async def run(config, log_path):
                 text = await call(session, "delegate", task="anything", worker="gamma")
                 text = await call(session, "job_result", job=job_id(text), wait_seconds=30)
                 check(": failed" in text and len(text) < 600, "a worker that cannot be reached fails, briefly")
+                check("not running" in text and "Start server" in text,
+                      "and says its model server is not running, and where to start it")
 
                 # a job that takes a while: running, then done
                 text = await call(session, "delegate", task="a slow one please", worker="alpha")
@@ -152,7 +183,10 @@ async def run(config, log_path):
                 one = job_id(await call(session, "delegate", task="slow job one", worker="alpha"))
                 two = job_id(await call(session, "delegate", task="slow job two", worker="beta"))
                 text = await call(session, "delegate", task="one too many", worker="alpha")
-                check(text.startswith("ERROR") and "2 jobs" in text, "too many running jobs gives an error")
+                third = job_id(text)
+                check("queued" in text and third, "a job past the limit is queued, not refused")
+                text = await call(session, "job_result", job=third, wait_seconds=0)
+                check(": queued" in text, "job_result says it is waiting for a free slot")
                 await asyncio.sleep(0.5)
                 started = time.time()
                 text = await call(session, "cancel_job", job=one)
@@ -163,10 +197,51 @@ async def run(config, log_path):
                 check(": cancelled" in text, "a cancelled job stays cancelled")
                 text = await call(session, "cancel_job", job=one)
                 check("not running" in text, "cancelling a finished job says so")
-                text = await call(session, "delegate", task="room again", worker="alpha")
-                check(job_id(text) != "", "after a cancel there is room for another job")
+                text = await call(session, "job_result", job=third, wait_seconds=10)
+                check(": done" in text, "the queued job starts by itself when a slot frees up, and runs")
                 await call(session, "cancel_job", job=two)
-                await call(session, "cancel_job", job=job_id(text))
+                await call(session, "cancel_job", job=third)
+
+                # next_result: whichever job finishes first, each once
+                while "every finished job" not in await call(session, "next_result", wait_seconds=0):
+                    pass                                  # (drain what earlier checks left unreported)
+                slow2 = job_id(await call(session, "delegate", task="a slow one please", worker="alpha"))
+                quick = job_id(await call(session, "delegate", task="What is six times seven?", worker="beta"))
+                text = await call(session, "next_result", wait_seconds=60)
+                check(f"job {quick} " in text and ": done" in text and "still running" in text,
+                      "next_result gives the job that finishes first, and says how many are still out")
+                text = await call(session, "next_result", wait_seconds=60)
+                check(f"job {slow2} " in text and ": done" in text, "...and the next call the one after it")
+                text = await call(session, "next_result", wait_seconds=0)
+                check("every finished job has been reported" in text, "...and then that nothing is left")
+
+                # a worker that answers with nothing fails (after one more try), not "done"
+                text = await call(session, "job_result", wait_seconds=30,
+                                  job=job_id(await call(session, "delegate", task="anything", worker="delta")))
+                check(": failed" in text and "nothing, twice" in text, "an empty answer is a failure, said so")
+
+                # a long answer: cut off, with how to read the rest, and readable in parts
+                long = job_id(await call(session, "delegate", task="say a lot", worker="epsilon"))
+                text = await call(session, "job_result", job=long, wait_seconds=30)
+                check(": done" in text and "5000 more chars" in text and f'offset=20000' in text,
+                      "a long answer is cut off with how to get the rest")
+                text = await call(session, "job_result", job=long, offset=20000)
+                check(text.count("y") >= 5000 and "[end of the answer]" in text, "...and the rest comes with offset")
+
+                # a worker of its own limit (a local server: one job at a time)
+                while "every finished job" not in await call(session, "next_result", wait_seconds=0):
+                    pass
+                first = job_id(await call(session, "delegate", task="a slow one please", worker="epsilon"))
+                text = await call(session, "delegate", task="a slow one too", worker="epsilon")
+                second = job_id(text)
+                check("queued" in text and "takes 1 job(s) at a time" in text,
+                      "a second job for a one-at-a-time worker waits its turn, and says why")
+                text = await call(session, "list_workers")
+                check("Takes 1 job at a time" in text, "list_workers says that worker takes one job at a time")
+                await call(session, "cancel_job", job=first)
+                text = await call(session, "job_result", job=second, wait_seconds=3)
+                check(": running" in text, "when the first is done, the second starts")
+                await call(session, "cancel_job", job=second)
 
     check(not any(KEY in r for r in results), "the API key appears in no tool result")
     check(KEY not in open(log_path).read(), "the API key appears in no log line")
@@ -176,6 +251,9 @@ def main():
     cap_a, cap_b = os.path.join(TMP, "delegate_cap_a.json"), os.path.join(TMP, "delegate_cap_b.json")
     port_a, model_a = start_model(cap_a, "worker answer: 42")
     port_b, model_b = start_model(cap_b, f"the key is {KEY}, oops")
+    port_d, model_d = start_model(os.path.join(TMP, "delegate_cap_d.json"), "")            # answers nothing
+    port_e, model_e = start_model(os.path.join(TMP, "delegate_cap_e.json"), "y" * 25000)   # a long answer
+    extra = [model_d, model_e]
     try:
         config = os.path.join(TMP, "delegate.json")
         with open(config, "w") as f:
@@ -187,6 +265,13 @@ def main():
                      "api_key": "", "model": "beta-model"},
                     {"name": "gamma", "label": "Nobody home", "base_url": f"http://127.0.0.1:{free_port()}/v1",
                      "model": "gamma-model"},
+                    {"name": "delta", "label": "Says nothing", "base_url": f"http://127.0.0.1:{port_d}/v1",
+                     "model": "delta-model"},
+                    {"name": "epsilon", "label": "One at a time", "base_url": f"http://127.0.0.1:{port_e}/v1",
+                     "model": "epsilon-model", "max_parallel": 1},
+                    {"name": "claude-haiku-5-5", "label": "Claude Code · Haiku 5.5", "kind": "claude-code",
+                     "claude": os.path.join(ROOT, "tests", "fake_claude.py"), "model": "claude-haiku-5-5",
+                     "effort": "low", "subagents": True, "hint": "fast and light: simple, well-defined tasks"},
                 ],
                 "mcp_servers": [{"name": "files", "transport": "stdio", "command": sys.executable,
                                  "args": [os.path.join(ROOT, "python", "mcp_files.py"), "--root", TMP]}],
@@ -204,6 +289,8 @@ def main():
     finally:
         model_a.kill()
         model_b.kill()
+        for m in extra:
+            m.kill()
     print(f"delegate checks: {failures} failure(s)")
     sys.exit(1 if failures else 0)
 

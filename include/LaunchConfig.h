@@ -1,4 +1,5 @@
 #pragma once
+#include <QJsonObject>
 #include <QList>
 #include <QString>
 #include <QStringList>
@@ -12,11 +13,24 @@ struct ToolChoice {
 };
 
 // A model the session's model may hand tasks to (python/mcp_delegate.py): one
-// of the API providers in the settings, and a model it serves.
+// of the API providers in the settings and a model it serves, or Claude Code
+// and a Claude model. A model is a worker once: `subagents` does not make
+// another one.
 struct WorkerChoice {
     QString provider;
     QString model;
+    bool subagents = false;   // Claude Code: may use its own sub-agents for parts of a task
     bool operator==(const WorkerChoice &o) const { return provider == o.provider && model == o.model; }
+
+    QJsonObject toJson() const {
+        QJsonObject o{{"provider", provider}, {"model", model}};
+        if (subagents)
+            o["subagents"] = true;
+        return o;
+    }
+    static WorkerChoice fromJson(const QJsonObject &o) {
+        return {o["provider"].toString(), o["model"].toString(), o["subagents"].toBool()};
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -155,7 +169,7 @@ inline QString LaunchConfig::summary() const {
         s += QStringLiteral(" · tools: %1").arg(t.join(", "));
     QStringList w;
     for (const WorkerChoice &c : workers)
-        w << c.model.section('/', -1);
+        w << (claude::name(c.model).isEmpty() ? c.model.section('/', -1) : claude::name(c.model));
     if (!w.isEmpty())
         s += QStringLiteral(" · workers: %1").arg(w.join(", "));
     return s;

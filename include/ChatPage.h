@@ -1,4 +1,5 @@
 #pragma once
+#include <QJsonValue>
 #include <QByteArray>
 #include <QElapsedTimer>
 #include <QJsonArray>
@@ -99,6 +100,8 @@ private:
     void addBlock(QWidget *block, int index = -1);
     void addSpeaker(const QString &who);
     void addNote(const QString &text);        // plain, dimmed line (tool calls, errors, status)
+    void addToolCall(const QString &name, const QJsonValue &arguments);   // "⚙ Bash  make test"
+    void addToolResult(const QJsonValue &content);                       // its first lines; Show all for the rest
     void appendAnswer(const QString &text);
     void appendThinking(const QString &text);
     void closeAnswer();

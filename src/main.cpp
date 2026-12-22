@@ -4,6 +4,7 @@
 #include "MainWindow.h"
 #include "Settings.h"
 #include "Style.h"
+#include "TextKeys.h"
 
 #ifdef Q_OS_UNIX
 #include <csignal>
@@ -47,6 +48,7 @@ int main(int argc, char *argv[]) {
     paths::migrateOldData();                  // before anything reads the settings
 
     style::apply(app);
+    app.installEventFilter(new TextKeys(&app));   // macOS text shortcuts Qt lacks
     quitOnSignals(app);
 
     MainWindow window;

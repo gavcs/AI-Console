@@ -66,7 +66,7 @@ inline QJsonObject configToJson(const LaunchConfig &c) {
         tools.append(QJsonObject{{"name", t.name}, {"location", t.location}});
     QJsonArray workers;
     for (const WorkerChoice &w : c.workers)
-        workers.append(QJsonObject{{"provider", w.provider}, {"model", w.model}});
+        workers.append(w.toJson());
     return {{"backend", c.backend == LaunchConfig::Backend::ClaudeCode ? "claude" : "local"},
             {"provider", c.provider},
             {"workers", workers},
@@ -90,7 +90,7 @@ inline LaunchConfig configFromJson(const QJsonObject &o, bool chat) {
     for (const QJsonValue &v : o["tools"].toArray())
         c.tools.append({v.toObject()["name"].toString(), v.toObject()["location"].toString()});
     for (const QJsonValue &v : o["workers"].toArray())
-        c.workers.append({v.toObject()["provider"].toString(), v.toObject()["model"].toString()});
+        c.workers.append(WorkerChoice::fromJson(v.toObject()));
     return c;
 }
 

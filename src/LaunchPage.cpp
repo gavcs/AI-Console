@@ -1,5 +1,7 @@
 #include "LaunchPage.h"
 
+#include <QStandardItemModel>
+
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QComboBox>
@@ -110,8 +112,10 @@ LaunchPage::LaunchPage(QWidget *parent)
     m_addWorker->setToolTip("Another model the one above can hand tasks to. It gets a delegate tool, and the "
                             "worker runs the task with the same MCP servers.");
     connect(m_addWorker, &QPushButton::clicked, this, [this] {
-        const ProviderConfig *p = settings::firstApiProvider();
-        addWorkerRow({p ? p->id : QString(), QString()});
+        const WorkerChoice next = unusedWorker();
+        if (next.provider.isEmpty())
+            return;
+        addWorkerRow(next);
         updateWorkersBox();
     });
     auto *workerButtons = new QHBoxLayout;
@@ -120,7 +124,7 @@ LaunchPage::LaunchPage(QWidget *parent)
     m_workerLayout->addLayout(workerButtons);
     QList<WorkerChoice> savedWorkers;
     for (const QJsonValue &v : QJsonDocument::fromJson(settings.value("workers").toByteArray()).array())
-        savedWorkers.append({v.toObject()["provider"].toString(), v.toObject()["model"].toString()});
+        savedWorkers.append(WorkerChoice::fromJson(v.toObject()));
     setWorkers(savedWorkers);
 
     // ---- tools ------------------------------------------------------------
@@ -364,6 +368,34 @@ void LaunchPage::settingsChanged() {
 
 // ---- workers ---------------------------------------------------------------------------
 
+// Who can be a worker: any API provider, and Claude Code.
+static bool canWork(const ProviderConfig &p) {
+    return p.isApi() || p.isClaudeCode();
+}
+
+// The models a worker of `p` can be: (shown name, model id).
+static QList<QPair<QString, QString>> workerModels(const ProviderConfig &p, const QStringList &apiModels) {
+    QList<QPair<QString, QString>> list;
+    if (p.isClaudeCode()) {
+        for (const ClaudeModel &m : claude::models())
+            list.append({QString::fromLatin1(m.name), QString::fromLatin1(m.id)});
+    } else {
+        for (const QString &id : apiModels)
+            list.append({id, id});
+    }
+    return list;
+}
+
+// The model id a worker row's model box stands for: the chosen entry's, or what was typed.
+static QString chosenModel(const QComboBox *box) {
+    const QString text = box->currentText().trimmed();
+    const int i = box->currentIndex();
+    if (i >= 0 && box->itemText(i) == text && box->itemData(i).isValid())
+        return box->itemData(i).toString();
+    return text;
+}
+
+
 void LaunchPage::addWorkerRow(const WorkerChoice &w) {
     WorkerRow r;
     r.row = new QWidget;
@@ -371,28 +403,55 @@ void LaunchPage::addWorkerRow(const WorkerChoice &w) {
     h->setContentsMargins(0, 0, 0, 0);
     r.provider = new QComboBox;
     for (const ProviderConfig &p : settings::current().providers)
-        if (p.isApi())
+        if (canWork(p))
             r.provider->addItem(p.name, p.id);
     r.provider->setCurrentIndex(qMax(0, r.provider->findData(w.provider)));
     r.model = new QComboBox;
     r.model->setEditable(true);
     r.model->setInsertPolicy(QComboBox::NoInsert);
     r.model->setMinimumWidth(240);
+    r.status = new QLabel;
+    r.status->setObjectName("workerStatus");
+    r.status->setMinimumWidth(90);
+    r.server = new QPushButton("Start server");
+    r.server->setObjectName("workerServer");
+    r.server->hide();                          // until the server's state is known (showWorkerStatus)
+    r.subagents = new QCheckBox("Sub-agents");
+    r.subagents->setObjectName("workerSubagents");
+    r.subagents->setChecked(w.subagents);
+    r.subagents->setToolTip("Let this Claude worker split a task among Claude Code's own sub-agents (Claude "
+                            "models, one level: they cannot start more). Each one uses your Claude plan too.");
     auto *remove = new QToolButton;
     remove->setText("✕");
     remove->setToolTip("Remove this worker");
     h->addWidget(r.provider);
     h->addWidget(r.model, 1);
+    h->addWidget(r.subagents);
+    h->addWidget(r.status);
+    h->addWidget(r.server);
     h->addWidget(remove);
     m_workerLayout->insertWidget(m_workerRows.size(), r.row);
     m_workerRows.append(r);
     const int index = m_workerRows.size() - 1;
     fillWorkerModels(index, w.model);
+    if (const ProviderConfig *p = settings::findProvider(r.provider->currentData().toString()); p && p->isApi())
+        probeProvider(*p);
+    showWorkerStatus();
     QWidget *rowWidget = r.row;
     connect(r.provider, &QComboBox::currentIndexChanged, this, [this, rowWidget] {
         for (int i = 0; i < m_workerRows.size(); ++i)
             if (m_workerRows[i].row == rowWidget)
                 fillWorkerModels(i, QString());
+        probeAll();                            // a provider not asked about yet
+        updateWorkersBox();
+    });
+    connect(r.model, &QComboBox::currentTextChanged, this, [this] { updateWorkersBox(); });
+    connect(r.server, &QPushButton::clicked, this, [this, rowWidget] {
+        for (const WorkerRow &row : std::as_const(m_workerRows))
+            if (row.row == rowWidget) {
+                const WorkerChoice w{row.provider->currentData().toString(), chosenModel(row.model)};
+                emit serverPageRequested(workerConfig(w), m_up.value(w.provider));
+            }
     });
     connect(remove, &QToolButton::clicked, this, [this, rowWidget] {
         for (int i = 0; i < m_workerRows.size(); ++i)
@@ -408,17 +467,48 @@ void LaunchPage::addWorkerRow(const WorkerChoice &w) {
 
 void LaunchPage::fillWorkerModels(int row, const QString &keep) {
     WorkerRow &r = m_workerRows[row];
-    const QStringList ids = providerModels().value(r.provider->currentData().toString());
     r.model->clear();
-    r.model->addItems(ids);
-    if (!keep.isEmpty())
+    if (const ProviderConfig *p = settings::findProvider(r.provider->currentData().toString()))
+        for (const auto &[name, id] : workerModels(*p, providerModels().value(p->id)))
+            r.model->addItem(name, id);
+    // The first model no other row has, unless one was asked for.
+    int pick = keep.isEmpty() ? -1 : r.model->findData(keep);
+    for (int i = 0; pick < 0 && keep.isEmpty() && i < r.model->count(); ++i)
+        if (!takenByOtherRow(row, r.provider->currentData().toString(), r.model->itemData(i).toString()))
+            pick = i;
+    if (pick >= 0)
+        r.model->setCurrentIndex(pick);
+    else if (!keep.isEmpty())
         r.model->setCurrentText(keep);
+}
+
+// Is (provider, model) the choice of a worker row other than `row`?
+bool LaunchPage::takenByOtherRow(int row, const QString &provider, const QString &model) const {
+    for (int i = 0; i < m_workerRows.size(); ++i)
+        if (i != row && m_workerRows[i].provider->currentData().toString() == provider &&
+            chosenModel(m_workerRows[i].model) == model)
+            return true;
+    return false;
+}
+
+// A provider and model no row has yet, for Add worker; empty if every one is taken.
+WorkerChoice LaunchPage::unusedWorker() const {
+    for (const ProviderConfig &p : settings::current().providers) {
+        if (!canWork(p))
+            continue;
+        for (const auto &pair : workerModels(p, providerModels().value(p.id)))
+            if (!takenByOtherRow(-1, p.id, pair.second))
+                return {p.id, pair.second};
+    }
+    return {};
 }
 
 QList<WorkerChoice> LaunchPage::workerChoices() const {
     QList<WorkerChoice> list;
     for (const WorkerRow &r : m_workerRows) {
-        const WorkerChoice w{r.provider->currentData().toString(), r.model->currentText().trimmed()};
+        const ProviderConfig *p = settings::findProvider(r.provider->currentData().toString());
+        const WorkerChoice w{r.provider->currentData().toString(), chosenModel(r.model),
+                             p && p->isClaudeCode() && r.subagents->isChecked()};
         if (!w.provider.isEmpty() && !w.model.isEmpty() && !list.contains(w))
             list.append(w);
     }
@@ -431,22 +521,47 @@ void LaunchPage::setWorkers(const QList<WorkerChoice> &workers) {
         r.row->deleteLater();
     }
     m_workerRows.clear();
+    QList<WorkerChoice> added;
     for (const WorkerChoice &w : workers)
-        if (const ProviderConfig *p = settings::findProvider(w.provider); p && p->isApi())
+        if (const ProviderConfig *p = settings::findProvider(w.provider); p && canWork(*p) && !added.contains(w)) {
+            added << w;
             addWorkerRow(w);
+        }
     updateWorkersBox();
 }
 
 void LaunchPage::updateWorkersBox() {
-    const bool any = settings::firstApiProvider() != nullptr;
-    m_addWorker->setEnabled(any);
+    const bool any = std::any_of(settings::current().providers.cbegin(), settings::current().providers.cend(),
+                                 [](const ProviderConfig &p) { return canWork(p); });
+    // A model that is already a worker is greyed out in the other rows' lists.
+    for (int row = 0; row < m_workerRows.size(); ++row) {
+        const WorkerRow &r = m_workerRows[row];
+        auto *items = qobject_cast<QStandardItemModel *>(r.model->model());
+        const QString typed = r.model->currentText();   // a change to an entry resets the box's text to it
+        for (int i = 0; items && i < r.model->count(); ++i) {
+            QStandardItem *item = items->item(i);
+            const bool free = !takenByOtherRow(row, r.provider->currentData().toString(), r.model->itemData(i).toString());
+            if (item && item->isEnabled() != free)
+                item->setEnabled(free);
+        }
+        if (r.model->currentText() != typed) {
+            const QSignalBlocker block(r.model);
+            r.model->setEditText(typed);
+        }
+    }
+    const bool more = any && !unusedWorker().provider.isEmpty();
+    m_addWorker->setEnabled(more);
+    m_addWorker->setToolTip(more ? "Another model the one above can hand tasks to. It gets a delegate tool, and the "
+                                   "worker runs the task with the same MCP servers."
+                                 : "Every model there is is a worker already.");
     if (!any)
-        m_workerNote->setText("Workers are models from an API provider (OpenAI, a local server, …). Set one up in "
-                              "Settings to let the model above hand tasks to it.");
+        m_workerNote->setText("Workers are other models: Claude Code, or one from an API provider (OpenAI, a local "
+                              "server, …). Set one up in Settings to let the model above hand tasks to it.");
     else if (m_workerRows.isEmpty())
-        m_workerNote->setText("Let the model above hand tasks to other models.");
+        m_workerNote->setText("Let the model above hand tasks to other models (Claude Code or an API provider's).");
     else
         m_workerNote->setText("The model above can hand tasks to these, with the same MCP servers.");
+    showWorkerStatus();
 }
 
 // Things a new user is likely to be missing, said in plain words on the start
@@ -796,6 +911,18 @@ bool LaunchPage::confirmStart(const LaunchConfig &c) {
         if (loc && !loc->healthUrl.isEmpty() && !m_tools[choice.name].up)
             down << QStringLiteral("%1 (%2)").arg(choice.name, loc->label);
     }
+    // A worker whose model server is not running would fail every task it is given.
+    QStringList idle;
+    for (const WorkerChoice &w : c.workers)
+        if (const ProviderConfig *p = settings::findProvider(w.provider);
+            p && commands::isLocal(*p) && m_up.contains(p->id) && !m_up.value(p->id))
+            idle << QStringLiteral("%1 (%2)").arg(w.model.section('/', -1), p->name);
+    if (!idle.isEmpty() &&
+        QMessageBox::question(this, "Worker not running",
+                              "The model server of this worker is not running:\n  " + idle.join("\n  ") +
+                              "\n\nTasks handed to it will fail until it is started (Start server, next to it). "
+                              "Start the session anyway?") != QMessageBox::Yes)
+        return false;
     if (!down.isEmpty() &&
         QMessageBox::question(this, "Service not running",
                               "Not reachable right now:\n  " + down.join("\n  ") +
@@ -807,7 +934,7 @@ bool LaunchPage::confirmStart(const LaunchConfig &c) {
     s.setValue("effort", m_effort->level());
     QJsonArray workers;
     for (const WorkerChoice &w : c.workers)
-        workers.append(QJsonObject{{"provider", w.provider}, {"model", w.model}});
+        workers.append(w.toJson());
     s.setValue("workers", QJsonDocument(workers).toJson(QJsonDocument::Compact));
     s.setValue("scriptPath", m_scriptPath->text());
     s.setValue("scriptPrompt", m_scriptPrompt->toPlainText());
@@ -900,50 +1027,58 @@ void LaunchPage::hideEvent(QHideEvent *event) {
 }
 
 void LaunchPage::probeAll() {
-    auto probe = [this](const QString &key, const QString &url, const QString &apiKey, auto onDone) {
-        if (m_probes.contains(key))   // previous probe still in flight
-            return;
-        QNetworkRequest req{QUrl(url)};
-        req.setTransferTimeout(url.startsWith(QLatin1String("https")) ? 8000 : 1500);
-        if (!apiKey.isEmpty())
-            req.setRawHeader("Authorization", "Bearer " + apiKey.toUtf8());
-        QNetworkReply *reply = m_net->get(req);
-        m_probes.insert(key, reply);
-        connect(reply, &QNetworkReply::finished, this, [this, key, reply, onDone] {
-            if (m_probes.value(key) == reply)
-                m_probes.remove(key);
-            reply->deleteLater();
-            onDone(reply);
-        });
-    };
-
-    // The chosen provider: a local server is watched all the time (it may be
-    // started or stopped at any moment); a service elsewhere is asked once.
-    const ProviderConfig p = currentProvider();
-    if (p.isApi() && (commands::isLocal(p) || !m_up.contains(p.id))) {
-        const QString id = p.id, key = p.apiKey;
-        probe("provider/" + id, commands::serverBaseUrl(p) + "/models", key, [this, id](QNetworkReply *r) {
-            if (r->error() == QNetworkReply::OperationCanceledError)   // the settings changed meanwhile
-                return;
-            const int http = r->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-            if (r->error() != QNetworkReply::NoError) {
-                const QString why = http == 401 || http == 403 ? QStringLiteral("the API key was not accepted")
-                                  : http ? QStringLiteral("it answered with HTTP %1").arg(http)
-                                         : r->errorString();
-                setProviderStatus(id, false, {}, why);
-                return;
-            }
-            QStringList ids;
-            const QJsonArray data = QJsonDocument::fromJson(r->readAll()).object()["data"].toArray();
-            for (const QJsonValue &v : data)
-                ids << v.toObject()["id"].toString();
-            setProviderStatus(id, true, ids, {});
-        });
+    // The chosen provider and the workers' ones: a local server is watched all
+    // the time (it may be started or stopped at any moment); a service
+    // elsewhere is asked once.
+    QStringList asked;
+    QList<ProviderConfig> providers{currentProvider()};
+    for (const WorkerChoice &w : workerChoices())
+        if (const ProviderConfig *p = settings::findProvider(w.provider))
+            providers.append(*p);
+    for (const ProviderConfig &p : providers) {
+        if (asked.contains(p.id) || !p.isApi() || (!commands::isLocal(p) && m_up.contains(p.id)))
+            continue;
+        asked << p.id;
+        probeProvider(p);
     }
 
     for (auto it = m_tools.cbegin(); it != m_tools.cend(); ++it)   // only the servers in the session
         if (it->chosen)
             probeTool(it.key());
+}
+
+void LaunchPage::probeProvider(const ProviderConfig &p) {
+    const QString key = "provider/" + p.id;
+    if (m_probes.contains(key))   // previous probe still in flight
+        return;
+    const QString url = commands::serverBaseUrl(p) + "/models";
+    QNetworkRequest req{QUrl(url)};
+    req.setTransferTimeout(url.startsWith(QLatin1String("https")) ? 8000 : 1500);
+    if (!p.apiKey.isEmpty())
+        req.setRawHeader("Authorization", "Bearer " + p.apiKey.toUtf8());
+    QNetworkReply *reply = m_net->get(req);
+    m_probes.insert(key, reply);
+    const QString id = p.id;
+    connect(reply, &QNetworkReply::finished, this, [this, key, reply, id] {
+        if (m_probes.value(key) == reply)
+            m_probes.remove(key);
+        reply->deleteLater();
+        if (reply->error() == QNetworkReply::OperationCanceledError)   // the settings changed meanwhile
+            return;
+        const int http = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if (reply->error() != QNetworkReply::NoError) {
+            const QString why = http == 401 || http == 403 ? QStringLiteral("the API key was not accepted")
+                              : http ? QStringLiteral("it answered with HTTP %1").arg(http)
+                                     : reply->errorString();
+            setProviderStatus(id, false, {}, why);
+            return;
+        }
+        QStringList ids;
+        const QJsonArray data = QJsonDocument::fromJson(reply->readAll()).object()["data"].toArray();
+        for (const QJsonValue &v : data)
+            ids << v.toObject()["id"].toString();
+        setProviderStatus(id, true, ids, {});
+    });
 }
 
 // Empty if there is no such server (any more).
@@ -1015,8 +1150,78 @@ void LaunchPage::setProviderStatus(const QString &providerId, bool up, const QSt
     }
     if (providerId == currentProvider().id)
         showProviderStatus();
+    showWorkerStatus();
     if (was != up || !known)
         updateSetupNote();
+}
+
+LaunchConfig LaunchPage::workerConfig(const WorkerChoice &w) const {
+    LaunchConfig c = config();
+    c.provider = w.provider;
+    c.model = w.model;
+    c.workers.clear();
+    return commands::resolved(c);
+}
+
+void LaunchPage::showWorkerStatus() {
+    for (int row = 0; row < m_workerRows.size(); ++row) {
+        const WorkerRow &r = m_workerRows[row];
+        const ProviderConfig *p = settings::findProvider(r.provider->currentData().toString());
+        r.subagents->setVisible(p && p->isClaudeCode());   // only Claude Code has sub-agents of its own
+        if (!p) {
+            r.status->clear();
+            r.server->hide();
+            continue;
+        }
+        // Typed into the box: the list greys out models already taken, typing does not.
+        bool twice = false;
+        for (int i = 0; i < row && !twice; ++i)
+            twice = m_workerRows[i].provider->currentData() == r.provider->currentData() &&
+                    chosenModel(m_workerRows[i].model) == chosenModel(r.model);
+        if (twice) {
+            r.status->setText(QStringLiteral("%1 already a worker").arg(kRedDot));
+            r.status->setToolTip(QStringLiteral("Another row has this model: it counts once."));
+            r.server->hide();
+            continue;
+        }
+        if (p->isClaudeCode()) {
+            const QString path = commands::findClaude();
+            r.status->setText(path.isEmpty() ? QStringLiteral("%1 claude not found").arg(kRedDot)
+                                             : QStringLiteral("%1 on your login").arg(kGreenDot));
+            r.status->setToolTip(path.isEmpty() ? QStringLiteral("Install Claude Code, or set where it is in Settings.")
+                                                : QStringLiteral("Runs as Claude Code (%1), on your Claude login, "
+                                                                 "with the session's MCP servers.").arg(path));
+            r.server->hide();
+            continue;
+        }
+        const bool local = commands::isLocal(*p);
+        const QString model = chosenModel(r.model);
+        const QStringList served = m_served.value(p->id);
+        QString text, tip = served.join('\n');
+        if (!m_up.contains(p->id)) {
+            text = QStringLiteral("<span style='color:%1'>●</span> checking…").arg(style::subtleColor());
+        } else if (m_up.value(p->id)) {
+            // A local server serves the model it was started with: say if that is another one.
+            if (local && !model.isEmpty() && !served.isEmpty() && !served.contains(model)) {
+                text = QStringLiteral("%1 running %2").arg(kGreenDot, served.first().section('/', -1).toHtmlEscaped());
+                tip = QStringLiteral("The server at %1 serves %2, not %3. Stop it (Server log > Stop) and start it "
+                                     "with this model, or pick the model it serves.")
+                          .arg(commands::serverBaseUrl(*p), served.join(", "), model);
+            } else {
+                text = QStringLiteral("%1 %2").arg(kGreenDot, local ? QStringLiteral("running") : QStringLiteral("connected"));
+            }
+        } else {
+            text = QStringLiteral("%1 %2").arg(kRedDot, local ? QStringLiteral("not running") : QStringLiteral("can’t reach"));
+            tip = local ? QStringLiteral("Nothing answers at %1.").arg(commands::serverBaseUrl(*p))
+                        : m_problem.value(p->id);
+        }
+        r.status->setText(text);
+        r.status->setToolTip(tip);
+        const bool up = m_up.value(p->id);
+        r.server->setText(up ? "Server log" : "Start server");
+        // Nothing to start for a service elsewhere, or without a start command.
+        r.server->setVisible(local && m_up.contains(p->id) && (up || !p->startCommand.trimmed().isEmpty()));
+    }
 }
 
 void LaunchPage::showProviderStatus() {

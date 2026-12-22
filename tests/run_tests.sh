@@ -279,6 +279,16 @@ PY
 then ok "conversation saved, cut-off turn repaired, private keys kept from the model"
 else bad "history.py unit checks"; fi
 
+echo "== chat formatting: code blocks, copying, selection, text shortcuts =="
+FORMAT_DRIVER="$(dirname "$DRIVER")/format_driver"
+if [ ! -x "$FORMAT_DRIVER" ]; then
+    bad "format_driver not built (run: make test)"
+elif QT_QPA_PLATFORM=offscreen "$FORMAT_DRIVER" >"$TMP/format_driver.log" 2>&1; then
+    ok "code blocks as cards with Copy, Markdown touch-ups, copying, drag-scrolling, ⌘⌫ and ⌥↑↓"
+else
+    bad "chat formatting"; grep FAIL "$TMP/format_driver.log"
+fi
+
 echo "== e2e: saved sessions through the main window =="
 SESSION_DRIVER="$(dirname "$DRIVER")/session_driver"
 if [ ! -x "$SESSION_DRIVER" ]; then

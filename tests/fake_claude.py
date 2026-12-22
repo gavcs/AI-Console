@@ -11,6 +11,12 @@ What a turn does depends on words in the user's message:
   "hidden"   reasons without sending any reasoning text, then answers
   "slow"     writes one word every 0.1 s for 10 s, and can be interrupted
 
+With --output-format json (one task, as a worker is run by mcp_delegate.py)
+it reads the prompt from stdin, answers "claude worker answer: <the prompt's
+last line>" as one JSON result, and records that run in $FAKE_CLAUDE_CAPTURE
+too (if set). Like the real one, it refuses to run inside another Claude Code
+session ($CLAUDECODE set).
+
 $FAKE_CLAUDE_OLD=1 makes it refuse --thinking-display and --effort and answer
 "set_model" with an error, like a Claude Code version that has none of them.
 
@@ -30,6 +36,20 @@ for option in ("--thinking-display", "--effort"):
         sys.exit(1)
 
 capture = {"argv": sys.argv[1:], "cwd": os.getcwd(), "stdin": []}
+
+if "--output-format" in sys.argv and sys.argv[sys.argv.index("--output-format") + 1] == "json":
+    if os.environ.get("CLAUDECODE"):
+        sys.stderr.write("Error: Claude Code cannot be launched inside another Claude Code session.\n")
+        sys.exit(1)
+    prompt = sys.stdin.read()
+    capture["stdin"] = prompt
+    if os.environ.get("FAKE_CLAUDE_CAPTURE"):
+        with open(os.environ["FAKE_CLAUDE_CAPTURE"], "w", encoding="utf-8") as f:
+            json.dump(capture, f, indent=2)
+    last = prompt.strip().splitlines()[-1] if prompt.strip() else ""
+    print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "num_turns": 1,
+                      "result": f"claude worker answer: {last}"}))
+    sys.exit(0)
 
 
 def save():

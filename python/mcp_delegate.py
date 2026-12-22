@@ -6,6 +6,11 @@ server, any OpenAI-compatible API). Each task runs as its own agent
 conversation through agent.py (Config + AsyncAgent + ToolRegistry), so a
 worker can use MCP tools just like the main session.
 
+A worker of kind "claude-code" is Claude Code instead, on the user's own
+login: each task is one `claude -p` run, with the same MCP servers (never this
+delegate server, so a worker cannot hand tasks on) and none of Claude Code's
+own tools.
+
     python3 mcp_delegate.py --config delegate.json
 
 Config file (JSON), written by the app:
@@ -13,7 +18,11 @@ Config file (JSON), written by the app:
     "workers": [
       {"name": "gpt-5-mini", "label": "OpenAI · gpt-5-mini",
        "base_url": "https://api.openai.com/v1", "api_key": "sk-...",
-       "model": "gpt-5-mini", "effort": ""}
+       "model": "gpt-5-mini", "effort": ""},
+      {"name": "claude-sonnet-5-5", "label": "Claude Code · Sonnet 5.5", "kind": "claude-code",
+       "claude": "/path/to/claude", "model": "claude-sonnet-5-5", "subagents": false,
+       "hint": "strong and quick: most coding, analysis and writing"},
+      {"name": "Qwen3.5-9B", ..., "max_parallel": 1}     (a local server: one job at a time)
     ],
     "mcp_servers": [ ...same entries as "mcp_servers" in agent.py's session config... ],
     "max_jobs": 4,                       (optional: how many jobs may run at once)
@@ -23,10 +32,19 @@ Config file (JSON), written by the app:
 returned: any text that leaves this process has them blanked out.
 
 Tools:
-  list_workers()                                  who can take a task
-  delegate(task, worker, context="")              start a job; returns its id at once
+  list_workers()                                  who can take a task, and what each is suited to
+  delegate(task, worker, context="")              start a job (or queue it); returns its id at once
   job_result(job, wait_seconds=30)                wait up to 0..120 s, then report its status
-  cancel_job(job)                                 stop a running job
+  next_result(wait_seconds=60)                    wait for whichever job finishes next
+  cancel_job(job)                                 stop a running or queued job
+
+At most `max_jobs` jobs run at once; more are queued (up to MAX_QUEUED) and
+start as others finish.
+
+A worker may have a "hint" (what it is suited to, written by the app), shown
+by list_workers so the main model can give each worker work that fits it. A
+Claude Code worker with "subagents": true may use Claude Code's own sub-agents
+(its Task tool; Claude Code does not let those start more).
 
 Why jobs instead of one blocking call: an MCP client may drop or fail a call
 that runs for minutes (Claude Code in headless mode does), so every call here
@@ -42,14 +60,18 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import os
 import re
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any
+
+import httpx
 
 from mcp.server.fastmcp import FastMCP
 
@@ -59,6 +81,13 @@ from agent import AsyncAgent, Config, MCPServerConfig, ToolRegistry, open_server
 MAX_RESULT_CHARS = 20000     # cap on a worker's answer as returned to the main model
 MAX_WAIT_SECONDS = 120
 MAX_ERROR_CHARS = 400
+MAX_QUEUED = 20              # jobs waiting for a free slot
+
+# How to share out work, said to the main model with the list of workers.
+MATCHING = ("Match each task to a worker: hard, long or subtle work (design, tricky reasoning, large "
+            "changes) to the most capable worker; small, well-defined, low-stakes work (summaries, "
+            "formatting, boilerplate code, simple checks) to the smaller or local ones, which are cheaper "
+            "and leave the strong ones free. Check a small model's answer before relying on it.")
 
 WORKER_SYSTEM = (
     "You are a worker model. Another AI model (the coordinator) has handed you one task to do. "
@@ -85,12 +114,20 @@ class Worker:
     model: str
     api_key: str = ""
     effort: str = ""
+    kind: str = "api"                   # "api" (OpenAI-compatible) or "claude-code"
+    claude: str = ""                    # kind "claude-code": the claude command
+    subagents: bool = False             # kind "claude-code": may use Claude Code's own sub-agents
+    hint: str = ""                      # what it is suited to (for the main model)
+    max_parallel: int = 0               # its own limit on jobs at once (0: none); 1 for a local server,
+                                        # which answers one request at a time (vllm-mlx answers the
+                                        # others at once, with nothing)
 
 
 @dataclass
 class Settings:
     workers: dict[str, Worker] = field(default_factory=dict)
     mcp_servers: list[MCPServerConfig] = field(default_factory=list)
+    raw_mcp_servers: list[dict[str, Any]] = field(default_factory=list)   # as in the file, for Claude Code
     max_jobs: int = 4
     system: str = ""
     secrets: list[str] = field(default_factory=list)   # every api_key, to blank out of any output
@@ -100,6 +137,7 @@ class Settings:
         with open(path, encoding="utf-8") as f:
             raw = json.load(f)
         s = cls(mcp_servers=[MCPServerConfig.from_json(m) for m in raw.get("mcp_servers", [])],
+                raw_mcp_servers=list(raw.get("mcp_servers", [])),
                 max_jobs=max(1, int(raw.get("max_jobs", 4) or 4)),
                 system=str(raw.get("system", "") or ""))
         for w in raw.get("workers", []):
@@ -113,7 +151,10 @@ class Settings:
             key = str(w.get("api_key", "") or "")
             s.workers[name] = Worker(name=name, label=str(w.get("label", "") or name),
                                      base_url=str(w.get("base_url", "") or Config.base_url).rstrip("/"),
-                                     model=str(w["model"]), api_key=key, effort=str(w.get("effort", "") or ""))
+                                     model=str(w["model"]), api_key=key, effort=str(w.get("effort", "") or ""),
+                                     kind=str(w.get("kind", "") or "api"), claude=str(w.get("claude", "") or ""),
+                                     subagents=bool(w.get("subagents", False)), hint=str(w.get("hint", "") or ""),
+                                     max_parallel=max(0, int(w.get("max_parallel", 0) or 0)))
             if key:
                 s.secrets.append(key)
         # Credentials in the tool servers' settings are kept out of output too:
@@ -151,9 +192,11 @@ class Job:
     worker: Worker
     task: str
     context: str
-    started: float = field(default_factory=time.monotonic)
+    started: float = field(default_factory=time.monotonic)   # queued, then (re)set when it starts
     finished: float | None = None
-    state: str = "running"              # running | done | failed | cancelled
+    state: str = "queued"               # queued | running | done | failed | cancelled
+    reported: bool = False              # its outcome was given out (job_result or next_result)
+    waits: bool = False                 # it was queued when it was handed out
     answer: str = ""
     error: str = ""
     tool_calls: int = 0
@@ -164,16 +207,27 @@ class Job:
         secs = int((self.finished or time.monotonic()) - self.started)
         return f"{secs} s" if secs < 120 else f"{secs // 60} min {secs % 60} s"
 
-    def status(self) -> str:
+    def status(self, offset: int = 0) -> str:
         head = f"job {self.id} ({self.worker.name})"
+        if self.state == "queued":
+            return (f"{head}: queued for {self.elapsed()}, waiting for a free slot (at most "
+                    f"{SETTINGS.max_jobs} jobs run at once). Ask again with job_result or next_result.")
         if self.state == "running":
             tools = f"; {self.tool_calls} tool call(s) so far" if self.tool_calls else ""
             last = f" (last: {self.last_tool})" if self.last_tool else ""
             return f"{head}: running for {self.elapsed()}{tools}{last}. Ask again with job_result to wait more."
         if self.state == "done":
-            answer = self.answer.strip() or "(the worker gave an empty answer)"
+            answer = self.answer.strip()
+            if offset:
+                part = answer[offset:offset + MAX_RESULT_CHARS]
+                more = len(answer) - offset - len(part)
+                tail = (f"\n...[{more} more chars: job_result(\"{self.id}\", offset={offset + len(part)})]"
+                        if more > 0 else "\n[end of the answer]")
+                return f"{head}: done; the answer from character {offset} of {len(answer)}:\n\n{part}{tail}"
             if len(answer) > MAX_RESULT_CHARS:
-                answer = answer[:MAX_RESULT_CHARS] + f"\n...[truncated {len(answer) - MAX_RESULT_CHARS} chars]"
+                more = len(answer) - MAX_RESULT_CHARS
+                answer = (answer[:MAX_RESULT_CHARS] + f"\n...[{more} more chars: get them with "
+                          f"job_result(\"{self.id}\", offset={MAX_RESULT_CHARS})]")
             return f"{head}: done in {self.elapsed()}.\n\n{answer}"
         if self.state == "failed":
             return f"{head}: failed after {self.elapsed()}: {self.error}"
@@ -197,6 +251,8 @@ class Pool:
         self._servers_ready: asyncio.Event | None = None
         self._servers_task: asyncio.Task[None] | None = None
         self._shutdown: asyncio.Event | None = None
+        self._slots: asyncio.Semaphore | None = None   # at most max_jobs jobs run at once
+        self._worker_slots: dict[str, asyncio.Semaphore] = {}   # a worker's own max_parallel
         threading.Thread(target=self._run, name="delegate-workers", daemon=True).start()
 
     def _run(self) -> None:
@@ -233,12 +289,96 @@ class Pool:
         return self._registry
 
     # ---- one job
+    async def _run_claude(self, job: Job) -> str:
+        """Run one task as `claude -p`; returns its answer, or raises with Claude Code's reason."""
+        from claude_agent import mcp_config      # how Claude Code is given the session's MCP servers
+
+        w = job.worker
+        if not w.claude:
+            raise RuntimeError("the claude command was not found; install Claude Code or set it in Settings")
+        conf, allowed = mcp_config(SETTINGS.raw_mcp_servers)
+        system = WORKER_SYSTEM + f"\n\nYou are the model {w.model}." \
+            + (f"\n\n{SETTINGS.system}" if SETTINGS.system.strip() else "")
+        message = f"Context:\n{job.context.strip()}\n\nTask:\n{job.task.strip()}" if job.context.strip() \
+            else job.task.strip()
+        # A folder of its own, so Claude Code picks up no CLAUDE.md or project settings by accident.
+        with tempfile.TemporaryDirectory(prefix="ai-console-worker-") as workdir:
+            mcp_path = os.path.join(workdir, "mcp.json")
+            with open(mcp_path, "w", encoding="utf-8") as f:
+                json.dump(conf, f)
+            cmd = [w.claude, "-p", "--output-format", "json",
+                   "--mcp-config", mcp_path, "--strict-mcp-config",
+                   # none of Claude Code's own tools, or only its sub-agents (Task)
+                   "--tools", "Task" if w.subagents else "",
+                   "--permission-mode", "dontAsk",        # refuse, never prompt
+                   "--no-session-persistence",
+                   "--append-system-prompt", system]
+            if w.subagents:
+                allowed = [*allowed, "Task"]
+            if allowed:
+                cmd += ["--allowedTools", ",".join(allowed)]
+            if w.model:
+                cmd += ["--model", w.model]
+            if w.effort:
+                cmd += ["--effort", w.effort]
+            # This server usually runs under Claude Code (the main model), which
+            # marks its children so that a nested Claude Code refuses to start.
+            env = {k: v for k, v in os.environ.items() if k not in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")}
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, cwd=workdir, env=env, stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            try:
+                out, err = await proc.communicate(message.encode("utf-8"))
+            except asyncio.CancelledError:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                await proc.wait()
+                raise
+        text = out.decode("utf-8", "replace").strip()
+        try:
+            data = json.loads(text.splitlines()[-1]) if text else {}
+        except json.JSONDecodeError:
+            data = {}
+        if not isinstance(data, dict) or "result" not in data:
+            why = err.decode("utf-8", "replace").strip().splitlines()[-1:] or [f"exit code {proc.returncode}"]
+            raise RuntimeError(f"Claude Code: {why[0]}")
+        if data.get("is_error"):
+            raise RuntimeError(f"Claude Code: {data.get('result') or data.get('subtype') or 'error'}")
+        return str(data.get("result") or "")
+
     async def _work(self, job: Job) -> None:
         agent: AsyncAgent | None = None
+        if self._slots is None:                 # (made on this loop, which runs every job)
+            self._slots = asyncio.Semaphore(SETTINGS.max_jobs)
+        own = None
+        if job.worker.max_parallel:
+            own = self._worker_slots.setdefault(job.worker.name, asyncio.Semaphore(job.worker.max_parallel))
+        try:
+            if own is not None:                 # first its own turn, so a waiting job holds no shared slot
+                await own.acquire()
+            try:
+                await self._slots.acquire()
+            except BaseException:
+                if own is not None:
+                    own.release()
+                raise
+        except asyncio.CancelledError:          # cancelled while it waited
+            job.state, job.finished = "cancelled", time.monotonic()
+            _log(f"job {job.id} ({job.worker.name}): cancelled while queued")
+            return
+        job.state, job.started = "running", time.monotonic()
         try:
             registry = await self._tools()
             w = job.worker
-            system = WORKER_SYSTEM + (f"\n\n{SETTINGS.system}" if SETTINGS.system.strip() else "")
+            if w.kind == "claude-code":
+                answer = await self._run_claude(job)
+                if answer.strip():
+                    job.state, job.answer = "done", scrub(answer)
+                else:
+                    job.state, job.error = "failed", "Claude Code answered with nothing"
+                return
+            system = WORKER_SYSTEM + f"\n\nYou are the model {w.model}." \
+                + (f"\n\n{SETTINGS.system}" if SETTINGS.system.strip() else "")
             cfg = Config(base_url=w.base_url, model=w.model, api_key=w.api_key, effort=w.effort,
                          system=system, label=w.label)     # no history, no traits: nothing is saved
             errors: list[str] = []
@@ -254,15 +394,34 @@ class Pool:
             message = f"Context:\n{job.context.strip()}\n\nTask:\n{job.task.strip()}" if job.context.strip() \
                 else job.task.strip()
             answer = await agent.ask(message)
-            if not answer.strip() and errors:
-                job.state, job.error = "failed", _short(scrub("; ".join(errors)))
+            if not answer.strip() and not errors:
+                # Nothing at all, at once: some servers answer so when busy. One more try.
+                _log(f"job {job.id} ({w.name}): empty answer; trying once more")
+                await agent.http.aclose()
+                agent = AsyncAgent(cfg, registry, emit)
+                answer = await agent.ask(message)
+            if not answer.strip():
+                why = "; ".join(errors) if errors else (
+                    "the worker answered with nothing, twice (its server may be busy with another request, "
+                    "or the model wrote only reasoning)")
+                job.state, job.error = "failed", _short(scrub(why))
             else:
                 job.state, job.answer = "done", scrub(answer)
         except asyncio.CancelledError:
             job.state = "cancelled"
+        except httpx.ConnectError as e:
+            # Nothing answers at the worker's address: most often a local model
+            # server that was not started. Say so in words the model can pass on.
+            job.state, job.error = "failed", _short(scrub(
+                f"nothing answers at {job.worker.base_url} ({e or 'connection refused'}); the worker's model "
+                "server is probably not running. The user can start it in AI Console: Start server, next to the "
+                "worker on the start page"))
         except Exception as e:  # noqa: BLE001 - reported through job_result
             job.state, job.error = "failed", _short(scrub(f"{type(e).__name__}: {e}"))
         finally:
+            self._slots.release()
+            if own is not None:
+                own.release()
             job.finished = time.monotonic()
             if agent is not None:
                 try:
@@ -276,16 +435,26 @@ class Pool:
     def running(self) -> int:
         return sum(1 for j in self.jobs.values() if j.state == "running")
 
+    def queued(self) -> int:
+        return sum(1 for j in self.jobs.values() if j.state == "queued")
+
+    def unfinished(self) -> list[Job]:
+        return [j for j in self.jobs.values() if j.state in ("queued", "running")]
+
     def start(self, worker: Worker, task: str, context: str) -> Job | str:
         with self.lock:
-            if self.running() >= SETTINGS.max_jobs:
-                return (f"ERROR: {SETTINGS.max_jobs} jobs are already running (the most allowed). "
-                        "Wait for one with job_result, or cancel one with cancel_job, then try again.")
+            if self.queued() >= MAX_QUEUED:
+                return (f"ERROR: {MAX_QUEUED} jobs are already waiting to start. Collect some results "
+                        "(next_result) or cancel jobs (cancel_job), then try again.")
+            mine = sum(1 for j in self.unfinished() if j.worker.name == worker.name)
+            waits = self.running() + self.queued() >= SETTINGS.max_jobs or \
+                bool(worker.max_parallel and mine >= worker.max_parallel)
             job = Job(id=self.next_id, worker=worker, task=task, context=context)
             self.next_id += 1
             self.jobs[job.id] = job
         job.future = asyncio.run_coroutine_threadsafe(self._work(job), self.loop)
-        _log(f"job {job.id} started on {worker.name}")
+        job.waits = waits
+        _log(f"job {job.id} {'queued' if waits else 'started'} on {worker.name}")
         return job
 
     def find(self, ref: str) -> Job | str:
@@ -333,13 +502,31 @@ def pool() -> Pool:
 
 @mcp.tool()
 def list_workers() -> str:
-    """List the worker models you can hand tasks to with `delegate` (name, then a description)."""
+    """List the worker models you can hand tasks to with `delegate`: their names, what each is
+    suited to, and how long their recent jobs took. Read it before sharing out work."""
     if not SETTINGS.workers:
         return "No workers are configured."
-    lines = [f"- {w.name}: {w.label}" + (f" (model {w.model})" if w.model not in (w.name, w.label) else "")
-             for w in SETTINGS.workers.values()]
+    lines = []
+    for w in SETTINGS.workers.values():
+        line = f"- {w.name}: {w.label}" + (f" (model {w.model})" if w.model not in (w.name, w.label) else "")
+        if w.hint:
+            line += f". Suited to: {w.hint}"
+        if w.subagents:
+            line += ". Can use Claude Code's own sub-agents for parts of a task"
+        if w.max_parallel:
+            line += (f". Takes {w.max_parallel} job at a time (more wait their turn)" if w.max_parallel == 1
+                     else f". Takes up to {w.max_parallel} jobs at a time")
+        times = [j.finished - j.started for j in pool().jobs.values()
+                 if j.worker.name == w.name and j.state == "done" and j.finished] if POOL else []
+        if times:
+            line += f". Its last {len(times[-3:])} job(s) took about {round(sum(times[-3:]) / len(times[-3:]))} s each"
+        lines.append(line + ".")
+    tools = ("Workers have the tools of this session's MCP servers: "
+             + ", ".join(s.name for s in SETTINGS.mcp_servers) + "."
+             if SETTINGS.mcp_servers else "Workers have no tools in this session: they can only think and write.")
     return scrub("Workers (use the name with delegate):\n" + "\n".join(lines)
-                 + f"\nUp to {SETTINGS.max_jobs} jobs can run at once.")
+                 + f"\nUp to {SETTINGS.max_jobs} jobs run at once; more wait in a queue and start as others finish."
+                 + f"\n{tools}\n{MATCHING}")
 
 
 @mcp.tool()
@@ -348,9 +535,17 @@ def delegate(task: str, worker: str, context: str = "") -> str:
 
     The worker starts a fresh conversation: it sees only `context` and `task`,
     not this conversation, so include everything it needs (file paths, facts,
-    the exact output you want). It can use the same tools as you. It answers
-    with the result only. Collect the result with job_result(job) - call it
-    again while it says "running". Several jobs can run at the same time.
+    the exact output you want). It has the tools of this session's MCP servers
+    (list_workers says which; your own built-in tools are not among them),
+    and none if the session has none. It answers with the result only.
+
+    Give each worker work that fits it (list_workers says what each is suited
+    to): demanding work to the most capable, small and simple work to the
+    smaller or local ones.
+
+    Several jobs run at the same time; past the limit, a job waits in a queue
+    and starts by itself. Collect results with next_result() (whichever
+    finishes first) or job_result(job).
     """
     w = SETTINGS.workers.get(worker.strip())
     if w is None:
@@ -361,13 +556,21 @@ def delegate(task: str, worker: str, context: str = "") -> str:
     job = pool().start(w, task, context)
     if isinstance(job, str):
         return job
-    return f"job {job.id} started on {w.name}. Get its result with job_result(\"{job.id}\")."
+    if job.waits:
+        why = (f"{w.name} takes {w.max_parallel} job(s) at a time" if w.max_parallel and
+               sum(1 for j in pool().unfinished() if j.worker.name == w.name) > w.max_parallel
+               else f"{SETTINGS.max_jobs} jobs are running")
+        return (f"job {job.id} queued for {w.name} ({why}): it starts by itself when there is room. Get its "
+                f"result with next_result() or job_result(\"{job.id}\").")
+    return (f"job {job.id} started on {w.name}. Get its result with next_result() or "
+            f"job_result(\"{job.id}\").")
 
 
 @mcp.tool()
-async def job_result(job: str, wait_seconds: int = 30) -> str:
-    """Wait up to `wait_seconds` (0-120) for a job, then report it: running, done (with the
-    worker's answer), failed (with the reason) or cancelled. Results stay available."""
+async def job_result(job: str, wait_seconds: int = 30, offset: int = 0) -> str:
+    """Wait up to `wait_seconds` (0-120) for a job, then report it: queued, running, done (with
+    the worker's answer), failed (with the reason) or cancelled. Results stay available. A long
+    answer comes in parts: pass `offset` (as the cut-off answer says) for the rest."""
     found = pool().find(job)
     if isinstance(found, str):
         return found
@@ -375,9 +578,50 @@ async def job_result(job: str, wait_seconds: int = 30) -> str:
         wait = max(0, min(MAX_WAIT_SECONDS, int(wait_seconds)))
     except (TypeError, ValueError):
         wait = 30
-    if found.state == "running" and wait:
+    if found.state in ("queued", "running") and wait:
         await _settle(found, wait)
-    return scrub(found.status())
+    if found.state not in ("queued", "running"):
+        found.reported = True
+    try:
+        start = max(0, int(offset))
+    except (TypeError, ValueError):
+        start = 0
+    return scrub(found.status(start if found.state == "done" else 0))
+
+
+@mcp.tool()
+async def next_result(wait_seconds: int = 60) -> str:
+    """Wait up to `wait_seconds` (0-120) for the next job to finish, whichever it is, and report
+    it (done with the answer, failed or cancelled). Each finished job is given here once, so
+    calling it again gives the next one. Use it to take results as they come when several
+    jobs are out."""
+    try:
+        wait = max(0, min(MAX_WAIT_SECONDS, int(wait_seconds)))
+    except (TypeError, ValueError):
+        wait = 60
+    p = pool()
+    deadline = time.monotonic() + wait
+    while True:
+        done = sorted((j for j in p.jobs.values() if j.state not in ("queued", "running") and not j.reported),
+                      key=lambda j: j.finished or 0)
+        if done:
+            done[0].reported = True
+            left = len(p.unfinished())
+            waiting = sum(1 for j in p.jobs.values() if j.state not in ("queued", "running") and not j.reported)
+            notes = [f"{left} job(s) still running or queued"] if left else []
+            if waiting:
+                notes.append(f"{waiting} more finished, for the next calls")
+            return scrub(done[0].status() + (f"\n\n({'; '.join(notes)}.)" if notes else ""))
+        pending = p.unfinished()
+        if not pending:
+            return "No job is running or queued, and every finished job has been reported."
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            still = ", ".join(f"job {j.id} ({j.worker.name}, {j.state} {j.elapsed()})" for j in pending)
+            return f"No job finished in {wait} s. Still out: {still}. Call next_result again to keep waiting."
+        futures = {asyncio.wrap_future(j.future) for j in pending if j.future is not None}
+        await asyncio.wait(futures, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
+        await asyncio.sleep(0.02)      # let the finished job's own bookkeeping complete
 
 
 async def _settle(job: Job, timeout: float) -> None:
@@ -386,22 +630,22 @@ async def _settle(job: Job, timeout: float) -> None:
         # asyncio.wait never cancels what it waits for, so the job runs on after a timeout.
         await asyncio.wait({asyncio.wrap_future(job.future)}, timeout=timeout)
     deadline = time.monotonic() + 2
-    while job.state == "running" and job.future is not None and job.future.done() \
+    while job.state in ("queued", "running") and job.future is not None and job.future.done() \
             and time.monotonic() < deadline:
         await asyncio.sleep(0.02)      # a cancelled job's own bookkeeping is just finishing
 
 
 @mcp.tool()
 async def cancel_job(job: str) -> str:
-    """Cancel a running job."""
+    """Cancel a running or queued job."""
     found = pool().find(job)
     if isinstance(found, str):
         return found
-    if found.state != "running":
+    if found.state not in ("queued", "running"):
         return f"job {found.id} is not running ({found.state}); nothing to cancel."
     pool().cancel(found)
     await _settle(found, 3)
-    if found.state == "running":
+    if found.state in ("queued", "running"):
         return f"job {found.id} ({found.worker.name}): cancelling."
     return scrub(found.status())
 

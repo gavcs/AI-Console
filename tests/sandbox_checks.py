@@ -120,6 +120,13 @@ def sandbox_checks():
     check(not alive and time.monotonic() - t < 6, "a process that left its group is stopped with the run")
     r = sandbox.run("cobol", "x", str(WS))
     check("can't run" in r.error, "an unknown language is refused")
+    r = sandbox.run("python", "print(1)", str(WS), root=True)
+    check(r.exit_code is None and "need an Apple container or Docker" in r.error,
+          "root is refused in Seatbelt (it runs on the Mac itself)")
+    r = sandbox.run("python", "print(1)", str(WS), powers=["net_raw"])
+    check(r.exit_code is None and "need an Apple container or Docker" in r.error, "...and so are powers")
+    r = sandbox.run("python", "print(1)", str(WS), backend="seatbelt", powers=["sys_admin"])
+    check("unknown powers sys_admin" in r.error, "a power not on the list is refused")
 
 
 # ---- the MCP server -----------------------------------------------------------
@@ -153,7 +160,9 @@ class Approver:
                 if a is None:
                     req.unlink()
                 else:
-                    if a.get("always"):
+                    if a.get("mode"):              # what the app writes for that answer
+                        ALLOW.write_text(json.dumps(a.pop("mode")))
+                    elif a.get("always"):
                         ALLOW.write_text(json.dumps({"runs": True}))
                     (APPROVALS / f"{req.stem}.answer.json").write_text(json.dumps(a))
             time.sleep(0.05)
@@ -206,19 +215,45 @@ async def server_checks():
 
         ap.answers = [{"decision": "deny"}]
         out = await call(s, "run_code", language="sh", code="echo net", network=True)
-        check(len(ap.seen) == n + 1 and ap.seen[-1].get("network") is True and ap.seen[-1].get("can_always") is False
-              and "NOT RUN" in out, "a run that wants the network asks even so")
+        check(len(ap.seen) == n + 1 and ap.seen[-1].get("network") is True and ap.seen[-1].get("can_always") is True
+              and "NOT RUN" in out, "a run that wants more (the network) than was granted asks even so")
         ap.answers = [{"decision": "deny"}]
         await call(s, "run_code", language="sh", code="echo f", folder=str(TMP / "folder"))
         check(len(ap.seen) == n + 2 and ap.seen[-1].get("folder"), "so does a run that wants a folder")
 
         out = await call(s, "run_code", language="sh", code="echo f", folder=str(Path.home()))
         check("too wide" in out and len(ap.seen) == n + 2, "your home folder is refused without asking")
+        out = await call(s, "run_code", language="sh", code="echo r", root=True)
+        check("NOT RUN" in out and "Apple container or Docker" in out and len(ap.seen) == n + 2,
+              "root in Seatbelt is refused before asking you")
+
+        req = ap.seen[-2]
+        labels = [x["label"] for x in req.get("permissions", [])]
+        net = next((x for x in req.get("permissions", []) if x["label"] == "Network"), {})
+        check(labels == ["Sandbox", "Network", "Runs as", "Your files", "Limits"] and net.get("warn")
+              and req.get("always_asks") == "" and req.get("root") is False and req.get("powers") == [],
+              "a request lists every permission the run asks for, the network marked")
+
+        # "Like this": a run granted the network makes later network runs go ahead, not folders.
+        ALLOW.write_text(json.dumps({"mode": "like", "granted": {"network": True, "root": False, "powers": []}}))
+        n = len(ap.seen)
+        out = await call(s, "run_code", language="sh", code="echo likenet", network=True)
+        check(len(ap.seen) == n and "allowed for this chat" in out,
+              "runs asking for no more than what was granted go ahead without asking")
+        ap.answers = [{"decision": "deny"}]
+        await call(s, "run_code", language="sh", code="echo f2", folder=str(TMP / "folder"))
+        check(len(ap.seen) == n + 1 and ap.seen[-1].get("always_asks") == "it wants one of your folders"
+              and ap.seen[-1].get("can_always") is False, "a folder still asks, and says why")
+        ALLOW.write_text(json.dumps({"mode": "all"}))
+        n = len(ap.seen)
+        out = await call(s, "run_code", language="sh", code="echo allnet", network=True)
+        check(len(ap.seen) == n and "Allow all is on" in out, "Allow all: a network run goes ahead without asking")
+        ALLOW.unlink()
 
         listing = await call(s, "list_files")
         check("main.sh" in listing, "list_files shows the workspace")
         text = await call(s, "read_file", path="main.sh")
-        check("echo second" in text, "read_file reads from it")
+        check("echo allnet" in text, "read_file reads from it")
         check("ERROR" in await call(s, "read_file", path="../allow.json"), "read_file stays inside the workspace")
         recent = await call(s, "recent_runs", count=20)
         check("approved run" in recent and "echo second" not in recent and "second" in recent and "NOT RUN" in recent,
@@ -371,6 +406,26 @@ def docker_checks():
           and f"{os.path.realpath(folder)}:{os.path.realpath(folder)}" in last,
           "a run allowed the network and a folder gets them, the folder at its own path")
 
+    def caps_of(a):
+        return [a[i + 1] for i, x in enumerate(a) if x == "--cap-add"]
+    check(caps_of(runs()[0][0]) == [] and "--cap-drop" in runs()[0][0], "a plain run gets no powers at all")
+    sandbox.run("python", "print(1)", str(ws), backend="auto", powers=["net_raw"])
+    last = runs()[0][-1]
+    check(last[last.index("--user") + 1] == "0:0" and caps_of(last) == ["NET_RAW"],
+          "in Docker a power means root, with only that power (Docker can't give powers to another user)")
+    sandbox.run("python", "print(1)", str(ws), backend="auto", root=True, powers=["ptrace"])
+    last = runs()[0][-1]
+    check(last[last.index("--user") + 1] == "0:0" and "SYS_PTRACE" in caps_of(last) and "CHOWN" in caps_of(last)
+          and "SYS_ADMIN" not in caps_of(last) and "--privileged" not in last
+          and last[last.index("--security-opt") + 1] == "no-new-privileges",
+          "root gets root's usual container powers plus what it asked for, never all of them")
+    perms = sandbox.permissions("docker", "Docker · python:3.13-slim", network=False, folder="", root=False,
+                                powers=["net_raw"], timeout=60)
+    who = next(x for x in perms if x["label"] == "Runs as")
+    check(who["warn"] and who["value"].startswith("root, with only raw network")
+          and any(x["label"] == "Note" and "weaker wall" in x["value"] for x in perms),
+          "the permissions say a power in Docker is root, and that root in Docker is a weaker wall")
+
     t0 = time.monotonic()
     r = sandbox.run("python", "import time; time.sleep(30)", str(ws), backend="auto", timeout=2)
     check(r.stopped.startswith("time limit") and time.monotonic() - t0 < 10
@@ -449,6 +504,24 @@ def apple_checks():
     args = runs()[-1]
     check("--network" in args and args[args.index("--share") + 1] == os.path.realpath(folder),
           "a run allowed the network and a folder gets them")
+    check("--cap" not in args, "a plain run gets no powers in the VM")
+    sandbox.run("python", "print(1)", str(ws), backend="apple", powers=["net_raw", "ptrace"])
+    args = runs()[-1]
+    caps = [args[i + 1] for i, x in enumerate(args) if x == "--cap"]
+    check(args[args.index("--uid") + 1] == str(os.getuid()) and caps == ["NET_RAW", "SYS_PTRACE"],
+          "a power in a VM is given to your user, not root, and only that power")
+    sandbox.run("python", "print(1)", str(ws), backend="apple", root=True)
+    args = runs()[-1]
+    caps = [args[i + 1] for i, x in enumerate(args) if x == "--cap"]
+    check(args[args.index("--uid") + 1] == "0" and "CHOWN" in caps and "SYS_ADMIN" not in caps,
+          "root in a VM is root with root's usual container powers")
+    perms = sandbox.permissions("apple", "Apple container · python:3.13-slim", network=True, folder="", root=False,
+                                powers=["net_raw"], timeout=30)
+    by = {x["label"]: x for x in perms}
+    check(set(by) == {"Sandbox", "Network", "Runs as", "Your files", "Limits"} and by["Network"]["warn"]
+          and by["Runs as"]["value"].startswith("you (not root), with raw network") and not by["Your files"]["warn"]
+          and by["Limits"]["value"].startswith("stops after 30 s"),
+          "the permissions list every line: sandbox, network, who it runs as, your files, limits")
     r = sandbox.run("python", "import time; time.sleep(30)", str(ws), backend="apple", timeout=1)
     check(r.stopped.startswith("time limit"), "the time limit stops it")
     os.environ["FAKE_VM_OOM"] = "1"

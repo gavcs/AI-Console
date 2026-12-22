@@ -346,6 +346,8 @@ QPushButton#approvalChip { background: %notice; border: 1px solid %noticeBorder;
 QPushButton#approvalChip:hover { border-color: %accent; }
 QLabel#approvalWarning { font-weight: 600; }
 QLabel#approvalState { font-weight: 600; }
+QLabel#ranWith { color: %subtle; }
+QLabel#alwaysAsks { color: %subtle; font-style: italic; }
 QFrame#jobBox { background: %window; border: 1px solid %border; border-radius: 8px; }
 QFrame#jobBox QLabel#jobCard { background: transparent; border: none; padding: 0; }
 QFrame#jobBox QPushButton:flat { padding: 2px 4px; }

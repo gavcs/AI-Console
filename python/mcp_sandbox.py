@@ -11,9 +11,18 @@ approvals folder and waits for the app to write the answer next to it:
   <approvals>/<id>.json          the request (what would run, and with what access)
   <approvals>/<id>.answer.json   {"decision": "allow" | "deny", "always": bool}
 
-"Always for this chat" is kept in --allow-file ({"runs": true}), which the app
-writes and this server only reads: plain runs then go ahead without asking.
-A run that wants the network or one of your folders asks every time.
+The request carries "permissions": every thing the run asks for, one line each
+(sandbox, network, who it runs as and with which powers, your files, limits),
+so the user sees all of it before saying yes. The run then gets exactly that.
+
+The chat's approval mode is kept in --allow-file, which the app writes and this
+server only reads:
+  {"mode": "like", "granted": {"network": bool, "root": bool, "powers": [...]}}
+      "Always for this chat": runs that ask for no more than what was granted
+      go ahead without asking (the old {"runs": true} means this, granting nothing);
+  {"mode": "all"}  "Allow all": every run goes ahead without asking.
+Either way two kinds of run always ask: one that wants a folder of yours, and
+root (or powers, which are root there) in Docker.
 
 Once an approved run is done, its report is also written next to its request
 (<id>.result.json), so the chat shows it even if the model stopped waiting for
@@ -59,8 +68,11 @@ _recent_lock = threading.Lock()
 mcp = FastMCP("sandbox", log_level="WARNING", instructions=(
     "Runs code in a sandbox on the user's Mac (a small Linux virtual machine of its own where the Mac "
     "can, else a Docker container when Docker is running, else macOS's Seatbelt), in this chat's workspace folder: no network, no access to the user's files, writes only to the workspace (files stay there between runs). The user approves "
-    "each run in the chat, so say in `purpose` what the run is for. Ask for network or a folder only "
-    "when the task needs it. The user has no way to run code in this sandbox themselves: when they ask "
+    "each run in the chat and sees everything it asks for, so say in `purpose` what the run is for. "
+    "Ask for network, a folder, root or powers only when the task needs it, and say why in `purpose`. "
+    "By default a run is your user with no special powers; `powers` gives only what a tool needs "
+    "(net_raw for ping or nmap SYN scans, net_admin, ptrace for gdb or strace, net_bind_service), "
+    "and `root` gives root. Those need an Apple container or Docker, not Seatbelt. The user has no way to run code in this sandbox themselves: when they ask "
     "for something to run, test or try in it, run it with run_code (they will see it and approve it) "
     "instead of handing them the code. Always wait for run_code to return before you end your reply: the "
     "user may take a while to approve it. If a run's result never reached you, recent_runs has it."))
@@ -72,11 +84,43 @@ def _write_json(path: Path, obj) -> None:
     os.replace(tmp, path)
 
 
-def _always_allowed() -> bool:
+def allow_mode() -> dict:
+    """The chat's approval mode (--allow-file): {"mode": "ask" | "like" | "all", "granted": {...}}."""
     try:
-        return bool(ALLOW_FILE and json.loads(ALLOW_FILE.read_text(encoding="utf-8")).get("runs"))
-    except (OSError, ValueError, AttributeError):
-        return False
+        a = json.loads(ALLOW_FILE.read_text(encoding="utf-8")) if ALLOW_FILE else {}
+    except (OSError, ValueError):
+        a = {}
+    if not isinstance(a, dict):
+        a = {}
+    mode = a.get("mode") or ("like" if a.get("runs") else "ask")
+    g = a.get("granted") if isinstance(a.get("granted"), dict) else {}
+    return {"mode": mode if mode in ("ask", "like", "all") else "ask",
+            "granted": {"network": bool(g.get("network")), "root": bool(g.get("root")),
+                        "powers": [str(x) for x in g.get("powers") or [] if isinstance(x, str)]}}
+
+
+def always_asks(request: dict) -> str:
+    """Why this run asks whatever the chat's mode is ("" if the mode decides)."""
+    if request.get("folder"):
+        return "it wants one of your folders"
+    if request.get("use") == "docker" and (request.get("root") or request.get("powers")):
+        return "it wants root in Docker"
+    return ""
+
+
+def pre_allowed(request: dict) -> str:
+    """How the chat's mode lets this run go ahead without asking ("" if it has to ask)."""
+    if always_asks(request):
+        return ""
+    m = allow_mode()
+    if m["mode"] == "all":
+        return "allowed: Allow all is on for this chat"
+    if m["mode"] == "like":
+        g = m["granted"]
+        if ((not request.get("network") or g["network"]) and (not request.get("root") or g["root"])
+                and set(request.get("powers") or []) <= set(g["powers"])):
+            return "allowed for this chat"
+    return ""
 
 
 def _cleanup():
@@ -93,16 +137,16 @@ atexit.register(_cleanup)
 
 def ask(request: dict) -> tuple[bool, str, str]:
     """Ask the user about a run. Returns (allowed, how it was decided, the request's id or "")."""
-    plain = not request.get("network") and not request.get("folder")
-    if plain and _always_allowed():
-        return True, "allowed for this chat", ""
+    if how := pre_allowed(request):
+        return True, how, ""
     if APPROVALS is None:
         return False, "nobody can approve runs here", ""
     APPROVALS.mkdir(parents=True, exist_ok=True)
     rid = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:8]
     path = APPROVALS / f"{rid}.json"
     answer = APPROVALS / f"{rid}.answer.json"
-    request = dict(request, id=rid, pid=os.getpid(), created=time.time(), can_always=plain, who=WHO,
+    request = dict(request, id=rid, pid=os.getpid(), created=time.time(), who=WHO,
+                   can_always=not always_asks(request), always_asks=always_asks(request),
                    sandbox=sandbox.kind(BACKEND, request.get("language", "")), workspace=str(WORKSPACE))
     _pending.add(path)
     _write_json(path, request)
@@ -116,7 +160,8 @@ def ask(request: dict) -> tuple[bool, str, str]:
                     time.sleep(0.1)          # being written
                     continue
                 if a.get("decision") == "allow":
-                    return True, "allowed for this chat" if a.get("always") else "allowed once", rid
+                    how = {"all": "allowed: Allow all is on for this chat", True: "allowed for this chat"}
+                    return True, how.get(a.get("always"), "allowed once"), rid
                 why = str(a.get("note") or "").strip()
                 return False, "the user said no" + (f": {why}" if why else ""), rid
             if not path.exists():            # the app took it back (the chat was stopped)
@@ -145,7 +190,7 @@ def _inside(rel: str) -> Path:
 @mcp.tool()
 def run_code(language: str, code: str, purpose: str = "", files: dict[str, str] | None = None,
              stdin: str = "", timeout_seconds: int = sandbox.DEFAULT_TIMEOUT, network: bool = False,
-             folder: str = "") -> str:
+             folder: str = "", root: bool = False, powers: list[str] | None = None) -> str:
     """Run a program in the sandbox, once the user approves it. Returns its output and exit code.
 
     language: python, bash, sh, zsh, javascript (Node), ruby or perl (what this Mac has).
@@ -156,6 +201,10 @@ def run_code(language: str, code: str, purpose: str = "", files: dict[str, str] 
     timeout_seconds: stop it after this long (at most 600).
     network: true only if the run must reach the internet (the user is always asked).
     folder: a folder of the user's that the run may read and change (the user is always asked).
+    root: true only if the run must be root in the box (e.g. to install packages).
+    powers: special powers it needs as your user, only these: net_raw (raw sockets: ping, nmap
+        SYN scans), net_admin (the box's own network), ptrace (gdb attaching, strace),
+        net_bind_service (ports below 1024). In Docker these make the run root.
     """
     lang = sandbox.language_name(language)
     use, why = sandbox.choose(BACKEND, lang)
@@ -168,17 +217,28 @@ def run_code(language: str, code: str, purpose: str = "", files: dict[str, str] 
     folder = os.path.expanduser(folder.strip()) if folder else ""
     if folder and sandbox.too_wide(folder):
         return f"NOT RUN: {folder} is too wide to hand to the sandbox: choose a folder inside it"
+    if isinstance(powers, str):
+        powers = [p for p in powers.replace(",", " ").split()]
+    names, unknown = sandbox.power_names(powers)
+    if unknown:
+        return f"NOT RUN: unknown powers {', '.join(unknown)}. The ones there are: {', '.join(sandbox.POWERS)}"
+    root = bool(root)
+    if refused := sandbox.privileges_refused(use, root, names):
+        return f"NOT RUN: {refused}"
+    timeout = max(1, min(int(timeout_seconds or sandbox.DEFAULT_TIMEOUT), sandbox.MAX_TIMEOUT))
     request = {"language": lang, "code": code[:CODE_SHOWN], "code_cut": len(code) > CODE_SHOWN,
                "purpose": purpose.strip()[:500], "files": sorted((files or {}).keys())[:50],
-               "network": bool(network), "folder": folder,
-               "timeout": max(1, min(int(timeout_seconds or sandbox.DEFAULT_TIMEOUT), sandbox.MAX_TIMEOUT))}
+               "network": bool(network), "folder": folder, "root": root, "powers": names, "use": use,
+               "timeout": timeout,
+               "permissions": sandbox.permissions(use, sandbox.kind(BACKEND, lang), network=bool(network),
+                                                  folder=folder, root=root, powers=names, timeout=timeout)}
     allowed, how, rid = ask(request)
     if not allowed:
         report = f"sandbox: {sandbox.kind(BACKEND, lang)}\nNOT RUN: {how}"
     else:
         res = sandbox.run(lang, code, str(WORKSPACE), files=files, stdin=stdin, timeout=request["timeout"],
-                          network=bool(network), folder=folder, backend=BACKEND)
-        report = sandbox.report(res, network=bool(network), folder=folder, note=how)
+                          network=bool(network), folder=folder, backend=BACKEND, root=root, powers=names)
+        report = sandbox.report(res, network=bool(network), folder=folder, note=how, root=root, powers=names)
     with _recent_lock:
         RECENT.append({"when": time.strftime("%H:%M:%S"), "language": lang, "purpose": request["purpose"],
                        "report": report})
@@ -236,7 +296,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--workspace", required=True, help="the chat's workspace folder")
     ap.add_argument("--approvals", help="folder where requests wait for the app's answer")
-    ap.add_argument("--allow-file", help="JSON the app writes when runs are allowed for the whole chat")
+    ap.add_argument("--allow-file", help="JSON the app writes: the chat's approval mode (see the top)")
     ap.add_argument("--who", default="", help="who is asking, shown with each request")
     ap.add_argument("--http", type=int, default=0, metavar="PORT",
                     help="serve MCP over HTTP on 127.0.0.1:PORT instead of stdio")

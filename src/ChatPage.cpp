@@ -10,6 +10,8 @@
 #include <QFileDialog>
 #include <QFileSystemWatcher>
 #include <QSaveFile>
+#include <QGridLayout>
+#include <QMessageBox>
 #include <QUrl>
 #include <csignal>
 #include <cerrno>
@@ -611,11 +613,25 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent) {
     m_askAgain = new QPushButton("Ask again");
     m_askAgain->setObjectName("askAgain");
     m_askAgain->setFlat(true);
-    m_askAgain->setToolTip("Forget \"Always for this chat\": the next run asks you again");
+    m_askAgain->setToolTip("Forget \"Always for this chat\" and \"Allow all\": the next run asks you again");
     connect(m_askAgain, &QPushButton::clicked, this, [this] {
         if (!m_messagesPath.isEmpty())
             QFile::remove(commands::codeRunnerPaths(m_messagesPath).allowFile);
         drawRunCode();
+    });
+    m_allowAll = new QPushButton("Allow all");
+    m_allowAll->setObjectName("allowAll");
+    m_allowAll->setFlat(true);
+    m_allowAll->setToolTip("Let every run of this chat go ahead without asking, whatever it asks for: network, "
+                           "root, powers. Runs that want one of your folders, or root in Docker, still ask. "
+                           "Each run still shows on the Runs tab with what it ran with.");
+    connect(m_allowAll, &QPushButton::clicked, this, [this] {
+        if (QMessageBox::question(this, "Allow all runs?",
+                                  "Every run of this chat will go ahead without asking, including runs that want "
+                                  "the network (the internet and your local network), root or special powers.\n\n"
+                                  "Runs that want one of your folders, or root in Docker, will still ask. "
+                                  "Ask again undoes this.") == QMessageBox::Yes)
+            setAllowMode(QJsonObject{{"mode", "all"}});
     });
     m_openWorkspace = new QPushButton("Show workspace");
     m_openWorkspace->setObjectName("openWorkspace");
@@ -665,6 +681,7 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent) {
     runCodeButtons->setContentsMargins(0, 0, 0, 0);
     runCodeButtons->addWidget(m_startDocker);
     runCodeButtons->addWidget(m_askAgain);
+    runCodeButtons->addWidget(m_allowAll);
     runCodeButtons->addWidget(m_openWorkspace);
     runCodeButtons->addStretch(1);
     chatCol->addLayout(runCodeButtons);
@@ -2273,13 +2290,33 @@ bool processAlive(qint64 pid) {
 void ChatPage::drawRunCode() {
     const bool on = m_config.runCode && !m_messagesPath.isEmpty();
     const commands::CodeRunnerPaths p = commands::codeRunnerPaths(m_messagesPath);
-    const bool always = on && QFile::exists(p.allowFile);
-    m_runCodeNote->setText(!on    ? QStringLiteral("Off: the model can't run code in this chat.")
-                           : always ? QStringLiteral("Runs go ahead without asking (you chose Always for this chat). "
-                                                     "Network or one of your folders still asks.")
-                                    : QStringLiteral("Each run asks you first, on the Runs tab: no network, none of "
-                                                     "your files, writes only to this chat's workspace."));
-    m_askAgain->setVisible(always);
+    const QJsonObject mode = on ? allowMode() : QJsonObject();
+    const QString how = mode.value("mode").toString();
+    QString granted;
+    if (how == QLatin1String("like")) {
+        const QJsonObject g = mode.value("granted").toObject();
+        QStringList what;
+        if (g.value("network").toBool())
+            what << QStringLiteral("the network");
+        if (g.value("root").toBool())
+            what << QStringLiteral("root");
+        for (const QJsonValue &v : g.value("powers").toArray())
+            what << v.toString();
+        granted = what.isEmpty() ? QStringLiteral("no network, as you, no special powers")
+                                 : QStringLiteral("at most: ") + what.join(QStringLiteral(", "));
+    }
+    m_runCodeNote->setText(
+        !on ? QStringLiteral("Off: the model can't run code in this chat.")
+        : how == QLatin1String("all")
+            ? QStringLiteral("Allow all: runs go ahead without asking, whatever they ask for. One of your folders, "
+                             "or root in Docker, still asks.")
+        : how == QLatin1String("like")
+            ? QStringLiteral("Runs like the ones you allowed for this chat go ahead without asking (%1). "
+                             "Anything more, one of your folders, or root in Docker, still asks.").arg(granted)
+            : QStringLiteral("Each run asks you first, on the Runs tab, showing what it asks for. By default: no "
+                             "network, as you with no special powers, writes only to this chat's workspace."));
+    m_askAgain->setVisible(on && (how == QLatin1String("like") || how == QLatin1String("all")));
+    m_allowAll->setVisible(on && how != QLatin1String("all"));
     m_openWorkspace->setVisible(on && QFileInfo(p.workspace).isDir());
     // Which sandbox the runs use (Settings → Programs and folders), and whether Docker is up.
     const QString pref = settings::current().sandbox;
@@ -2442,22 +2479,32 @@ ChatPage::Run &ChatPage::newRun(const QJsonObject &args, const QString &who) {
     const bool network = args.value("network").toBool();
     const QString folder = args.value("folder").toString();
     const int timeout = args.value("timeout_seconds").toInt(args.value("timeout").toInt(60));
+    run.perms = new QWidget;
+    auto *pv = new QVBoxLayout(run.perms);
+    pv->setContentsMargins(0, 0, 0, 0);
+    pv->setSpacing(4);
     run.access = new QLabel(accessLine(QString(), network, folder, timeout));
     run.access->setObjectName("subtle");
     run.access->setWordWrap(true);
-    run.layout->addWidget(run.access);
-    if (network) {
-        auto *w = new QLabel(QStringLiteral("⚠ It wants the network for this run: it could send data anywhere."));
+    pv->addWidget(run.access);
+    auto warn = [pv](const QString &text) {
+        auto *w = new QLabel(text);
         w->setObjectName("approvalWarning");
         w->setWordWrap(true);
-        run.layout->addWidget(w);
-    }
-    if (!folder.isEmpty()) {
-        auto *w = new QLabel(QStringLiteral("⚠ It wants to read and change your folder %1.").arg(homeShort(folder)));
-        w->setObjectName("approvalWarning");
-        w->setWordWrap(true);
-        run.layout->addWidget(w);
-    }
+        pv->addWidget(w);
+    };
+    if (network)
+        warn(QStringLiteral("⚠ It wants the network for this run: it could send data anywhere."));
+    if (!folder.isEmpty())
+        warn(QStringLiteral("⚠ It wants to read and change your folder %1.").arg(homeShort(folder)));
+    if (args.value("root").toBool())
+        warn(QStringLiteral("⚠ It wants to run as root in the box."));
+    QStringList powers;
+    for (const QJsonValue &v : args.value("powers").toArray())
+        powers << v.toString();
+    if (!powers.isEmpty())
+        warn(QStringLiteral("⚠ It wants special powers: %1.").arg(powers.join(", ")));
+    run.layout->addWidget(run.perms);
     QStringList files;
     const QJsonValue given = args.value("files");
     if (given.isObject())
@@ -2491,8 +2538,46 @@ void ChatPage::addRunApproval(Run &run, const QJsonObject &req) {
     run.card->style()->unpolish(run.card);
     run.card->style()->polish(run.card);
     run.status->setText(QStringLiteral("Waiting for you"));
-    run.access->setText(accessLine(req.value("sandbox").toString(), req.value("network").toBool(),
-                                   req.value("folder").toString(), req.value("timeout").toInt()));
+    run.request = req;
+    const QJsonArray perms = req.value("permissions").toArray();
+    if (perms.isEmpty()) {                    // (a server from before permissions were listed)
+        run.access->setText(accessLine(req.value("sandbox").toString(), req.value("network").toBool(),
+                                       req.value("folder").toString(), req.value("timeout").toInt()));
+    } else {
+        // Every thing it asks for, one line each: what's risky in bold with ⚠.
+        auto *grid = new QWidget;
+        grid->setObjectName("runPermissions");
+        auto *g = new QGridLayout(grid);
+        g->setContentsMargins(0, 2, 0, 2);
+        g->setHorizontalSpacing(10);
+        g->setVerticalSpacing(3);
+        int row = 0;
+        for (const QJsonValue &v : perms) {
+            const QJsonObject line = v.toObject();
+            const bool risky = line.value("warn").toBool();
+            auto *label = new QLabel(line.value("label").toString());
+            label->setObjectName("subtle");
+            auto *value = new QLabel((risky ? QStringLiteral("⚠ ") : QString()) + line.value("value").toString());
+            value->setObjectName(risky ? "approvalWarning" : "permissionValue");
+            value->setProperty("permission", line.value("label").toString());
+            value->setWordWrap(true);
+            value->setTextFormat(Qt::PlainText);
+            g->addWidget(label, row, 0, Qt::AlignTop);
+            g->addWidget(value, row, 1);
+            ++row;
+        }
+        g->setColumnStretch(1, 1);
+        // Instead of the guess made from the tool call: the server's own list.
+        auto *pv = static_cast<QVBoxLayout *>(run.perms->layout());
+        while (QLayoutItem *item = pv->takeAt(0)) {
+            if (QWidget *w = item->widget(); w && w != run.access)
+                w->deleteLater();
+            delete item;
+        }
+        run.access->hide();
+        pv->addWidget(run.access);
+        pv->addWidget(grid);
+    }
     auto *buttons = new QWidget;
     buttons->setObjectName("approvalButtons");
     auto *h = new QHBoxLayout(buttons);
@@ -2500,23 +2585,46 @@ void ChatPage::addRunApproval(Run &run, const QJsonObject &req) {
     auto *once = new QPushButton("Allow once");
     once->setObjectName("approveOnce");
     once->setDefault(true);
-    connect(once, &QPushButton::clicked, this, [this, id] { answerApproval(id, true, false); });
+    connect(once, &QPushButton::clicked, this, [this, id] { answerApproval(id, true, Grant::Once); });
     h->addWidget(once);
     if (req.value("can_always").toBool()) {
         auto *always = new QPushButton("Always for this chat");
         always->setObjectName("approveAlways");
-        always->setToolTip("Let this chat's runs go ahead without asking, in the same sandbox. "
-                           "Runs that want the network or one of your folders still ask. "
-                           "Ask again, on the Chat tab, undoes it.");
-        connect(always, &QPushButton::clicked, this, [this, id] { answerApproval(id, true, true); });
+        QStringList asked;
+        if (req.value("network").toBool())
+            asked << QStringLiteral("the network");
+        if (req.value("root").toBool())
+            asked << QStringLiteral("root");
+        for (const QJsonValue &v : req.value("powers").toArray())
+            asked << v.toString();
+        always->setToolTip(asked.isEmpty()
+                               ? QStringLiteral("Let this chat's runs that ask for no more than this one (no network, "
+                                                "as you, no special powers) go ahead without asking. Ask again, on "
+                                                "the Chat tab, undoes it.")
+                               : QStringLiteral("Let this chat's runs that ask for no more than this one (%1) go "
+                                                "ahead without asking. Ask again, on the Chat tab, undoes it.")
+                                     .arg(asked.join(", ")));
+        connect(always, &QPushButton::clicked, this, [this, id] { answerApproval(id, true, Grant::LikeThis); });
         h->addWidget(always);
+        auto *all = new QPushButton("Allow all");
+        all->setObjectName("approveAll");
+        all->setToolTip("Let every run of this chat go ahead without asking, whatever it asks for. One of your "
+                        "folders, or root in Docker, still asks. Ask again, on the Chat tab, undoes it.");
+        connect(all, &QPushButton::clicked, this, [this, id] { answerApproval(id, true, Grant::All); });
+        h->addWidget(all);
     }
     auto *deny = new QPushButton("Deny");
     deny->setObjectName("approveDeny");
-    connect(deny, &QPushButton::clicked, this, [this, id] { answerApproval(id, false, false); });
+    connect(deny, &QPushButton::clicked, this, [this, id] { answerApproval(id, false, Grant::Once); });
     h->addWidget(deny);
     h->addStretch(1);
     run.buttons = buttons;
+    if (const QString why = req.value("always_asks").toString(); !why.isEmpty()) {
+        auto *note = new QLabel(QStringLiteral("Runs like this one always ask: %1.").arg(why));
+        note->setObjectName("alwaysAsks");
+        note->setWordWrap(true);
+        run.perms->layout()->addWidget(note);
+    }
     run.layout->addWidget(buttons);
     run.state = new QLabel;
     run.state->setObjectName("approvalState");
@@ -2531,10 +2639,15 @@ void ChatPage::addRunResult(Run &run, const QString &result) {
     QStringList lines = result.split(QLatin1Char('\n'));
     QString head = lines.isEmpty() ? QString() : lines.takeFirst();
     if (head.startsWith(QLatin1String("sandbox: "))) {
-        // "macOS Seatbelt (no network, ...) · allowed once": the card already says the rest.
-        const QString name = head.mid(9).section(QStringLiteral(" ("), 0, 0).section(QStringLiteral(" · "), 0, 0);
-        if (!name.isEmpty() && !run.access->text().startsWith(name))
-            run.access->setText(name + QStringLiteral(" · ") + run.access->text());
+        // "Apple container · python:3.13-slim (no network, writes only to its workspace) · allowed once":
+        // what the run actually ran with, and how it was allowed.
+        auto *with = new QLabel(QStringLiteral("Ran with: ") + head.mid(9));
+        with->setObjectName("ranWith");
+        with->setTextFormat(Qt::PlainText);
+        with->setWordWrap(true);
+        run.layout->insertWidget(run.layout->indexOf(run.perms) + 1, with);
+        if (run.request.isEmpty())
+            run.access->hide();               // no card asked: drop the guess from the tool call
     }
     QString status;
     if (!lines.isEmpty() && lines.first().startsWith(QLatin1String("NOT RUN: "))) {
@@ -2662,7 +2775,30 @@ void ChatPage::updateApprovalChip() {
                                    : QStringLiteral("⏳  %1 runs wait for you on the Runs tab").arg(n));
 }
 
-void ChatPage::answerApproval(const QString &id, bool allow, bool always) {
+QJsonObject ChatPage::allowMode() const {
+    if (m_messagesPath.isEmpty())
+        return {};
+    QFile f(commands::codeRunnerPaths(m_messagesPath).allowFile);
+    if (!f.open(QIODevice::ReadOnly))
+        return {{"mode", "ask"}};
+    QJsonObject a = QJsonDocument::fromJson(f.readAll()).object();
+    if (a.value("mode").toString().isEmpty())     // {"runs": true}, from before modes
+        a = QJsonObject{{"mode", a.value("runs").toBool() ? "like" : "ask"}};
+    return a;
+}
+
+void ChatPage::setAllowMode(const QJsonObject &mode) {
+    if (m_messagesPath.isEmpty())
+        return;
+    QSaveFile f(commands::codeRunnerPaths(m_messagesPath).allowFile);
+    if (f.open(QIODevice::WriteOnly)) {
+        f.write(QJsonDocument(mode).toJson(QJsonDocument::Compact));
+        f.commit();
+    }
+    drawRunCode();
+}
+
+void ChatPage::answerApproval(const QString &id, bool allow, Grant grant) {
     Run *run = findRun(QString(), id);
     if (!run || !run->waiting || m_messagesPath.isEmpty())
         return;
@@ -2672,22 +2808,40 @@ void ChatPage::answerApproval(const QString &id, bool allow, bool always) {
         updateApprovalChip();
         return;
     }
-    if (always) {                             // first, so that the runs after this one find it
-        QSaveFile f(p.allowFile);
-        if (f.open(QIODevice::WriteOnly)) {
-            f.write(QJsonDocument(QJsonObject{{"runs", true}}).toJson(QJsonDocument::Compact));
-            f.commit();
+    // The mode first, so that the runs after this one find it.
+    if (allow && grant == Grant::All) {
+        setAllowMode(QJsonObject{{"mode", "all"}});
+    } else if (allow && grant == Grant::LikeThis) {
+        // What was granted before, and what this run asks for: runs asking for no more go ahead.
+        const QJsonObject before = allowMode();
+        if (before.value("mode").toString() != QLatin1String("all")) {
+            QJsonObject g = before.value("mode").toString() == QLatin1String("like")
+                                ? before.value("granted").toObject() : QJsonObject();
+            const QJsonObject &req = run->request;
+            g["network"] = g.value("network").toBool() || req.value("network").toBool();
+            g["root"] = g.value("root").toBool() || req.value("root").toBool();
+            QStringList powers;
+            for (const QJsonValue &v : g.value("powers").toArray())
+                powers << v.toString();
+            for (const QJsonValue &v : req.value("powers").toArray())
+                if (!powers.contains(v.toString()))
+                    powers << v.toString();
+            powers.sort();
+            g["powers"] = QJsonArray::fromStringList(powers);
+            setAllowMode(QJsonObject{{"mode", "like"}, {"granted", g}});
         }
     }
     QSaveFile f(p.approvals + '/' + id + ".answer.json");
     if (f.open(QIODevice::WriteOnly)) {
-        f.write(QJsonDocument(QJsonObject{{"decision", allow ? "allow" : "deny"}, {"always", always}})
+        const QJsonValue always = grant == Grant::All ? QJsonValue("all") : QJsonValue(grant == Grant::LikeThis);
+        f.write(QJsonDocument(QJsonObject{{"decision", allow ? "allow" : "deny"}, {"always", allow ? always : false}})
                     .toJson(QJsonDocument::Compact));
         f.commit();
     }
     markApprovalGone(id, !allow ? QStringLiteral("✕ You denied it: it was not run.")
-                         : always ? QStringLiteral("✓ Allowed, and for the rest of this chat.")
-                                  : QStringLiteral("✓ Allowed once."));
+                         : grant == Grant::All ? QStringLiteral("✓ Allowed, and Allow all is on for this chat.")
+                         : grant == Grant::LikeThis ? QStringLiteral("✓ Allowed, and runs like it for the rest of this chat.")
+                                                    : QStringLiteral("✓ Allowed once."));
     if (!run->done)
         run->status->setText(allow ? QStringLiteral("Running…") : QStringLiteral("Denied"));
     m_status->setText(allow ? QStringLiteral("running in the sandbox…") : QStringLiteral("working…"));

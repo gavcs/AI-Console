@@ -169,7 +169,10 @@ private:
     void addRunApproval(Run &run, const QJsonObject &request);
     void addRunResult(Run &run, const QString &result);
     void checkApprovals();                    // new requests -> cards; gone ones -> "no longer waiting"
-    void answerApproval(const QString &id, bool allow, bool always);
+    enum class Grant { Once, LikeThis, All };
+    void answerApproval(const QString &id, bool allow, Grant grant);
+    QJsonObject allowMode() const;            // the chat's approval mode (sandbox_allow.json)
+    void setAllowMode(const QJsonObject &mode);
     void withdrawApprovals();                 // the reply was stopped: take back what still waits
     void markApprovalGone(const QString &id, const QString &why);
     void updateApprovalChip();                // the transcript's "waiting for you" line
@@ -263,7 +266,8 @@ private:
     QToolButton    *m_viewButton   = nullptr; // header: View menu (work beside / in the transcript)
     QCheckBox      *m_runCode      = nullptr; // Chat tab: the code runner, for this chat
     QLabel         *m_runCodeNote  = nullptr;
-    QPushButton    *m_askAgain     = nullptr; // forget "Always for this chat"
+    QPushButton    *m_askAgain     = nullptr; // forget "Always for this chat" / Allow all
+    QPushButton    *m_allowAll     = nullptr; // Allow all runs of this chat
     QPushButton    *m_openWorkspace = nullptr;
     QLabel         *m_sandboxLine  = nullptr; // which sandbox runs use, and Docker's state
     QPushButton    *m_startDocker  = nullptr;
@@ -285,6 +289,8 @@ private:
         QVBoxLayout *layout  = nullptr;
         QLabel      *status  = nullptr;       // top right: waiting, running, exit code ...
         QLabel      *access  = nullptr;       // which sandbox, and what the run may do
+        QWidget     *perms   = nullptr;       // what it asks for, line by line (and warnings)
+        QJsonObject  request;                 // its request, once it asked
         QWidget     *buttons = nullptr;       // Allow once / Always / Deny
         QLabel      *state   = nullptr;       // what you answered
         bool         waiting = false;         // its request waits for you

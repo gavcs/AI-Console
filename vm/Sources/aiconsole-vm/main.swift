@@ -11,7 +11,8 @@
 //       Prints "ok" when this Mac can run it (macOS 26 or later, Apple silicon).
 //   aiconsole-vm run --root DIR --kernel FILE --init IMAGE --image IMAGE --workdir DIR
 //                    [--workspace DIR] [--share DIR]... [--env NAME=VALUE]... [--memory MB] [--cpus N]
-//                    [--timeout SECONDS] [--network] [--uid N] [--gid N] [--status FILE]
+//                    [--timeout SECONDS] [--network] [--uid N] [--gid N] [--cap NAME]...
+//                    [--status FILE]
 //                    -- PROGRAM [ARGS...]
 //       --root      where images and their unpacked file systems are kept
 //       --kernel    the Linux kernel (vmlinux) to boot
@@ -21,6 +22,8 @@
 //       --workspace the folder of this Mac shared in at --workdir, read-write
 //                   (without it, the folder --workdir names, at its own path)
 //       --share     a folder of this Mac shared in at the same path, read-write
+//       --cap       a Linux capability the program gets, e.g. NET_RAW (none without it).
+//                   For a user other than root they are ambient, so they survive exec.
 //       --status    a JSON file written at the end: exit code, whether the time
 //                   limit stopped it, an error
 //   aiconsole-vm fetch-kernel --url URL --digest sha256:HEX [--member PATH] --out FILE
@@ -37,6 +40,7 @@ import ContainerizationArchive
 import ContainerizationExtras
 import CryptoKit
 import ContainerizationOCI
+import ContainerizationOS
 import Foundation
 
 // MARK: - arguments
@@ -56,6 +60,7 @@ struct Options {
     var network = false
     var uid: UInt32 = 1000
     var gid: UInt32 = 1000
+    var caps: [String] = []
     var status = ""
     var command: [String] = []
 }
@@ -90,6 +95,7 @@ func parse(_ args: [String]) -> Options {
         case "--network": o.network = true
         case "--uid": o.uid = UInt32(value()) ?? o.uid
         case "--gid": o.gid = UInt32(value()) ?? o.gid
+        case "--cap": o.caps.append(value())
         case "--status": o.status = value()
         case "--":
             o.command = Array(args[(i + 1)...])
@@ -104,6 +110,7 @@ func parse(_ args: [String]) -> Options {
         fail("\(name) is required")
     }
     if o.command.isEmpty { fail("no program to run (after --)") }
+    for c in o.caps where (try? CapabilityName(rawValue: c)) == nil { fail("unknown capability \(c)") }
     return o
 }
 
@@ -188,7 +195,11 @@ func run(_ o: Options) async -> Int32 {
             config.process.environmentVariables =
                 ["PATH=/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin"] + o.env
             config.process.user = ContainerizationOCI.User(uid: o.uid, gid: o.gid)
-            config.process.capabilities = LinuxCapabilities()      // none at all
+            // None at all, unless the run was allowed some: then only those.
+            let caps = o.caps.compactMap { try? CapabilityName(rawValue: $0) }
+            config.process.capabilities = caps.isEmpty ? LinuxCapabilities()
+                : o.uid == 0 ? LinuxCapabilities(bounding: caps, effective: caps, permitted: caps)
+                : LinuxCapabilities(bounding: caps, effective: caps, inheritable: caps, permitted: caps, ambient: caps)
             config.process.noNewPrivileges = true
             config.process.rlimits = [
                 LinuxRLimit(kind: .numberOfProcesses, hard: 64, soft: 64),

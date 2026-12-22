@@ -606,9 +606,9 @@ static void checkCodeRunner() {
     bool shows = false;
     for (QTextBrowser *b : run->findChildren<QTextBrowser *>())
         shows |= b->toPlainText().contains("print('hi')");
-    check(shows && run->findChild<QPushButton *>("approveAlways") &&
+    check(shows && run->findChild<QPushButton *>("approveAlways") && run->findChild<QPushButton *>("approveAll") &&
               run->findChild<QLabel *>("runStatus")->text() == "Waiting for you",
-          "it shows the code, and Allow once / Always / Deny");
+          "it shows the code, and Allow once / Always for this chat / Allow all / Deny");
     shot(chat, "coderunner-card");
     run->findChild<QPushButton *>("approveOnce")->click();
     const QJsonObject a1 = readJson(p.approvals + "/r1.answer.json");
@@ -634,12 +634,70 @@ static void checkCodeRunner() {
     waitFor([&] { return card(&chat, "r2") != nullptr; }, 5000);
     card(&chat, "r2")->findChild<QPushButton *>("approveAlways")->click();
     auto *askAgain = chat.findChild<QPushButton *>("askAgain");
-    check(readJson(p.allowFile)["runs"].toBool() && readJson(p.approvals + "/r2.answer.json")["always"].toBool() &&
-              !askAgain->isHidden(),
-          "Always for this chat remembers it for the chat; Ask again is offered");
+    auto *allowAll = chat.findChild<QPushButton *>("allowAll");
+    {
+        const QJsonObject m = readJson(p.allowFile), g = m["granted"].toObject();
+        check(m["mode"] == "like" && !g["network"].toBool() && !g["root"].toBool() && g["powers"].toArray().isEmpty() &&
+                  readJson(p.approvals + "/r2.answer.json")["always"].toBool() && !askAgain->isHidden() &&
+                  !allowAll->isHidden(),
+              "Always for this chat remembers what that run asked for (nothing more); Ask again is offered");
+    }
+    // Always on a run that wants root and a power adds those to what is granted.
+    writeRequest(p.approvals, "r2b", {{"root", false}, {"powers", QJsonArray{"net_raw"}}, {"network", true}});
+    waitFor([&] { return card(&chat, "r2b") != nullptr; }, 5000);
+    card(&chat, "r2b")->findChild<QPushButton *>("approveAlways")->click();
+    {
+        const QJsonObject g = readJson(p.allowFile)["granted"].toObject();
+        check(g["network"].toBool() && !g["root"].toBool() && g["powers"].toArray() == QJsonArray{"net_raw"},
+              "...and Always on a run with the network and net_raw grants those too");
+    }
     askAgain->click();
     check(!QFile::exists(p.allowFile) && askAgain->isHidden(), "Ask again forgets it");
     QFile::remove(p.approvals + "/r2.json");
+    QFile::remove(p.approvals + "/r2b.json");
+    // Allow all, from a card: the chat's mode, its answer, and the Chat tab offers Ask again only.
+    writeRequest(p.approvals, "r2c", {});
+    waitFor([&] { return card(&chat, "r2c") != nullptr; }, 5000);
+    card(&chat, "r2c")->findChild<QPushButton *>("approveAll")->click();
+    check(readJson(p.allowFile)["mode"] == "all" && readJson(p.approvals + "/r2c.answer.json")["always"] == "all" &&
+              allowAll->isHidden() && !askAgain->isHidden() &&
+              card(&chat, "r2c")->findChild<QLabel *>("approvalState")->text().contains("Allow all is on"),
+          "Allow all on a card turns it on for the chat; the card and the Chat tab say so");
+    askAgain->click();
+    QFile::remove(p.approvals + "/r2c.json");
+    check(!QFile::exists(p.allowFile) && !allowAll->isHidden(), "Ask again turns Allow all off");
+
+    // The server's list of what a run asks for: every line on the card, the risky ones marked.
+    writeRequest(p.approvals, "r8", {{"root", true}, {"use", "docker"}, {"can_always", false},
+                                     {"always_asks", "it wants root in Docker"},
+                                     {"permissions", QJsonArray{
+                                         QJsonObject{{"label", "Sandbox"}, {"value", "Docker · python:3.13-slim"}, {"warn", false}},
+                                         QJsonObject{{"label", "Network"}, {"value", "none"}, {"warn", false}},
+                                         QJsonObject{{"label", "Runs as"}, {"value", "root, with root's usual powers in a container"}, {"warn", true}},
+                                         QJsonObject{{"label", "Note"}, {"value", "root in Docker is a weaker wall"}, {"warn", true}},
+                                         QJsonObject{{"label", "Your files"}, {"value", "none: only this chat's workspace"}, {"warn", false}},
+                                         QJsonObject{{"label", "Limits"}, {"value", "stops after 60 s, 2048 MB of memory"}, {"warn", false}}}}});
+    waitFor([&] { return card(&chat, "r8") != nullptr; }, 5000);
+    {
+        QFrame *c8 = card(&chat, "r8");
+        auto value = [c8](const QString &label) -> QLabel * {
+            for (QLabel *l : c8->findChildren<QLabel *>())
+                if (l->property("permission").toString() == label)
+                    return l;
+            return nullptr;
+        };
+        check(value("Sandbox") && value("Network") && value("Runs as") && value("Your files") && value("Limits") &&
+                  value("Runs as")->text().startsWith("⚠ root") && value("Runs as")->objectName() == "approvalWarning" &&
+                  value("Network")->text() == "none" && value("Network")->objectName() == "permissionValue" &&
+                  value("Note")->objectName() == "approvalWarning",
+              "the card lists every permission the run asks for, the risky ones marked");
+        check(!c8->findChild<QPushButton *>("approveAlways") && !c8->findChild<QPushButton *>("approveAll") &&
+                  byText<QLabel>(c8, "Runs like this one always ask: it wants root in Docker"),
+              "root in Docker has no Always or Allow all, and the card says it always asks");
+        shot(chat, "coderunner-permissions");
+        c8->findChild<QPushButton *>("approveDeny")->click();
+        QFile::remove(p.approvals + "/r8.json");
+    }
 
     writeRequest(p.approvals, "r3", {{"network", true}, {"can_always", false}, {"who", "Claude Code · Haiku 5.5"}});
     waitFor([&] { return card(&chat, "r3") != nullptr; }, 5000);

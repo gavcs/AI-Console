@@ -58,13 +58,17 @@ Requires the same toolchain as the app (Qt 6 via Homebrew, `clang++`) plus a
   of the app's environment; the time and memory limits; a detached process
   stopped with its run. The MCP server (`python/mcp_sandbox.py`) over stdio,
   with a stand-in for the app answering in the approvals folder: allow, deny,
-  a withdrawn request, "always for this chat", and that runs wanting the
-  network or a folder still ask. The chat page's cards are checked in
+  a withdrawn request, every permission listed in a request, "always for this
+  chat" (runs asking for no more than was granted go ahead), Allow all, and
+  that a folder or root in Docker always asks; root and powers refused in
+  Seatbelt, and an unknown power refused. The chat page's cards (the
+  permission lines, Always, Allow all, Ask again) are checked in
   `session_driver.cpp`. Docker and Apple containers are checked through
   stand-ins: **`fake_docker.py`** (the `docker` CLI: records each command line,
   runs the program on this Mac) and **`fake_vm.py`** (the `aiconsole-vm`
   helper, likewise, and its kernel download): what each run is given (no
-  network, limits, user id, mounts), the order Automatic tries them in, and
+  network, limits, user id, mounts, and exactly the powers it was allowed: in
+  Docker a power means root with only that power), the order Automatic tries them in, and
   what is said when one can't be used. Neither starts a container or a VM.
 - **`runtime_driver.cpp`**, **`runtime_checks.sh`** — the Python runtime the app
   downloads on first run (`Runtime.h`), against a local web server: a good

@@ -438,15 +438,38 @@ says which sandbox ran it, and why when a stronger one was not used.
 
 **Every run asks you first.** The panel opens on its **Runs** tab, where the
 run's card shows the program, what the model says it is for, which worker
-asked (if one did) and what the run may do, with **Allow once**, **Always for
-this chat** and **Deny**; a line in the chat says a run is waiting. Once it has
-run, the card shows how it ended and its output, and the chat's work shows one
-line for it. Always lets the
-chat's later runs go ahead without asking, in the same sandbox; **Ask again**
-on the Chat tab undoes it. A run that wants the network or one of your folders
-says so on its card, in bold, and asks every time, Always or not. A request
-nobody answers is dropped after 15 minutes; stopping the reply withdraws it.
-If the app is in the background, its Dock icon bounces.
+asked (if one did) and everything the run asks for, one line each: the
+sandbox, the network, who it runs as (you or root, and with which powers),
+your files, and its limits. What is risky is in bold with ⚠. The run then gets
+exactly that. Its buttons: **Allow once**, **Always for this chat**, **Allow
+all** and **Deny**; a line in the chat says a run is waiting. Once it has run,
+the card says what it **ran with** (and how it was allowed), how it ended and
+its output, and the chat's work shows one line for it.
+
+- **Always for this chat** lets later runs that ask for no more than this one
+  go ahead without asking: Always on a run with the network grants the
+  network, on one with `net_raw` grants that power, and so on.
+- **Allow all** (on a card, or on the Chat tab) lets every run go ahead,
+  whatever it asks for. Each still shows on the Runs tab with what it ran with.
+- Either way, two kinds of run always ask: one that wants a folder of yours,
+  and root in Docker (below).
+- **Ask again** on the Chat tab goes back to asking for every run.
+
+A request nobody answers is dropped after 15 minutes; stopping the reply
+withdraws it. If the app is in the background, its Dock icon bounces.
+
+**Root and powers.** A run is your user with no special powers unless it asks
+for more, and says why. It may ask for `root`, or for only the powers a tool
+needs while staying your user: `net_raw` (raw sockets: ping, nmap SYN scans,
+crafted packets), `net_admin` (the box's own network), `ptrace` (gdb attaching,
+strace) and `net_bind_service` (ports below 1024). Root gets root's usual
+powers in a container, never all of them. Only in an Apple container or
+Docker: Seatbelt runs on your Mac itself, so it refuses both. In an Apple
+container each run is a VM of its own, so root there is root of a throwaway VM.
+Docker can give powers only to root, so there a power means root with only
+that power, and the card warns that root in Docker is a weaker wall: every
+container shares Docker's one Linux VM, which Docker Desktop shares your
+`/Users` folder with. That is why root in Docker always asks.
 
 What a run can do:
 
@@ -458,7 +481,9 @@ What a run can do:
   `read_file`, which need no approval. **Show workspace** opens it in Finder;
 - nothing else of yours: your home folder, `~/.ssh`, `~/.codex`, the
   keychains and your documents can't be read, nor their names listed;
-- no network, unless you allowed it for that run;
+- no network, unless you allowed it for that run (then the internet and your
+  local network, including services on this Mac that listen on all its
+  addresses);
 - one folder of yours, read and write, if you allowed it for that run (never
   your whole home folder, nor anything above it).
 
@@ -697,7 +722,7 @@ folder the first time the app starts (nothing already there is overwritten).
 |---|---|
 | `settings.json` | The providers (with their API keys) and the rest of the Settings dialog. Readable by you only. |
 | `mcp_servers.json` | Your MCP servers. |
-| `history/<id>/` | One folder per saved session: `meta.json` (kind, title, dates, the model, effort and servers it last ran with), and for a chat `messages.json` (the conversation, in OpenAI chat format plus a few `_`-prefixed keys of the app's own that are never sent to a model; attached images are stored inside it) and `claude.json` (which Claude Code session holds it), or for a script run `output.log`. A chat that runs code also has `sandbox/` (its workspace), `approvals/` (runs waiting for your answer) and `sandbox_allow.json` (you chose Always for this chat). Deleting a folder deletes the session. |
+| `history/<id>/` | One folder per saved session: `meta.json` (kind, title, dates, the model, effort and servers it last ran with), and for a chat `messages.json` (the conversation, in OpenAI chat format plus a few `_`-prefixed keys of the app's own that are never sent to a model; attached images are stored inside it) and `claude.json` (which Claude Code session holds it), or for a script run `output.log`. A chat that runs code also has `sandbox/` (its workspace), `approvals/` (runs waiting for your answer) and `sandbox_allow.json` (you chose Always for this chat, with what it granted, or Allow all). Deleting a folder deletes the session. |
 | `model_traits.json` | What the app has learned about how a model marks its reasoning. |
 | `vm/` | Apple containers: their kernel, and `store/` (the images they have fetched, and the init image unpacked). Delete it to free the space; Set up fetches the kernel again. |
 | `runtime/` | The Python the app downloaded on first run (with the MCP client). Delete it and the setup window can fetch it again. |

@@ -86,6 +86,81 @@ ALIASES = {"py": "python", "python3": "python", "shell": "bash", "js": "javascri
 
 SEARCH_PATH = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
 
+# What a run may ask for beyond running as you with no powers, each shown to the
+# user first. Only in an Apple container or Docker: Seatbelt runs on the Mac itself.
+POWERS = {                              # name: (Linux capability, what it lets the code do)
+    "net_raw":          ("NET_RAW", "raw network access (ping, nmap SYN scans, crafted packets)"),
+    "net_admin":        ("NET_ADMIN", "change the box's own network (interfaces, routes, its firewall)"),
+    "ptrace":           ("SYS_PTRACE", "trace and debug other programs (gdb attaching, strace)"),
+    "net_bind_service": ("NET_BIND_SERVICE", "listen on ports below 1024"),
+}
+POWER_ALIASES = {"sys_ptrace": "ptrace", "raw": "net_raw", "bind": "net_bind_service"}
+# Root's powers in a container (the standard set Docker and OCI give root), plus any asked for.
+ROOT_CAPS = ["CHOWN", "DAC_OVERRIDE", "FSETID", "FOWNER", "MKNOD", "NET_RAW", "SETGID", "SETUID",
+             "SETFCAP", "SETPCAP", "NET_BIND_SERVICE", "SYS_CHROOT", "KILL", "AUDIT_WRITE"]
+
+
+def power_names(powers) -> tuple[list[str], list[str]]:
+    """The powers asked for, by their names here (sorted, once each), and any not known."""
+    known, unknown = set(), []
+    for p in powers or ():
+        name = str(p).strip().lower().removeprefix("cap_")
+        name = POWER_ALIASES.get(name, name)
+        if name in POWERS:
+            known.add(name)
+        elif name:
+            unknown.append(str(p))
+    return sorted(known), unknown
+
+
+def privileges_refused(use: str, root: bool, powers) -> str:
+    """Why a run with these privileges can't run in sandbox `use` ("" if it can)."""
+    if (root or powers) and use not in ("apple", "docker"):
+        return ("root and special powers need an Apple container or Docker: this run would use macOS "
+                "Seatbelt, which runs on your Mac itself")
+    return ""
+
+
+def run_as(use: str, root: bool, powers) -> tuple[bool, list[str]]:
+    """(as root?, the Linux capabilities) a run gets. Docker can give powers only to root (a
+    user other than root loses them when the program starts), so there powers mean root."""
+    caps = [POWERS[p][0] for p in powers or ()]
+    if root:
+        return True, ROOT_CAPS + [c for c in caps if c not in ROOT_CAPS]
+    if caps and use == "docker":
+        return True, caps
+    return False, caps
+
+
+def permissions(use: str, sandbox_name: str, *, network: bool, folder: str, root: bool, powers,
+                timeout: float, memory_mb: int = MAX_MEMORY_MB) -> list[dict]:
+    """What a run asks for, one line each, for the user to see before allowing it:
+    [{"label", "value", "warn"}]. Every line is there, risky or not."""
+    as_root, caps = run_as(use, root, powers)
+    lines = [{"label": "Sandbox", "value": sandbox_name, "warn": False}]
+    lines.append({"label": "Network", "warn": network,
+                  "value": "the internet and your local network (it could send data anywhere)" if network
+                  else "none"})
+    if root:
+        who = "root, with root's usual powers in a container" + \
+              (" and " + ", ".join(POWERS[p][1] for p in powers if POWERS[p][0] not in ROOT_CAPS)
+               if any(POWERS[p][0] not in ROOT_CAPS for p in powers) else "")
+    elif powers:
+        what = ", ".join(POWERS[p][1] for p in powers)
+        who = f"root, with only {what}" if as_root else f"you (not root), with {what}"
+    else:
+        who = "you (not root), with no special powers"
+    lines.append({"label": "Runs as", "value": who, "warn": bool(root or powers)})
+    if as_root and use == "docker":
+        lines.append({"label": "Note", "warn": True,
+                      "value": "root in Docker is a weaker wall: every container shares Docker's one Linux VM, "
+                               "and Docker Desktop shares your /Users folder with that VM"})
+    lines.append({"label": "Your files", "warn": bool(folder),
+                  "value": f"may read and change {folder}" if folder else "none: only this chat's workspace"})
+    lines.append({"label": "Limits", "warn": False,
+                  "value": f"stops after {int(timeout)} s, {memory_mb} MB of memory"})
+    return lines
+
 
 def available() -> bool:
     return sys.platform == "darwin" and os.access(SANDBOX_EXEC, os.X_OK)
@@ -406,13 +481,22 @@ def _reader(stream, sink: list[str], limit: int):
 
 def run(language: str, code: str, workspace: str, *, files: dict[str, str] | None = None, stdin: str = "",
         timeout: float = DEFAULT_TIMEOUT, network: bool = False, folder: str = "",
-        memory_mb: int = MAX_MEMORY_MB, backend: str = "seatbelt") -> RunResult:
-    """Run `code` in `language` inside a sandbox (see the top), in `workspace` (made if missing)."""
+        memory_mb: int = MAX_MEMORY_MB, backend: str = "seatbelt", root: bool = False,
+        powers=()) -> RunResult:
+    """Run `code` in `language` inside a sandbox (see the top), in `workspace` (made if missing).
+    `root` and `powers` (POWERS) only in an Apple container or Docker."""
     lang = language_name(language)
     use, why = choose(backend, lang)
     res = RunResult(sandbox=kind(backend, lang), note=why)
     if not use:
         res.error = why
+        return res
+    powers, unknown = power_names(powers)
+    if unknown:
+        res.error = f"unknown powers {', '.join(unknown)}: the ones there are: {', '.join(POWERS)}"
+        return res
+    if refused := privileges_refused(use, root, powers):
+        res.error = refused
         return res
     if use == "seatbelt" and not available():
         res.error = "no sandbox is available on this computer (it needs macOS's sandbox-exec)"
@@ -448,8 +532,10 @@ def run(language: str, code: str, workspace: str, *, files: dict[str, str] | Non
         writable.append(f)
     if use in ("docker", "apple"):
         run_in = _run_docker if use == "docker" else _run_apple
+        as_root, caps = run_as(use, root, powers)
         return run_in(res, lang, script, ws, writable, stdin=stdin, network=network, memory_mb=memory_mb,
-                      timeout=max(1.0, min(float(timeout or DEFAULT_TIMEOUT), MAX_TIMEOUT)))
+                      timeout=max(1.0, min(float(timeout or DEFAULT_TIMEOUT), MAX_TIMEOUT)),
+                      as_root=as_root, caps=caps)
     try:
         prof = profile(str(ws), read=[program_root(program)], write=writable, network=network)
     except ValueError as e:
@@ -558,7 +644,8 @@ def _in_guest(path: Path, ws: Path) -> str:
 
 
 def _run_docker(res: RunResult, lang: str, script: Path, ws: Path, writable: list[str], *, stdin: str,
-                network: bool, memory_mb: int, timeout: float) -> RunResult:
+                network: bool, memory_mb: int, timeout: float, as_root: bool = False,
+                caps: list[str] = ()) -> RunResult:
     image, program = DOCKER_IMAGES[lang]
     cli = docker_cli() or "docker"
     try:
@@ -579,8 +666,9 @@ def _run_docker(res: RunResult, lang: str, script: Path, ws: Path, writable: lis
     cmd = [cli, "run", "--name", name, "-i",
            "--network", "bridge" if network else "none",
            "--read-only", "--tmpfs", "/tmp:rw,size=256m",
-           "--user", f"{os.getuid()}:{os.getgid()}",
-           "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+           "--user", "0:0" if as_root else f"{os.getuid()}:{os.getgid()}",
+           "--cap-drop", "ALL", *[a for c in caps for a in ("--cap-add", c)],
+           "--security-opt", "no-new-privileges",
            "--pids-limit", str(MAX_PROCESSES), "--memory", f"{memory_mb}m", "--memory-swap", f"{memory_mb}m",
            "--cpus", "2", "--ulimit", f"fsize={MAX_FILE_MB << 20}",
            *mounts, "-w", GUEST_WS,
@@ -640,7 +728,8 @@ def _run_docker(res: RunResult, lang: str, script: Path, ws: Path, writable: lis
 
 
 def _run_apple(res: RunResult, lang: str, script: Path, ws: Path, writable: list[str], *, stdin: str,
-               network: bool, memory_mb: int, timeout: float) -> RunResult:
+               network: bool, memory_mb: int, timeout: float, as_root: bool = False,
+               caps: list[str] = ()) -> RunResult:
     image, program = DOCKER_IMAGES[lang]
     k = vm_kernel()
     status = Path(VM_DIR) / "runs" / f"{uuid.uuid4().hex}.json"
@@ -648,7 +737,9 @@ def _run_apple(res: RunResult, lang: str, script: Path, ws: Path, writable: list
     cmd = [VM_HELPER, "run", "--root", str(Path(VM_DIR) / "store"), "--kernel", str(Path(VM_DIR) / k["file"]),
            "--init", k["init_image"], "--image", f"docker.io/library/{image}",
            "--workdir", GUEST_WS, "--workspace", str(ws),
-           "--uid", str(os.getuid()), "--gid", str(os.getgid()), "--memory", str(memory_mb), "--cpus", "2",
+           "--uid", "0" if as_root else str(os.getuid()), "--gid", "0" if as_root else str(os.getgid()),
+           *[a for c in caps for a in ("--cap", c)],
+           "--memory", str(memory_mb), "--cpus", "2",
            "--timeout", f"{timeout:g}", "--status", str(status),
            "--env", f"HOME={GUEST_WS}", "--env", "TMPDIR=/tmp", "--env", "LANG=C.UTF-8", "--env", "PYTHONUNBUFFERED=1",
            "--env", "PYTHONDONTWRITEBYTECODE=1", "--env", "TERM=dumb"]
@@ -718,16 +809,22 @@ def _run_apple(res: RunResult, lang: str, script: Path, ws: Path, writable: list
     return res
 
 
-def describe(network: bool, folder: str) -> str:
+def describe(network: bool, folder: str, root: bool = False, powers=(), docker: bool = False) -> str:
     """What the run may do, in a few words."""
     parts = ["network allowed for this run" if network else "no network"]
+    powers, _ = power_names(powers)
+    if root:
+        parts.append("as root")
+    elif powers:
+        parts.append(("as root with only " if docker else "as you with ") + ", ".join(powers))
     parts.append(f"may change {folder}" if folder else "writes only to its workspace")
     return ", ".join(parts)
 
 
-def report(res: RunResult, *, network: bool = False, folder: str = "", note: str = "") -> str:
+def report(res: RunResult, *, network: bool = False, folder: str = "", note: str = "", root: bool = False,
+           powers=()) -> str:
     """The run, as text for the model (and the chat)."""
-    head = f"sandbox: {res.sandbox} ({describe(network, folder)})"
+    head = f"sandbox: {res.sandbox} ({describe(network, folder, root, powers, res.sandbox.startswith('Docker'))})"
     if note:
         head += f" · {note}"
     if res.note:

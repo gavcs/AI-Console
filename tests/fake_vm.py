@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""A stand-in for the aiconsole-vm helper (vm/), for tests.
+
+Point the code runner at it with AI_CONSOLE_VM_HELPER=/path/to/fake_vm.py. It
+appends each command line to $FAKE_VM_DIR/calls.jsonl.
+
+  check            "ok" ($FAKE_VM_UNSUPPORTED: "needs macOS 26 or later", exit 1)
+  fetch-kernel     writes 2 MB to --out after "downloading" ($FAKE_VM_404: fails as a
+                   release without the file would)
+  run ... -- CMD   runs CMD on this machine instead of in a VM, in --workdir, with
+                   the --env variables; stops it at --timeout; writes --status.
+                   $FAKE_VM_OOM: "killed for memory" (exit 137).
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+
+STATE = os.environ.get("FAKE_VM_DIR", "/tmp/fake-vm")
+os.makedirs(STATE, exist_ok=True)
+args = sys.argv[1:]
+with open(os.path.join(STATE, "calls.jsonl"), "a", encoding="utf-8") as f:
+    f.write(json.dumps(args) + "\n")
+
+
+def opt(name, default=""):
+    return args[args.index(name) + 1] if name in args else default
+
+
+if args[:1] == ["check"]:
+    if os.environ.get("FAKE_VM_UNSUPPORTED"):
+        print("needs macOS 26 or later")
+        sys.exit(1)
+    print("ok")
+    sys.exit(0)
+
+if args[:1] == ["fetch-kernel"]:
+    for n in (1, 2):
+        sys.stderr.write(f"aiconsole-vm: downloaded {n} of 2 MB\n")
+        sys.stderr.flush()
+        time.sleep(0.2)
+    if os.environ.get("FAKE_VM_404"):
+        sys.stderr.write("aiconsole-vm: could not get the kernel: the server answered 404\n")
+        sys.exit(125)
+    os.makedirs(os.path.dirname(opt("--out")), exist_ok=True)
+    with open(opt("--out"), "wb") as f:
+        f.write(b"\0" * 2_000_000)
+    print("ok 2000000")
+    sys.exit(0)
+
+if args[:1] == ["run"]:
+    cmd = args[args.index("--") + 1:]
+    env = {"PATH": os.environ.get("PATH", "")}
+    for i, a in enumerate(args):
+        if a == "--env":
+            k, _, v = args[i + 1].partition("=")
+            env[k] = v
+    status = opt("--status")
+    store = opt("--root")
+    image = opt("--image")
+    seen = os.path.join(STATE, "images.json")
+    images = json.load(open(seen)) if os.path.exists(seen) else []
+    if image not in images:
+        sys.stderr.write(f"aiconsole-vm: fetching {image} (first run)\n")
+        json.dump(images + [image], open(seen, "w"))
+    sys.stderr.write("aiconsole-vm: starting\n")
+    sys.stderr.flush()
+    done = {"boot_seconds": 0.01, "timed_out": False}
+    if os.environ.get("FAKE_VM_OOM"):
+        done["exit_code"] = 137
+    else:
+        if cmd and cmd[0] == "python3":
+            cmd[0] = sys.executable
+        proc = subprocess.Popen(cmd, cwd=opt("--workdir"), env=env)
+        try:
+            done["exit_code"] = proc.wait(timeout=float(opt("--timeout", "60")))
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            done["exit_code"], done["timed_out"] = 137, True
+    done["seconds"] = 0.05
+    if status:
+        json.dump(done, open(status, "w"))
+    del store
+    sys.exit(done["exit_code"])
+
+sys.stderr.write(f"fake aiconsole-vm: unknown command {args}\n")
+sys.exit(2)

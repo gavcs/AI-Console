@@ -121,6 +121,20 @@ $(BIN_DIR)/make_icon: packaging/make_icon.cpp $(FLAGS_STAMP) | $(BIN_DIR)
 
 -include $(BIN_DIR)/make_icon.d
 
+# Apple containers' helper (vm/, Swift: Apple silicon, the macOS 26 SDK; the
+# Command Line Tools are enough). Signed with the virtualization entitlement it
+# needs to start a VM. Optional: without it the code runner uses Docker or Seatbelt.
+VM_HELPER := $(BIN_DIR)/aiconsole-vm
+
+vm: $(VM_HELPER)
+
+$(VM_HELPER): vm/Package.swift vm/Sources/aiconsole-vm/main.swift vm/aiconsole-vm.entitlements
+	@mkdir -p $(BIN_DIR)
+	cd vm && swift build -c release --arch arm64
+	cp "$$(cd vm && swift build -c release --arch arm64 --show-bin-path)/aiconsole-vm" $@
+	strip -x $@
+	codesign --force --sign - --entitlements vm/aiconsole-vm.entitlements $@
+
 app:
 	bash packaging/make_app.sh app
 
@@ -128,7 +142,7 @@ dmg:
 	bash packaging/make_app.sh dmg
 
 clean:
-	rm -rf $(OBJ_DIR) $(MOC_DIR) $(BIN_DIR) dist
+	rm -rf $(OBJ_DIR) $(MOC_DIR) $(BIN_DIR) dist vm/.build
 
 # Header dependencies recorded by DEPFLAGS (absent on the first build).
 -include $(OBJS:.o=.d) $(MOC_OBJS:.o=.d)
@@ -139,4 +153,4 @@ $(OBJS) $(MOC_OBJS): Makefile $(FLAGS_STAMP)
 # Keep generated moc sources so they aren't regenerated on every build.
 .SECONDARY: $(MOC_GEN)
 
-.PHONY: all run clean test app dmg
+.PHONY: all run clean test app dmg vm

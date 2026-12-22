@@ -335,6 +335,27 @@ fi
 # ---- checks ----------------------------------------------------------------------
 check_parts "$C" "the app"
 
+# ---- Apple containers' helper (optional) -------------------------------------------
+# vm/: Apple silicon and macOS 26 or later only, so it is added after the checks
+# above (which hold every other part to every architecture and MACOS_MIN); the
+# app uses it only where it can run. Without it, code runs in Docker or Seatbelt.
+# BUILD_VM_HELPER=0 leaves it out.
+VM_HELPER=""
+SDK_MAJOR="$(xcrun --show-sdk-version 2>/dev/null | cut -d. -f1)"
+if [ "${BUILD_VM_HELPER:-1}" = 1 ] && [[ " $ARCHS " == *" arm64 "* ]] && [ "${SDK_MAJOR:-0}" -ge 26 ] &&
+   command -v swift >/dev/null; then
+    step "building the Apple containers helper (vm/)"
+    if make -C "$ROOT" BIN_DIR="$BUILD/bin" "$BUILD/bin/aiconsole-vm" >"$BUILD/vm-build.log" 2>&1; then
+        cp "$BUILD/bin/aiconsole-vm" "$C/MacOS/aiconsole-vm"
+        VM_HELPER="$C/MacOS/aiconsole-vm"
+        echo "   $(du -h "$VM_HELPER" | cut -f1)"
+    else
+        echo "   could not build it (see $BUILD/vm-build.log): the app runs code in Docker or Seatbelt"
+    fi
+else
+    echo "   (no Apple containers helper: it needs arm64 in ARCHS, the macOS 26 SDK and Swift)"
+fi
+
 # ---- signing -------------------------------------------------------------------
 # Inside out: every library and executable, then the frameworks, then the app.
 # (The runtime, if inside, was signed when it was built.)
@@ -347,6 +368,10 @@ done < <(find "$C/Resources" "$C/PlugIns" "$C/Frameworks" -path "$C/Resources/ru
 for fw in "$C"/Frameworks/*.framework; do
     [ -e "$fw" ] && "${SIGN[@]}" "$fw" >/dev/null 2>&1
 done
+if [ -n "$VM_HELPER" ]; then           # with the one entitlement it needs, to start a VM
+    "${SIGN[@]}" --entitlements "$ROOT/vm/aiconsole-vm.entitlements" "$VM_HELPER" >/dev/null 2>&1 ||
+        die "could not sign the Apple containers helper"
+fi
 "${SIGN[@]}" "${ENT[@]}" "$APP" 2>/dev/null
 codesign --verify --deep --strict "$APP" || die "signature check failed"
 

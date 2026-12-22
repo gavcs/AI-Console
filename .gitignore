@@ -21,3 +21,6 @@ ghidrassist_*.db
 
 # macOS
 .DS_Store
+
+# Swift (the Apple containers helper)
+/vm/.build/

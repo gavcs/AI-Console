@@ -1,9 +1,19 @@
 #!/usr/bin/env python3
 """Run a model's code in a sandbox, with limits. Used by mcp_sandbox.py.
 
-Two sandboxes, chosen per run (`backend`): "auto" uses Docker when Docker is
-already running (it is never started from here) and the language has an
-image, and Seatbelt otherwise; "docker" or "seatbelt" use only that one.
+Three sandboxes, chosen per run (`backend`): "auto" uses an Apple container
+when this Mac can (macOS 26 or later, Apple silicon, and its kernel has been
+downloaded), else Docker when Docker is already running (it is never started
+from here), else Seatbelt; "apple", "docker" or "seatbelt" use only that one.
+
+Apple container: a lightweight Linux virtual machine of its own for each run
+(Apple's Containerization, through the aiconsole-vm helper: vm/), booting the
+kernel in vm_kernel.json, with the same image per language as Docker. In it
+the program runs as your user id with no capabilities, no new privileges, a
+read-only system, a 256 MB /tmp, 64 processes, files of at most 200 MB, the
+VM's memory and CPUs as its limits, and only the workspace (and an allowed
+folder) shared in. No network unless the run is allowed it. Nothing of this
+Mac is in the VM: not even its kernel.
 
 Docker: a container of a small official image for the language (pulled the
 first time), with no network, a read-only system, your user id (not root), no
@@ -36,6 +46,7 @@ import signal
 import subprocess
 import sys
 import contextlib
+import json
 import threading
 import time
 import uuid
@@ -89,6 +100,37 @@ DOCKER_IMAGES = {                       # language: (image, its program)
     "bash":       ("debian:stable-slim", "bash"),
     "sh":         ("debian:stable-slim", "sh"),
 }
+VM_HELPER = os.environ.get("AI_CONSOLE_VM_HELPER", "")   # aiconsole-vm (set by mcp_sandbox.py)
+VM_DIR = os.environ.get("AI_CONSOLE_VM_DIR", "")         # its kernel and image store
+_apple_seen: tuple[float, str] = (0.0, "")
+
+
+def vm_kernel() -> dict:
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "vm_kernel.json"), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def apple_state() -> str:
+    """"ready", "not set up" (the kernel is not downloaded yet), "unsupported" (not macOS 26+ on
+    Apple silicon) or "missing" (no helper). The helper is asked once a minute at most."""
+    global _apple_seen
+    if not VM_HELPER or not os.access(VM_HELPER, os.X_OK):
+        return "missing"
+    if not (time.monotonic() - _apple_seen[0] < 60 and _apple_seen[1]):
+        try:
+            ok = subprocess.run([VM_HELPER, "check"], capture_output=True, text=True, timeout=10).stdout.strip() == "ok"
+        except (OSError, subprocess.SubprocessError):
+            ok = False
+        _apple_seen = (time.monotonic(), "ok" if ok else "unsupported")
+    if _apple_seen[1] != "ok":
+        return "unsupported"
+    kernel = vm_kernel().get("file", "")
+    return "ready" if VM_DIR and kernel and os.path.isfile(os.path.join(VM_DIR, kernel)) else "not set up"
+
+
 DOCKER_PATHS = ["/usr/local/bin", "/opt/homebrew/bin", "/Applications/Docker.app/Contents/Resources/bin"]
 _docker_seen: tuple[float, str] = (0.0, "")
 
@@ -119,10 +161,22 @@ def docker_state() -> str:
 
 
 def choose(backend: str, language: str) -> tuple[str, str]:
-    """Which sandbox runs `language`: ("docker" | "seatbelt", why), or ("", why it can't run)."""
+    """Which sandbox runs `language`: ("apple" | "docker" | "seatbelt", why), or ("", why it can't run)."""
     lang = language_name(language)
     if backend == "seatbelt":
         return "seatbelt", ""
+    if backend == "apple":
+        state = apple_state()
+        if state != "ready":
+            return "", {"not set up": "Apple containers are not set up yet: Set up, in the chat's Run code section",
+                        "unsupported": "Apple containers need macOS 26 or later on Apple silicon",
+                        "missing": "this copy of the app has no Apple container helper"}[state]
+        if lang not in DOCKER_IMAGES:
+            return "", f"Apple containers can't run {language!r} here: they have {', '.join(DOCKER_IMAGES)}"
+        return "apple", ""
+    apple = apple_state() if backend == "auto" else ""
+    if apple == "ready" and lang in DOCKER_IMAGES:
+        return "apple", ""
     state = docker_state()
     if backend == "docker":
         if state != "running":
@@ -132,16 +186,22 @@ def choose(backend: str, language: str) -> tuple[str, str]:
             return "", f"Docker can't run {language!r} here: it has {', '.join(DOCKER_IMAGES)}"
         return "docker", ""
     if state == "running" and lang in DOCKER_IMAGES:
-        return "docker", ""
-    why = "Docker is not running" if state == "stopped" else ""
-    if state == "running":
-        why = f"Docker has no image for {lang}"
-    return "seatbelt", why
+        return "docker", "Apple containers are not set up" if apple == "not set up" else ""
+    if lang not in DOCKER_IMAGES and (apple == "ready" or state == "running"):
+        return "seatbelt", f"the containers have no image for {lang}"
+    why = []
+    if apple == "not set up":
+        why.append("Apple containers are not set up")
+    if state == "stopped":
+        why.append("Docker is not running")
+    return "seatbelt", "; ".join(why)
 
 
 def kind(backend: str = "seatbelt", language: str = "python") -> str:
     """The sandbox a run would use, by name: "Docker · python:3.13-slim", "macOS Seatbelt"."""
     use, _ = choose(backend, language)
+    if use == "apple":
+        return f"Apple container · {DOCKER_IMAGES[language_name(language)][0]}"
     if use == "docker":
         return f"Docker · {DOCKER_IMAGES[language_name(language)][0]}"
     if use == "seatbelt":
@@ -385,9 +445,10 @@ def run(language: str, code: str, workspace: str, *, files: dict[str, str] | Non
             res.error = f"{folder} is too wide to hand to the sandbox: choose a folder inside it"
             return res
         writable.append(f)
-    if use == "docker":
-        return _run_docker(res, lang, script, ws, writable, stdin=stdin, network=network, memory_mb=memory_mb,
-                           timeout=max(1.0, min(float(timeout or DEFAULT_TIMEOUT), MAX_TIMEOUT)))
+    if use in ("docker", "apple"):
+        run_in = _run_docker if use == "docker" else _run_apple
+        return run_in(res, lang, script, ws, writable, stdin=stdin, network=network, memory_mb=memory_mb,
+                      timeout=max(1.0, min(float(timeout or DEFAULT_TIMEOUT), MAX_TIMEOUT)))
     try:
         prof = profile(str(ws), read=[program_root(program)], write=writable, network=network)
     except ValueError as e:
@@ -559,6 +620,84 @@ def _run_docker(res: RunResult, lang: str, script: Path, ws: Path, writable: lis
         return res
     res.stdout = "".join(out)
     res.stderr = "".join(err)
+    for name_, (size, mtime) in sorted(_snapshot(ws).items()):
+        if name_ != script.name and before.get(name_) != (size, mtime):
+            res.changed.append((name_, size))
+    return res
+
+
+def _run_apple(res: RunResult, lang: str, script: Path, ws: Path, writable: list[str], *, stdin: str,
+               network: bool, memory_mb: int, timeout: float) -> RunResult:
+    image, program = DOCKER_IMAGES[lang]
+    k = vm_kernel()
+    status = Path(VM_DIR) / "runs" / f"{uuid.uuid4().hex}.json"
+    status.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [VM_HELPER, "run", "--root", str(Path(VM_DIR) / "store"), "--kernel", str(Path(VM_DIR) / k["file"]),
+           "--init", k["init_image"], "--image", f"docker.io/library/{image}", "--workdir", str(ws),
+           "--uid", str(os.getuid()), "--gid", str(os.getgid()), "--memory", str(memory_mb), "--cpus", "2",
+           "--timeout", f"{timeout:g}", "--status", str(status),
+           "--env", f"HOME={ws}", "--env", "TMPDIR=/tmp", "--env", "LANG=C.UTF-8", "--env", "PYTHONUNBUFFERED=1",
+           "--env", "PYTHONDONTWRITEBYTECODE=1", "--env", "TERM=dumb"]
+    for f in writable:
+        cmd += ["--share", f]                          # at its own path, so the code names it as the user does
+    if network:
+        cmd += ["--network"]
+    cmd += ["--", program, str(script)]
+    before = _snapshot(ws)
+    start = time.monotonic()
+    try:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError as e:
+        res.error = f"could not start the Apple container helper: {e}"
+        return res
+    out: list[str] = []
+    err: list[str] = []
+    readers = [threading.Thread(target=_reader, args=(proc.stdout, out, MAX_OUTPUT), daemon=True),
+               threading.Thread(target=_reader, args=(proc.stderr, err, MAX_OUTPUT), daemon=True)]
+    for t in readers:
+        t.start()
+    try:
+        if stdin:
+            proc.stdin.write(stdin.encode("utf-8"))
+        proc.stdin.close()
+    except OSError:
+        pass
+    try:
+        # The helper stops the program at `timeout` itself; this is for an image's first download.
+        proc.wait(timeout=timeout + 900)
+    except subprocess.TimeoutExpired:
+        proc.kill()                                    # the VM lives in the helper's process: it goes too
+        proc.wait()
+        res.stopped = f"time limit ({timeout:g} s)"
+    for t in readers:
+        t.join(timeout=2)
+    res.seconds = time.monotonic() - start
+    res.exit_code = proc.returncode
+    try:
+        done = json.loads(status.read_text())
+        status.unlink()
+    except (OSError, ValueError):
+        done = {}
+    # The helper's own lines on stderr are not the program's.
+    lines = "".join(err).splitlines(keepends=True)
+    mine = [ln for ln in lines if ln.startswith("aiconsole-vm:")]
+    if any("fetching" in ln for ln in mine):
+        res.note = (res.note + "; " if res.note else "") + f"fetched {image} first"
+    if done.get("error"):
+        res.error = "the Apple container could not run it: " + str(done["error"])[:300]
+        return res
+    if proc.returncode == 125 and not done:
+        res.error = "the Apple container helper failed: " + (mine[-1].strip() if mine else "no reason given")[:300]
+        return res
+    if done.get("timed_out") and not res.stopped:
+        res.stopped = f"time limit ({timeout:g} s)"
+    elif done.get("exit_code") == 137 and not res.stopped:
+        res.stopped = f"memory limit ({memory_mb} MB)"   # (the VM's OOM killer)
+    if "exit_code" in done:
+        res.exit_code = int(done["exit_code"])
+        res.seconds = float(done.get("seconds", res.seconds))
+    res.stdout = "".join(out)
+    res.stderr = "".join(ln for ln in lines if not ln.startswith("aiconsole-vm:"))
     for name_, (size, mtime) in sorted(_snapshot(ws).items()):
         if name_ != script.name and before.get(name_) != (size, mtime):
             res.changed.append((name_, size))

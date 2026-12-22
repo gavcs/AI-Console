@@ -46,6 +46,8 @@
 #include <QClipboard>
 #include <QMimeData>
 #include <QTextCursor>
+#include <QOperatingSystemVersion>
+#include <QSysInfo>
 #include <QPushButton>
 #include <QRadioButton>
 #include <QCheckBox>
@@ -551,6 +553,40 @@ static void checkCodeRunner() {
                   !start->isHidden(),
               "with Docker only and Docker not running, it says runs are refused");
         settings::current().sandbox = saved;
+
+        // Apple containers (a stand-in helper): Set up downloads their kernel, and then runs use them.
+        const bool canVm = QOperatingSystemVersion::current() >= QOperatingSystemVersion(QOperatingSystemVersion::MacOS, 26) &&
+                           QSysInfo::currentCpuArchitecture() == QLatin1String("arm64");
+        if (!canVm) {
+            fprintf(stderr, "  (Apple containers: not checked, this Mac can't run them)\n");
+        } else {
+            QFile::remove(commands::vmDir() + '/' + commands::vmKernel()["file"].toString());
+            auto *setUp = chat.findChild<QPushButton *>("setUpVm");
+            auto *note = chat.findChild<QLabel *>("subtle");
+            Q_UNUSED(note);
+            check(waitFor([&] { return !setUp->isHidden(); }, 3000) && setUp->text().contains("29 MB, once"),
+                  "where this Mac can run Apple containers, Set up is offered, with its size");
+            qputenv("FAKE_VM_404", "1");
+            setUp->click();
+            auto *kata = chat.findChild<QPushButton *>("vmFromKata");
+            check(waitFor([&] { return !kata->isHidden(); }, 5000) && kata->text().contains("645 MB download"),
+                  "if the release has no kernel, it offers Kata's archive instead, saying how big it is");
+            qunsetenv("FAKE_VM_404");
+            setUp->click();
+            check(waitFor([&] { return line->text().contains("Apple container"); }, 5000) &&
+                      QFileInfo(commands::vmDir() + '/' + commands::vmKernel()["file"].toString()).isFile(),
+                  "Set up downloads the kernel; then runs use Apple containers, and it says so");
+            shot(chat, "coderunner-apple");
+            QJsonArray a = readJson(commands::writeSessionConfig(c, messages))["mcp_servers"].toArray();
+            QStringList args;
+            for (const QJsonValue &s : a)
+                if (s["name"] == "sandbox")
+                    args = QVariant(s["args"].toArray().toVariantList()).toStringList();
+            check(args.value(args.indexOf("--vm-helper") + 1) == commands::vmHelper() &&
+                      args.value(args.indexOf("--vm-dir") + 1) == commands::vmDir(),
+                  "the code runner is told where the helper and its kernel are");
+            QFile::remove(commands::vmDir() + '/' + commands::vmKernel()["file"].toString());
+        }
     }
     auto *log = chat.findChild<QPlainTextEdit *>("log");
     check(log && inside(log, "sidePanel") && !inside(log, "transcriptColumn"),

@@ -641,6 +641,26 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent) {
         m_startDocker->setText("Starting Docker…");
         m_startDocker->setEnabled(false);
     });
+    m_vmNote = new QLabel;
+    m_vmNote->setObjectName("subtle");
+    m_vmNote->setWordWrap(true);
+    m_vmNote->hide();
+    chatCol->addWidget(m_vmNote);
+    m_setUpVm = new QPushButton("Set up Apple containers");
+    m_setUpVm->setObjectName("setUpVm");
+    m_setUpVm->setFlat(true);
+    connect(m_setUpVm, &QPushButton::clicked, this, [this] { setUpVm(false); });
+    m_vmFromKata = new QPushButton("Get it from Kata Containers instead");
+    m_vmFromKata->setObjectName("vmFromKata");
+    m_vmFromKata->setFlat(true);
+    m_vmFromKata->hide();
+    connect(m_vmFromKata, &QPushButton::clicked, this, [this] { setUpVm(true); });
+    auto *vmButtons = new QHBoxLayout;
+    vmButtons->setContentsMargins(0, 0, 0, 0);
+    vmButtons->addWidget(m_setUpVm);
+    vmButtons->addWidget(m_vmFromKata);
+    vmButtons->addStretch(1);
+    chatCol->addLayout(vmButtons);
     auto *runCodeButtons = new QHBoxLayout;
     runCodeButtons->setContentsMargins(0, 0, 0, 0);
     runCodeButtons->addWidget(m_startDocker);
@@ -2263,13 +2283,39 @@ void ChatPage::drawRunCode() {
     m_openWorkspace->setVisible(on && QFileInfo(p.workspace).isDir());
     // Which sandbox the runs use (Settings → Programs and folders), and whether Docker is up.
     const QString pref = settings::current().sandbox;
-    if (on && pref != QLatin1String("seatbelt"))
+    const QString vm = commands::vmState();
+    const bool vmFirst = vm == QLatin1String("ready") && (pref == QLatin1String("auto") || pref == QLatin1String("apple"));
+    if (on && !vmFirst && pref != QLatin1String("seatbelt") && pref != QLatin1String("apple"))
         probeDocker();
     const QString sub = style::subtleColor();
     QString line;
     bool offerStart = false;
+    const bool settingUp = m_vmSetup && m_vmSetup->state() != QProcess::NotRunning;
+    const bool offerVm = on && vm == QLatin1String("not set up") &&
+                         (pref == QLatin1String("auto") || pref == QLatin1String("apple"));
+    m_setUpVm->setVisible(offerVm && !settingUp);
+    if (offerVm) {
+        const double mb = commands::vmKernel().value("size").toDouble() / 1048576.0;
+        m_setUpVm->setText(QStringLiteral("Set up Apple containers (%1 MB, once)").arg(qRound(mb)));
+        m_setUpVm->setToolTip("Downloads the Linux kernel that Apple containers boot (once, checked against its "
+                              "checksum). Each language's image is fetched the first time it is used, about "
+                              "30-50 MB each.");
+    }
+    if (!offerVm && !settingUp) {
+        m_vmFromKata->hide();
+        if (!m_vmNote->text().startsWith(QLatin1String("✕")))
+            m_vmNote->hide();
+    }
     if (!on) {
         line.clear();
+    } else if (vmFirst) {
+        line = QStringLiteral("Sandbox: <b>Apple container</b> <span style='color:%1'>(a small Linux VM of its "
+                              "own for each run; zsh in Seatbelt)</span>").arg(sub);
+    } else if (pref == QLatin1String("apple")) {
+        line = vm.isEmpty() ? QStringLiteral("Sandbox: <b>Apple containers only</b>, but this Mac can't run them "
+                                             "(they need macOS 26 or later on Apple silicon): runs are refused.")
+                            : QStringLiteral("Sandbox: <b>Apple containers only</b>, not set up yet: runs are "
+                                             "refused until they are.");
     } else if (pref == QLatin1String("seatbelt")) {
         line = QStringLiteral("Sandbox: <b>macOS Seatbelt</b> <span style='color:%1'>(chosen in Settings)</span>").arg(sub);
     } else if (m_dockerState.isEmpty()) {
@@ -2970,4 +3016,56 @@ void ChatPage::probeDocker(bool now) {
         });
     }
     m_dockerProbe->start(cli, {QStringLiteral("info"), QStringLiteral("--format"), QStringLiteral("{{.ServerVersion}}")});
+}
+
+// Apple containers' kernel: from the app's release (a single checked file), or,
+// if that release has none, out of Kata Containers' archive (much bigger; only
+// the kernel is kept). The helper downloads, checks and writes it.
+void ChatPage::setUpVm(bool fromKata) {
+    const QJsonObject k = commands::vmKernel();
+    const QString helper = commands::vmHelper();
+    if (helper.isEmpty() || k.isEmpty() || (m_vmSetup && m_vmSetup->state() != QProcess::NotRunning))
+        return;
+    QStringList args{QStringLiteral("fetch-kernel"), QStringLiteral("--out"), commands::vmDir() + '/' + k["file"].toString()};
+    if (fromKata)
+        args << "--url" << k["kata_url"].toString() << "--digest" << k["kata_digest"].toString()
+             << "--member" << k["kata_member"].toString();
+    else
+        args << "--url" << k["release_url"].toString() << "--digest" << "sha256:" + k["sha256"].toString();
+    if (!m_vmSetup) {
+        m_vmSetup = new QProcess(this);
+        connect(m_vmSetup, &QProcess::readyReadStandardError, this, [this] {
+            // "aiconsole-vm: downloaded 12 of 29 MB"
+            const QStringList lines = QString::fromUtf8(m_vmSetup->readAllStandardError()).split('\n', Qt::SkipEmptyParts);
+            for (const QString &l : lines) {
+                const QString said = l.section(QStringLiteral("aiconsole-vm: "), 1).trimmed();
+                if (said.startsWith(QLatin1String("downloaded")))
+                    m_vmNote->setText(QStringLiteral("Setting up Apple containers: %1…").arg(said));
+                else if (!said.isEmpty())
+                    m_vmNote->setProperty("lastError", said);
+            }
+        });
+        connect(m_vmSetup, &QProcess::finished, this, [this](int code, QProcess::ExitStatus st) {
+            const bool ok = st == QProcess::NormalExit && code == 0;
+            const QString why = m_vmSetup->property("fromKata").toBool() ? QString() : m_vmNote->property("lastError").toString();
+            m_vmNote->setText(ok ? QStringLiteral("✓ Apple containers are set up: new runs use them.")
+                                 : QStringLiteral("✕ Could not set up Apple containers: %1")
+                                       .arg(m_vmNote->property("lastError").toString().left(300)));
+            // The release may not have the kernel yet: Kata's archive has it too (much bigger).
+            const bool missing = !ok && (why.contains(QLatin1String("404")) || why.contains(QLatin1String("server")));
+            const double mb = commands::vmKernel().value("kata_size").toDouble() / 1048576.0;
+            m_vmFromKata->setText(QStringLiteral("Get it from Kata Containers instead (%1 MB download, keeps %2 MB)")
+                                      .arg(qRound(mb)).arg(qRound(commands::vmKernel().value("size").toDouble() / 1048576.0)));
+            m_vmFromKata->setVisible(missing);
+            m_vmNote->show();
+            drawRunCode();
+        });
+    }
+    m_vmSetup->setProperty("fromKata", fromKata);
+    m_vmNote->setProperty("lastError", QString());
+    m_vmNote->setText(QStringLiteral("Setting up Apple containers…"));
+    m_vmNote->show();
+    m_vmFromKata->hide();
+    m_setUpVm->hide();
+    m_vmSetup->start(helper, args);
 }

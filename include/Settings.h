@@ -67,8 +67,9 @@ struct AppSettings {
     QString     theme;          // a style::themes() id (Style.h); unknown = the first theme
     QString     appearance;     // "system" (follow macOS), "light" or "dark"
     int         recentHours = 24;   // the folded sidebar lists the chats used in this many hours (0 = none)
-    QString     sandbox = QStringLiteral("auto");   // the code runner's: "auto" (Docker when running, else
-                                                    // Seatbelt), "docker" or "seatbelt"
+    QString     sandbox = QStringLiteral("auto");   // the code runner's: "auto" (an Apple container if this
+                                                    // Mac can, else Docker if running, else Seatbelt),
+                                                    // "apple", "docker" or "seatbelt"
     bool        setupDone = false;   // the first-run setup window was finished (or skipped)
 };
 
@@ -228,7 +229,7 @@ inline AppSettings load() {
     text("appearance", &s.appearance);
     if (o.contains("recentHours"))
         s.recentHours = qBound(0, o["recentHours"].toInt(24), 24 * 30);
-    if (const QString sb = o["sandbox"].toString(); sb == "docker" || sb == "seatbelt" || sb == "auto")
+    if (const QString sb = o["sandbox"].toString(); sb == "apple" || sb == "docker" || sb == "seatbelt" || sb == "auto")
         s.sandbox = sb;
     if (o.contains("providers")) {
         s.providers.clear();

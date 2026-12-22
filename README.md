@@ -401,7 +401,24 @@ Tick **Run code in a sandbox** (in the start page's MCP servers box, or under
 Python (the app's own, with its packages), bash, sh, zsh, JavaScript (if
 Node is installed), Ruby and Perl. Its workers get it too. Nothing has to be
 installed: the sandbox is macOS's own, **Seatbelt** (`sandbox-exec`, what the
-App Store sandbox is built on), unless Docker is running.
+App Store sandbox is built on), unless Apple containers are set up or Docker
+is running.
+
+**Apple containers.** On macOS 26 or later on Apple silicon, each run can get a
+small Linux virtual machine of its own (Apple's
+[Containerization](https://github.com/apple/containerization), through the
+app's `aiconsole-vm` helper: nothing to install). Set them up once from a
+chat's **Run code** section: **Set up Apple containers** downloads the Linux
+kernel they boot (29 MB, checked against its checksum). Each language's image
+(the same as Docker's, below) and the small init image are fetched the first
+time they are needed; all of it takes about 300 MB on disk. A run then starts
+in under a second, as your user id, with no capabilities, no new privileges, a
+read-only system, a 256 MB `/tmp`, the VM's memory and CPUs as its limits, 64
+processes, files of at most 200 MB, and only the chat's workspace (and a folder
+you allow for a run) shared in. Nothing of this Mac is in the VM, not even its
+kernel. A run allowed the network gets it through macOS's own NAT for virtual
+machines. On Automatic, Apple containers come first, then Docker if it is
+running, then Seatbelt.
 
 **Docker.** If you have Docker Desktop and it is running, runs use it instead:
 each program runs in a container of a small official image for its language
@@ -414,9 +431,9 @@ own path). It runs in Docker's Linux VM, apart from this Mac's system. The app
 never starts Docker: when it is installed but not running, runs use Seatbelt
 and the chat's **Run code** section offers **Start Docker**. **Settings →
 Programs and folders → Code runner sandbox** chooses Automatic (the default),
-Docker only (runs are refused while Docker is not running) or macOS Seatbelt
-only. zsh always runs in Seatbelt. Each run's result says which sandbox ran it,
-and why when Docker was not used.
+Apple containers only, Docker only (runs are refused while that one can't run
+them) or macOS Seatbelt only. zsh always runs in Seatbelt. Each run's result
+says which sandbox ran it, and why when a stronger one was not used.
 
 **Every run asks you first.** The panel opens on its **Runs** tab, where the
 run's card shows the program, what the model says it is for, which worker
@@ -456,9 +473,6 @@ limit (60 s unless the model asks for more, at most 10 minutes), 2 GB of
 memory for all its processes together, files of at most 200 MB, and 64
 processes. When a run ends, everything it started is stopped, even a process
 that detached itself. Each result starts with the sandbox it ran in.
-
-Apple's own containers, on macOS 26 and later, are planned as a third
-sandbox.
 
 ## Appearance
 
@@ -684,6 +698,7 @@ folder the first time the app starts (nothing already there is overwritten).
 | `mcp_servers.json` | Your MCP servers. |
 | `history/<id>/` | One folder per saved session: `meta.json` (kind, title, dates, the model, effort and servers it last ran with), and for a chat `messages.json` (the conversation, in OpenAI chat format plus a few `_`-prefixed keys of the app's own that are never sent to a model; attached images are stored inside it) and `claude.json` (which Claude Code session holds it), or for a script run `output.log`. A chat that runs code also has `sandbox/` (its workspace), `approvals/` (runs waiting for your answer) and `sandbox_allow.json` (you chose Always for this chat). Deleting a folder deletes the session. |
 | `model_traits.json` | What the app has learned about how a model marks its reasoning. |
+| `vm/` | Apple containers: their kernel, and `store/` (the images they have fetched, and the init image unpacked). Delete it to free the space; Set up fetches the kernel again. |
 | `runtime/` | The Python the app downloaded on first run (with the MCP client). Delete it and the setup window can fetch it again. |
 | `session.json`, `script_session.json`, `delegate.json`, `claude_mcp.json`, `claude_workspace/` | Working files for the session in progress (`delegate.json` holds the workers' addresses and keys). |
 
@@ -699,7 +714,8 @@ folder the first time the app starts (nothing already there is overwritten).
 - The code runner asks before each run, unless you chose Always for the
   chat. Its sandbox keeps a run away from your files and the network. Seatbelt
   is not a virtual machine: a run shares this Mac's kernel; Docker runs it in
-  a Linux VM. What you allow on a card (the network, a folder) it really gets.
+  one Linux VM shared by its containers; an Apple container is a VM of its own
+  for each run. What you allow on a card (the network, a folder) it really gets.
 - An API key entered in Settings is stored as plain text in `settings.json`.
 - Conversations, including attached images and tool results, are stored
   unencrypted in the data folder.
@@ -728,6 +744,19 @@ macOS 12, built for both Apple Silicon and Intel. It:
 - checks that nothing links outside the app or the Python, that every part has
   code for both architectures and runs on the oldest macOS, then signs both
   and makes the disk image.
+
+The Apple containers helper ([vm/](vm/), Swift; `make vm` builds it alone) goes
+into the app when the build has arm64 and the macOS 26 SDK (the Command Line
+Tools are enough), signed with the virtualization entitlement it needs; the
+checks above leave it out, as it runs only on Apple silicon with macOS 26 or
+later, and the app uses it only there. `BUILD_VM_HELPER=0` leaves it out.
+
+**The kernel** Apple containers boot is published once, apart from the app
+versions: `bash packaging/make_kernel.sh` takes it out of Kata Containers'
+release (python/vm_kernel.json says which, and its checksum) into `dist/`,
+with a note on its GPL source; upload both to the release
+`kernel-6.18.56-208`. Until it is there, Set up offers Kata's whole archive
+instead (645 MB, of which only the kernel is kept).
 
 **Publishing:** upload both files to the GitHub release `v<version>` (the
 version in `include/Settings.h`); the app fetches the Python from
@@ -785,7 +814,8 @@ or network is needed and none of your settings are touched. See [tests/README.md
 | `python/gen_script.py` | "Write a script with Claude": runs `claude -p` with the agent contract as system prompt and saves the result. |
 | `python/service_watch.sh` | What a server's **Start** button runs when the server needs a background service: checks whether it is listening, starts it if not, prints what it reports about itself, copies new lines from its log, and keeps watching. Runs directly for a local service, or on the remote host through ssh. When the app closes it is told to stop the service it started. |
 | `python/mcp_files.py` | The read-only files MCP server behind the `files` preset. |
-| `python/sandbox.py`, `python/mcp_sandbox.py` | The code runner: one run in Docker or Seatbelt (the profile, limits, clean-up), and the MCP server that asks you (through files in the chat's `approvals/` folder) before each run. |
+| `vm/` (Swift) | `aiconsole-vm`: one program in a lightweight Linux VM of its own (Apple's Containerization), for the code runner; it also fetches the kernel. |
+| `python/sandbox.py`, `python/mcp_sandbox.py` | The code runner: one run in an Apple container, Docker or Seatbelt (the profile, limits, clean-up), and the MCP server that asks you (through files in the chat's `approvals/` folder) before each run. |
 | `python/ghidra_bridge.py` | Helper used by the Ghidra preset: starts the GhidraMCP bridge pointed at one specific Ghidra. |
 | `presets/*.json` | Ready-made server entries offered in the Add dialog. |
 | `include/Settings.h` | The settings and the provider presets. |

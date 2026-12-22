@@ -60,7 +60,12 @@ Requires the same toolchain as the app (Qt 6 via Homebrew, `clang++`) plus a
   with a stand-in for the app answering in the approvals folder: allow, deny,
   a withdrawn request, "always for this chat", and that runs wanting the
   network or a folder still ask. The chat page's cards are checked in
-  `session_driver.cpp`.
+  `session_driver.cpp`. Docker and Apple containers are checked through
+  stand-ins: **`fake_docker.py`** (the `docker` CLI: records each command line,
+  runs the program on this Mac) and **`fake_vm.py`** (the `aiconsole-vm`
+  helper, likewise, and its kernel download): what each run is given (no
+  network, limits, user id, mounts), the order Automatic tries them in, and
+  what is said when one can't be used. Neither starts a container or a VM.
 - **`runtime_driver.cpp`**, **`runtime_checks.sh`** — the Python runtime the app
   downloads on first run (`Runtime.h`), against a local web server: a good
   install, reinstalling over one (through a redirect), a wrong checksum, a 404

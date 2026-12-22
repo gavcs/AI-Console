@@ -394,8 +394,83 @@ def docker_checks():
     sandbox._docker_seen = (0.0, "")
 
 
+def apple_checks():
+    """Apple containers (a stand-in helper): first on Automatic once set up; what each run is given."""
+    state = TMP / "fake_vm"
+    vm_dir = TMP / "vm"
+    sandbox.VM_HELPER = str(ROOT / "tests" / "fake_vm.py")
+    sandbox.VM_DIR = str(vm_dir)
+    os.environ["FAKE_VM_DIR"] = str(state)
+    os.environ["AI_CONSOLE_DOCKER"] = str(ROOT / "tests" / "fake_docker.py")   # (Docker: not running)
+    os.environ["FAKE_DOCKER_DIR"] = str(TMP / "fake_docker_apple")
+    os.environ["FAKE_DOCKER_DOWN"] = "1"
+
+    def fresh():
+        sandbox._apple_seen = (0.0, "")
+        sandbox._docker_seen = (0.0, "")
+
+    def runs():
+        calls = [json.loads(x) for x in open(state / "calls.jsonl")] if (state / "calls.jsonl").exists() else []
+        return [c for c in calls if c[:1] == ["run"]]
+
+    ws = TMP / "apple_ws"
+    kernel = sandbox.vm_kernel()
+    fresh()
+    check(sandbox.apple_state() == "not set up", "without its kernel, Apple containers are \"not set up\"")
+    r = sandbox.run("python", "print('seatbelt then')", str(ws), backend="auto")
+    check(r.sandbox == "macOS Seatbelt" and "Apple containers are not set up" in sandbox.report(r),
+          "...and Automatic uses another sandbox, saying why")
+    r = sandbox.run("python", "print(1)", str(ws), backend="apple")
+    check(r.exit_code is None and "not set up" in r.error, "Apple containers only refuses until they are set up")
+
+    vm_dir.mkdir(parents=True, exist_ok=True)
+    (vm_dir / kernel["file"]).write_bytes(b"k" * 1000)
+    fresh()
+    r = sandbox.run("python", "import os; print('in the vm', os.environ['HOME'])", str(ws), backend="auto")
+    args = runs()[-1]
+    opt = lambda name: args[args.index(name) + 1] if name in args else None   # noqa: E731
+    real_ws = os.path.realpath(ws)
+    check(r.exit_code == 0 and "in the vm" in r.stdout and r.sandbox == "Apple container · python:3.13-slim",
+          "once set up, Automatic runs the code in an Apple container, and says so")
+    check(opt("--kernel") == str(vm_dir / kernel["file"]) and opt("--init") == kernel["init_image"]
+          and opt("--image") == "docker.io/library/python:3.13-slim" and opt("--workdir") == real_ws
+          and opt("--uid") == str(os.getuid()) and opt("--memory") == "2048" and opt("--root") == str(vm_dir / "store"),
+          "the VM gets the kernel, the init image, the language's image, the workspace, your user id and limits")
+    check("--network" not in args and "--share" not in args, "...and no network, and no other folder")
+    check("fetched python:3.13-slim first" in sandbox.report(r) and "aiconsole-vm:" not in r.stderr,
+          "its first run says the image was fetched; the helper's own lines are not the program's")
+    folder = TMP / "apple_folder"
+    folder.mkdir(exist_ok=True)
+    sandbox.run("sh", "echo hi", str(ws), backend="apple", network=True, folder=str(folder))
+    args = runs()[-1]
+    check("--network" in args and args[args.index("--share") + 1] == os.path.realpath(folder),
+          "a run allowed the network and a folder gets them")
+    r = sandbox.run("python", "import time; time.sleep(30)", str(ws), backend="apple", timeout=1)
+    check(r.stopped.startswith("time limit"), "the time limit stops it")
+    os.environ["FAKE_VM_OOM"] = "1"
+    r = sandbox.run("python", "print(1)", str(ws), backend="apple")
+    os.environ.pop("FAKE_VM_OOM")
+    check(r.stopped.startswith("memory limit"), "a VM out of memory says so")
+    r = sandbox.run("zsh", "echo z", str(ws), backend="auto")
+    check(r.sandbox == "macOS Seatbelt" and "no image for zsh" in sandbox.report(r),
+          "zsh (no image) runs in Seatbelt, and says why")
+    os.environ["FAKE_VM_UNSUPPORTED"] = "1"
+    fresh()
+    check(sandbox.apple_state() == "unsupported" and sandbox.choose("auto", "python")[0] == "seatbelt",
+          "on a Mac that can't run them, they are not used")
+    os.environ.pop("FAKE_VM_UNSUPPORTED")
+    sandbox.VM_HELPER = ""
+    fresh()
+    check(sandbox.apple_state() == "missing", "without the helper, neither")
+    for k in ("FAKE_VM_DIR", "AI_CONSOLE_DOCKER", "FAKE_DOCKER_DIR", "FAKE_DOCKER_DOWN"):
+        os.environ.pop(k, None)
+    sandbox.VM_DIR = ""
+    fresh()
+
+
 sandbox_checks()
 docker_checks()
+apple_checks()
 asyncio.run(server_checks())
 asyncio.run(lifetime_checks())
 wiring_checks()

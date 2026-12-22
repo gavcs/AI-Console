@@ -175,6 +175,7 @@ private:
     void updateApprovalChip();                // the transcript's "waiting for you" line
     void drawRunCode();                       // the Chat tab's "Run code" note, the Runs tab's empty line
     void probeDocker(bool now = false);       // is Docker running? (at most every 15 s unless `now`)
+    void setUpVm(bool fromKata);              // fetch Apple containers' kernel (vm_kernel.json)
     void addToolCall(const QString &name, const QJsonValue &arguments, const QString &id = QString());   // "⚙ Bash  make test"
     void addToolResult(const QJsonValue &content, const QString &id = QString());   // its first lines; Show all for the rest
     void appendAnswer(const QString &text);
@@ -270,6 +271,10 @@ private:
     QString         m_dockerState;            // "running", "stopped", "missing" ("" = not known yet)
     qint64          m_dockerCheckedAt = 0;    // ms since epoch
     int             m_dockerWatch  = 0;       // after Start Docker: checks left, every few seconds
+    QPushButton    *m_setUpVm      = nullptr; // Apple containers: download the kernel
+    QPushButton    *m_vmFromKata   = nullptr; // ...from Kata's archive, when the release has no kernel
+    QLabel         *m_vmNote       = nullptr; // its progress, or why it failed
+    QProcess       *m_vmSetup      = nullptr;
     QFileSystemWatcher *m_approvalWatch = nullptr;
     struct Run {
         QString      callId;                  // the model's tool call (empty: a worker's run)

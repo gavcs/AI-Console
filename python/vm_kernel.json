@@ -1,0 +1,13 @@
+{
+  "_": "The Linux kernel the code runner's Apple containers boot (aiconsole-vm), one file for every run and language. The app downloads `file` from `release_url` and checks `sha256`. It is Kata Containers' kernel, taken out of `kata_url` (checked against `kata_digest`) by packaging/make_kernel.sh; its source: `source`.",
+  "file": "vmlinux-6.18.56-208-arm64",
+  "sha256": "98a1005f8cc395e99b85775b9dce2b239190520b102bf549f4225104dcd7f511",
+  "size": 30564864,
+  "release_url": "https://github.com/gavcs/AI-Console/releases/download/kernel-6.18.56-208/vmlinux-6.18.56-208-arm64",
+  "kata_url": "https://github.com/kata-containers/kata-containers/releases/download/4.3.1/kata-static-4.3.1-arm64.tar.zst",
+  "kata_digest": "sha256:2c5bf7cde334ad5307d482f45cceda496f91c9b6b96f5278c47f4f4eac1bbae6",
+  "kata_member": "opt/kata/share/kata-containers/vmlinux-6.18.56-208-debug",
+  "kata_size": 676287269,
+  "source": "https://github.com/kata-containers/kata-containers/releases/tag/4.3.1",
+  "init_image": "ghcr.io/apple/containerization/vminit:0.60.1"
+}

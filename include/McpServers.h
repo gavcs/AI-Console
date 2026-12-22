@@ -570,12 +570,15 @@ inline CodeRunnerPaths codeRunnerPaths(const QString &messagesPath) {
 
 inline QJsonObject codeRunnerServer(const QString &messagesPath) {
     const CodeRunnerPaths p = codeRunnerPaths(messagesPath);
+    QJsonArray args{pythonDir() + "/mcp_sandbox.py", "--workspace", p.workspace, "--approvals", p.approvals,
+                    "--allow-file", p.allowFile, "--sandbox", settings::current().sandbox};
+    if (!vmHelper().isEmpty())
+        for (const QString &a : {QStringLiteral("--vm-helper"), vmHelper(), QStringLiteral("--vm-dir"), vmDir()})
+            args.append(a);
     return QJsonObject{{"name", "sandbox"},
                        {"transport", "stdio"},
                        {"command", pythonProgram()},
-                       {"args", QJsonArray{pythonDir() + "/mcp_sandbox.py", "--workspace", p.workspace,
-                                           "--approvals", p.approvals, "--allow-file", p.allowFile,
-                                           "--sandbox", settings::current().sandbox}},
+                       {"args", args},
                        {"tool_timeout", 1000}};   // a run waits for your answer (up to 15 minutes), then runs
 }
 

@@ -1,4 +1,6 @@
 #pragma once
+#include <QSysInfo>
+#include <QOperatingSystemVersion>
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
@@ -345,6 +347,38 @@ inline Command remoteServiceCommand(const QString &host, int localPort, const Se
 // Where the `claude` CLI is, or empty: $AI_CONSOLE_CLAUDE, then the one chosen
 // in the settings, then the same search as python/claude_agent.py (PATH, the
 // usual install folders, the copy bundled with the VS Code extension).
+// ---- Apple containers (vm/: the aiconsole-vm helper) -------------------------
+// The helper sits next to the app's own program (Contents/MacOS in the app,
+// bin/ when built from source); empty if this copy has none.
+inline QString vmHelper() {
+    const QByteArray override = qgetenv("AI_CONSOLE_VM_HELPER");
+    if (!override.isEmpty())
+        return QString::fromLocal8Bit(override);
+    const QString path = QCoreApplication::applicationDirPath() + QStringLiteral("/aiconsole-vm");
+    return QFileInfo(path).isExecutable() ? path : QString();
+}
+
+// Where its kernel and image store are kept.
+inline QString vmDir() {
+    const QByteArray override = qgetenv("AI_CONSOLE_VM_DIR");
+    return !override.isEmpty() ? QString::fromLocal8Bit(override) : paths::dataDir() + QStringLiteral("/vm");
+}
+
+// The kernel it boots (python/vm_kernel.json): file, sha256, size, release_url, kata_url ...
+inline QJsonObject vmKernel() {
+    QFile f(pythonDir() + QStringLiteral("/vm_kernel.json"));
+    return f.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(f.readAll()).object() : QJsonObject();
+}
+
+// "ready", "not set up" (its kernel is not downloaded), or "" (this Mac or this copy can't).
+inline QString vmState() {
+    if (vmHelper().isEmpty() || QOperatingSystemVersion::current() < QOperatingSystemVersion(QOperatingSystemVersion::MacOS, 26) ||
+        QSysInfo::currentCpuArchitecture() != QLatin1String("arm64"))
+        return {};
+    const QString file = vmKernel().value("file").toString();
+    return !file.isEmpty() && QFileInfo(vmDir() + '/' + file).isFile() ? QStringLiteral("ready") : QStringLiteral("not set up");
+}
+
 // The docker CLI (Docker Desktop's, Homebrew's, or on PATH); empty if none.
 inline QString findDocker() {
     const QByteArray override = qgetenv("AI_CONSOLE_DOCKER");

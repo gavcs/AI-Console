@@ -135,16 +135,19 @@ SettingsDialog::SettingsDialog(const AppSettings &current, QWidget *parent) : QD
     programForm->addRow("Scripts folder:", withBrowse(m_scripts, this, true));
     m_sandbox = new QComboBox;
     m_sandbox->setObjectName("sandboxChoice");
-    m_sandbox->addItem("Automatic: Docker when it is running, else macOS Seatbelt", "auto");
+    m_sandbox->addItem("Automatic: Apple containers, else Docker if running, else macOS Seatbelt", "auto");
+    m_sandbox->addItem("Apple containers only (macOS 26 or later, Apple silicon)", "apple");
     m_sandbox->addItem("Docker only", "docker");
     m_sandbox->addItem("macOS Seatbelt only", "seatbelt");
     m_sandbox->setCurrentIndex(qMax(0, m_sandbox->findData(current.sandbox)));
     programForm->addRow("Code runner sandbox:", m_sandbox);
     programForm->addRow(QString(), hint(
-        "Where the model's code runs when a chat has Run code on. Docker (if you have Docker Desktop, and only "
-        "while it is running: the app never starts it) runs each program in a Linux container, apart from this "
-        "Mac's system. macOS Seatbelt needs nothing installed. Both: no network unless you allow it for a run, "
-        "none of your files. New chats, and chats started again, use the new choice."));
+        "Where the model's code runs when a chat has Run code on. An Apple container is a small Linux virtual "
+        "machine of its own for each run (macOS 26 or later on Apple silicon; set it up once from a chat's Run "
+        "code section: a 29 MB download). Docker (if you have Docker Desktop, and only while it is running: the "
+        "app never starts it) runs each program in a Linux container. macOS Seatbelt needs nothing. All of them: "
+        "no network unless you allow it for a run, none of your files. New chats, and chats started again, use "
+        "the new choice."));
 
     // ---- buttons ----------------------------------------------------------
     auto *dataFolder = new QPushButton("Open data folder");

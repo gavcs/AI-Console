@@ -50,15 +50,15 @@ WORKSPACE = Path.home() / ".ai-console-sandbox"
 APPROVALS: Path | None = None
 ALLOW_FILE: Path | None = None
 WHO = ""                          # who asks, shown with the request (a worker's name)
-BACKEND = "auto"                  # auto | docker | seatbelt (sandbox.py choose())
+BACKEND = "auto"                  # auto | apple | docker | seatbelt (sandbox.py choose())
 _pending: set[Path] = set()
 PARENT = os.getppid()             # whoever started it: if it is gone, nobody waits for an answer
 RECENT: collections.deque = collections.deque(maxlen=20)   # the last runs' reports (recent_runs)
 _recent_lock = threading.Lock()
 
 mcp = FastMCP("sandbox", log_level="WARNING", instructions=(
-    "Runs code in a sandbox on the user's Mac (a Docker container when Docker is running, else macOS's "
-    "Seatbelt), in this chat's workspace folder: no network, no access to the user's files, writes only to the workspace (files stay there between runs). The user approves "
+    "Runs code in a sandbox on the user's Mac (a small Linux virtual machine of its own where the Mac "
+    "can, else a Docker container when Docker is running, else macOS's Seatbelt), in this chat's workspace folder: no network, no access to the user's files, writes only to the workspace (files stay there between runs). The user approves "
     "each run in the chat, so say in `purpose` what the run is for. Ask for network or a folder only "
     "when the task needs it. The user has no way to run code in this sandbox themselves: when they ask "
     "for something to run, test or try in it, run it with run_code (they will see it and approve it) "
@@ -241,8 +241,10 @@ def main(argv=None):
     ap.add_argument("--http", type=int, default=0, metavar="PORT",
                     help="serve MCP over HTTP on 127.0.0.1:PORT instead of stdio")
     ap.add_argument("--path", default="/mcp", help="with --http: the URL path to serve it at")
-    ap.add_argument("--sandbox", choices=["auto", "docker", "seatbelt"], default="auto",
-                    help="auto: Docker when it is running, else Seatbelt (default)")
+    ap.add_argument("--sandbox", choices=["auto", "apple", "docker", "seatbelt"], default="auto",
+                    help="auto: an Apple container if this Mac can, else Docker if it is running, else Seatbelt")
+    ap.add_argument("--vm-helper", default="", help="the aiconsole-vm helper (Apple containers)")
+    ap.add_argument("--vm-dir", default="", help="where its kernel and images are kept")
     a = ap.parse_args(argv)
     WORKSPACE = Path(a.workspace).expanduser()
     WORKSPACE.mkdir(parents=True, exist_ok=True)
@@ -250,6 +252,10 @@ def main(argv=None):
     ALLOW_FILE = Path(a.allow_file).expanduser() if a.allow_file else None
     WHO = a.who or os.environ.get("AI_CONSOLE_WORKER", "")
     BACKEND = a.sandbox
+    if a.vm_helper:
+        sandbox.VM_HELPER = a.vm_helper
+    if a.vm_dir:
+        sandbox.VM_DIR = a.vm_dir
     if a.http:
         mcp.settings.host = "127.0.0.1"
         mcp.settings.port = a.http

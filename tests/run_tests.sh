@@ -314,6 +314,7 @@ else
         AI_CONSOLE_SERVER_PORT="$port" AI_CONSOLE_HISTORY_DIR="$TMP/history" \
         AI_CONSOLE_CLAUDE="$TESTS/fake_claude.py" FAKE_CLAUDE_CAPTURE="$TMP/claude_cap.json" \
         AI_CONSOLE_DOCKER="$TESTS/fake_docker.py" FAKE_DOCKER_DOWN=1 FAKE_DOCKER_DIR="$TMP/fake_docker" \
+        AI_CONSOLE_VM_HELPER="$TESTS/fake_vm.py" AI_CONSOLE_VM_DIR="$TMP/vm" FAKE_VM_DIR="$TMP/fake_vm" \
         "$SESSION_DRIVER" --script "$TMP/hello.py" --shots "${SHOTS:-$TMP/shots}" 2>"$TMP/session_driver.log")"
     DRIVER_RC=$?
     { kill "$SRV" && wait "$SRV"; } 2>/dev/null; SRV=""

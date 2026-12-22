@@ -13,7 +13,7 @@ from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 
-mcp = FastMCP("files")
+mcp = FastMCP("files", log_level="WARNING")   # no per-request INFO lines on stderr
 ROOT = Path.home()
 MAX_CHARS = 20000
 

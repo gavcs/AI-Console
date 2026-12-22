@@ -14,6 +14,7 @@
 
 class QButtonGroup;
 class QFileSystemWatcher;
+class QFrame;
 class QCheckBox;
 class QComboBox;
 class QHBoxLayout;
@@ -143,7 +144,7 @@ private:
     void showWork(int turn);                  // open the History tab on that prompt's page
 
     // the panel
-    enum PanelTab { ChatTab, ActiveTab, HistoryTab, WorkersTab };
+    enum PanelTab { ChatTab, ActiveTab, HistoryTab, WorkersTab, RunsTab, LogTab };
     void showPanel(PanelTab tab);
     void buildResources();                    // the Chat tab's MCP servers and workers, from m_config
     void resourcesChanged();                  // a box was ticked: enable Apply
@@ -152,16 +153,23 @@ private:
     void drawActive();
     void drawWorkers();
     void drawUsage();                         // the Chat tab's Usage section
-    // The code runner (python/mcp_sandbox.py): its requests wait in the chat's
-    // approvals folder; each one gets a card in the transcript.
+    // The code runner (python/mcp_sandbox.py). Each run has a card on the Runs
+    // tab: made from the model's tool call (or, for a worker's run, from its
+    // request), with the approval buttons while it waits in the chat's
+    // approvals folder, and its output when it is done.
+    struct Run;
+    Run *findRun(const QString &callId, const QString &approvalId);
+    Run &newRun(const QJsonObject &args, const QString &who);
+    void addRunApproval(Run &run, const QJsonObject &request);
+    void addRunResult(Run &run, const QString &result);
     void checkApprovals();                    // new requests -> cards; gone ones -> "no longer waiting"
-    QWidget *approvalCard(const QJsonObject &request);
     void answerApproval(const QString &id, bool allow, bool always);
     void withdrawApprovals();                 // the reply was stopped: take back what still waits
     void markApprovalGone(const QString &id, const QString &why);
-    void drawRunCode();                       // the Chat tab's "Run code" note
-    void addToolCall(const QString &name, const QJsonValue &arguments);   // "⚙ Bash  make test"
-    void addToolResult(const QJsonValue &content);                       // its first lines; Show all for the rest
+    void updateApprovalChip();                // the transcript's "waiting for you" line
+    void drawRunCode();                       // the Chat tab's "Run code" note, the Runs tab's empty line
+    void addToolCall(const QString &name, const QJsonValue &arguments, const QString &id = QString());   // "⚙ Bash  make test"
+    void addToolResult(const QJsonValue &content, const QString &id = QString());   // its first lines; Show all for the rest
     void appendAnswer(const QString &text);
     void appendThinking(const QString &text);
     void closeAnswer();
@@ -250,10 +258,21 @@ private:
     QPushButton    *m_askAgain     = nullptr; // forget "Always for this chat"
     QPushButton    *m_openWorkspace = nullptr;
     QFileSystemWatcher *m_approvalWatch = nullptr;
-    struct Approval {
-        QWidget *buttons = nullptr;
-        QLabel  *state   = nullptr;
-        bool     open    = true;              // still waiting for an answer
+    struct Run {
+        QString      callId;                  // the model's tool call (empty: a worker's run)
+        QString      approvalId;              // its request in the approvals folder, once it asked
+        QString      code;
+        QFrame      *card    = nullptr;
+        QVBoxLayout *layout  = nullptr;
+        QLabel      *status  = nullptr;       // top right: waiting, running, exit code ...
+        QLabel      *access  = nullptr;       // which sandbox, and what the run may do
+        QWidget     *buttons = nullptr;       // Allow once / Always / Deny
+        QLabel      *state   = nullptr;       // what you answered
+        bool         waiting = false;         // its request waits for you
+        bool         done    = false;         // its result is in
     };
-    QHash<QString, Approval> m_approvals;     // request id -> its card
+    QList<Run>      m_runs;                   // in the order they started (cards: newest on top)
+    QVBoxLayout    *m_runsList     = nullptr; // Runs tab
+    QLabel         *m_runsEmpty    = nullptr;
+    QPushButton    *m_approvalChip = nullptr; // transcript: a run waits for you
 };

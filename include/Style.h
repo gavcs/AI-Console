@@ -335,10 +335,15 @@ QToolButton#workChip:hover { background: %hover; color: %text; }
 /* the chat's panel on the right: #sidePanel, its tabs #panelTab, its pages */
 QFrame#sidePanel { background: %card; border: 1px solid %border; border-radius: 12px; }
 QScrollArea#workPage, #workColumn, QScrollArea#panelPage, #panelColumn { background: %card; border: none; }
-QToolButton#panelTab { color: %subtle; background: transparent; border: none; border-radius: 7px; padding: 4px 9px; }
+QToolButton#panelTab { color: %subtle; background: transparent; border: none; border-radius: 7px; padding: 4px 8px; }
 QToolButton#panelTab:hover { background: %hover; color: %text; }
 QToolButton#panelTab:checked { background: %selected; color: %text; font-weight: 600; }
-QFrame#approvalCard { background: %notice; border: 1px solid %noticeBorder; border-radius: 10px; }
+QFrame#runCard { background: %card; border: 1px solid %border; border-radius: 10px; }
+QFrame#runCardWaiting { background: %notice; border: 1px solid %noticeBorder; border-radius: 10px; }
+QLabel#runStatus { color: %subtle; }
+QLabel#runStatus[failed="true"] { color: %text; font-weight: 600; }
+QPushButton#approvalChip { background: %notice; border: 1px solid %noticeBorder; border-radius: 8px; padding: 6px 12px; text-align: left; }
+QPushButton#approvalChip:hover { border-color: %accent; }
 QLabel#approvalWarning { font-weight: 600; }
 QLabel#approvalState { font-weight: 600; }
 QLabel#jobCard, QLabel#workerCard { background: %window; border: 1px solid %border; border-radius: 8px; padding: 6px 8px; }

@@ -388,9 +388,12 @@ Node is installed), Ruby and Perl. Its workers get it too. Nothing has to be
 installed: the sandbox is macOS's own, **Seatbelt** (`sandbox-exec`, what the
 App Store sandbox is built on).
 
-**Every run asks you first.** A card in the chat shows the program, what the
-model says it is for, which worker asked (if one did) and what the run may do,
-with **Allow once**, **Always for this chat** and **Deny**. Always lets the
+**Every run asks you first.** The panel opens on its **Runs** tab, where the
+run's card shows the program, what the model says it is for, which worker
+asked (if one did) and what the run may do, with **Allow once**, **Always for
+this chat** and **Deny**; a line in the chat says a run is waiting. Once it has
+run, the card shows how it ended and its output, and the chat's work shows one
+line for it. Always lets the
 chat's later runs go ahead without asking, in the same sandbox; **Ask again**
 on the Chat tab undoes it. A run that wants the network or one of your folders
 says so on its card, in bold, and asks every time, Always or not. A request
@@ -451,7 +454,7 @@ theme's colours while it runs.
 ### The chat's panel
 
 On the right of a chat is its panel (**Panel** at the top, **View > Hide
-Panel** or ⌃⌘P hides and shows it; the app remembers), with four tabs:
+Panel** or ⌃⌘P hides and shows it; the app remembers), with six tabs:
 
 - **Chat**: what the chat runs with. The **model** (any provider's) and the
   **effort** apply from your next message on, in the same conversation; see
@@ -468,6 +471,10 @@ Panel** or ⌃⌘P hides and shows it; the app remembers), with four tabs:
 - **History**: the model's work for each prompt (see below).
 - **Workers**: each worker, what it is suited to, and all of its jobs, newest
   first; hover over a job for its answer or its error.
+- **Runs**: the code the chat ran in the sandbox, newest first (see Running
+  code).
+- **Log**: what the agent and its MCP servers print: how they started, what
+  connected, errors.
 
 ### The model's work, apart from its answers
 

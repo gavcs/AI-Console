@@ -375,12 +375,6 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent) {
     panelLayout->addLayout(panelTop);
     panelLayout->addWidget(m_workPages, 1);
 
-    auto *split = new QSplitter(Qt::Vertical);
-    split->addWidget(m_scroll);
-    split->addWidget(m_log);
-    split->setStretchFactor(0, 4);
-    split->setStretchFactor(1, 1);
-    split->setSizes({500, 120});
 
     // Files queued for the next message show as a row of chips above the input;
     // the row is hidden while empty.
@@ -457,12 +451,14 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent) {
     tabRow->setSpacing(2);
     m_panelTabs = new QButtonGroup(this);
     m_panelPages = new QStackedWidget;
-    const char *tabNames[] = {"Chat", "Active", "History", "Workers"};
+    const char *tabNames[] = {"Chat", "Active", "History", "Workers", "Runs", "Log"};
     const char *tabTips[] = {"What this chat runs with: model, effort, MCP servers and workers",
                              "The reply being written, and the worker jobs running or waiting",
                              "The model's reasoning, tool calls and results, for each prompt",
-                             "Each worker and its jobs"};
-    for (int i = 0; i < 4; ++i) {
+                             "Each worker and its jobs",
+                             "The code this chat ran in the sandbox: what it was, your answer, and its output",
+                             "What the agent and its MCP servers print: start-up, connections, errors"};
+    for (int i = 0; i < 6; ++i) {
         auto *tab = new QToolButton;
         tab->setObjectName("panelTab");
         tab->setText(QString::fromLatin1(tabNames[i]));
@@ -471,7 +467,7 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent) {
         // Wide enough for the name in bold (the chosen tab), so it is never cut short.
         QFont bold = tab->font();
         bold.setWeight(QFont::DemiBold);
-        tab->setMinimumWidth(QFontMetrics(bold).horizontalAdvance(tab->text()) + 22);
+        tab->setMinimumWidth(QFontMetrics(bold).horizontalAdvance(tab->text()) + 20);
         m_panelTabs->addButton(tab, i);
         tabRow->addWidget(tab);
     }
@@ -656,15 +652,28 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent) {
     m_panelPages->addWidget(scrolling(activeTab));
     m_panelPages->addWidget(m_workPanel);
     m_panelPages->addWidget(scrolling(workersTab));
+    // Runs tab: one card per run of the code runner, newest on top.
+    auto *runsTab = new QWidget;
+    runsTab->setObjectName("panelColumn");
+    m_runsList = new QVBoxLayout(runsTab);
+    m_runsList->setContentsMargins(0, 0, 6, 0);
+    m_runsList->setSpacing(8);
+    m_runsEmpty = new QLabel;
+    m_runsEmpty->setObjectName("subtle");
+    m_runsEmpty->setWordWrap(true);
+    m_runsList->addWidget(m_runsEmpty);
+    m_runsList->addStretch(1);
+    m_panelPages->addWidget(scrolling(runsTab));
+    m_panelPages->addWidget(m_log);           // Log tab
     side->addLayout(tabRow);
     side->addWidget(m_panelPages, 1);
-    m_sidePanel->setMinimumWidth(340);
+    m_sidePanel->setMinimumWidth(400);   // its six tabs side by side
 
     auto *chatColumn = new QWidget;
     auto *layout = new QVBoxLayout(chatColumn);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->addLayout(headerRow);
-    layout->addWidget(split, 1);
+    layout->addWidget(m_scroll, 1);
     layout->addWidget(m_attachStrip);
     layout->addLayout(inputRow);
 
@@ -705,8 +714,9 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent) {
         closeAnswer();
         addNote(QStringLiteral("[agent stopped — the conversation is saved; reopen it from the list on the left, "
                                "or use Continue on the start page]"));
-        for (auto it = m_approvals.begin(); it != m_approvals.end(); ++it)
-            markApprovalGone(it.key(), QStringLiteral("No longer waiting: the agent stopped."));
+        for (const Run &r : std::as_const(m_runs))
+            if (r.waiting)
+                markApprovalGone(r.approvalId, QStringLiteral("No longer waiting: the agent stopped."));
         const bool wasAnswering = m_turnActive;
         if (wasAnswering)
             finishTurn();
@@ -753,7 +763,6 @@ void ChatPage::begin(const LaunchConfig &config, const Command &agentCommand, co
     m_status->setText("starting agent…");
     clearTranscript();
     m_messagesPath = messagesPath;
-    m_approvals.clear();                      // their cards went with the transcript
     if (!m_approvalWatch->directories().isEmpty())
         m_approvalWatch->removePaths(m_approvalWatch->directories());
     if (config.runCode && !messagesPath.isEmpty()) {
@@ -1079,9 +1088,9 @@ void ChatPage::handleEvent(const QJsonObject &ev) {
         closeThinking();
         closeAnswer();
         moveTextsToWork();
-        addToolCall(ev["name"].toString(), ev["arguments"]);
+        addToolCall(ev["name"].toString(), ev["arguments"], ev["id"].toString());
     } else if (type == "tool_result") {
-        addToolResult(ev["content"]);
+        addToolResult(ev["content"], ev["id"].toString());
     } else if (type == "error") {
         closeThinking();
         closeAnswer();
@@ -1229,6 +1238,10 @@ void ChatPage::clearTranscript() {
     }
     m_stickToBottom = true;
     m_turnTexts.clear();
+    m_approvalChip = nullptr;                 // (it was one of the blocks)
+    for (const Run &r : std::as_const(m_runs))
+        delete r.card;
+    m_runs.clear();
     {
         const QSignalBlocker block(m_workPicker);
         m_workPicker->clear();
@@ -1326,10 +1339,10 @@ void ChatPage::replay(const QString &messagesPath) {
                 addNote("[stopped]");
             for (const QJsonValue &call : m["tool_calls"].toArray()) {
                 const QJsonObject fn = call.toObject()["function"].toObject();
-                addToolCall(fn["name"].toString(), fn["arguments"]);
+                addToolCall(fn["name"].toString(), fn["arguments"], call.toObject()["id"].toString());
             }
         } else if (role == "tool") {
-            addToolResult(m["content"]);
+            addToolResult(m["content"], m["tool_call_id"].toString());
         }
     }
     m_replayed = !messages.isEmpty();
@@ -1337,7 +1350,12 @@ void ChatPage::replay(const QString &messagesPath) {
 
 // A tool call, by its name and the argument that says what it does (the
 // command, the file, the pattern ...); all of its arguments are in the tooltip.
-void ChatPage::addToolCall(const QString &name, const QJsonValue &arguments) {
+// The code runner's tool, as each backend names it ("sandbox__run_code", "mcp__sandbox__run_code").
+static bool isRunCode(const QString &name) {
+    return name.endsWith(QLatin1String("sandbox__run_code"));
+}
+
+void ChatPage::addToolCall(const QString &name, const QJsonValue &arguments, const QString &id) {
     QJsonObject args = arguments.toObject();
     if (arguments.isString())                       // a saved conversation keeps them as JSON text
         args = QJsonDocument::fromJson(arguments.toString().toUtf8()).object();
@@ -1345,7 +1363,7 @@ void ChatPage::addToolCall(const QString &name, const QJsonValue &arguments) {
     shown.replace(QLatin1String("__"), QStringLiteral(" · "));   // an MCP server's tool: "files · read_file"
     QString what;
     static const char *const keys[] = {"command", "file_path", "notebook_path", "path", "pattern", "url",
-                                       "query", "task", "description", "prompt", "name"};
+                                       "query", "task", "purpose", "description", "prompt", "name"};
     for (const char *key : keys) {
         const QJsonValue v = args.value(QLatin1String(key));
         if (v.isString() && !v.toString().trimmed().isEmpty()) {
@@ -1378,16 +1396,26 @@ void ChatPage::addToolCall(const QString &name, const QJsonValue &arguments) {
     if (!m_turns.isEmpty())
         ++m_turns.last().steps;
     addWork(note);
+    if (isRunCode(name)) {
+        Run &run = newRun(args, QString());
+        run.callId = id;
+    }
 }
 
 // What a tool answered: its first few lines, and a button that shows the rest.
-void ChatPage::addToolResult(const QJsonValue &content) {
+void ChatPage::addToolResult(const QJsonValue &content, const QString &id) {
     QString text = (content.isString() ? content.toString() : compactJson(content, 1 << 20)).trimmed();
     // MCP servers often wrap a tool's text answer as {"result": "..."}: show the text.
     if (text.startsWith(QLatin1Char('{'))) {
         const QJsonObject o = QJsonDocument::fromJson(text.toUtf8()).object();
         if (o.size() == 1 && o.value(QLatin1String("result")).isString())
             text = o.value(QLatin1String("result")).toString().trimmed();
+    }
+    if (Run *run = id.isEmpty() ? nullptr : findRun(id, QString())) {
+        // A sandbox run: its output is on the Runs tab; here, one line.
+        addRunResult(*run, text);
+        addNote(QStringLiteral("↳ %1 (output on the Runs tab)").arg(run->status->text()), true);
+        return;
     }
     if (text.isEmpty()) {
         addNote(QStringLiteral("↳ (no output)"), true);
@@ -2070,6 +2098,15 @@ void ChatPage::render() {
 
 namespace {
 
+// The runner's name for a language (python/sandbox.py ALIASES).
+QString sandboxLanguage(const QString &language) {
+    const QString l = language.trimmed().toLower();
+    if (l == "py" || l == "python3") return QStringLiteral("python");
+    if (l == "js" || l == "node")    return QStringLiteral("javascript");
+    if (l == "shell")                return QStringLiteral("bash");
+    return l;
+}
+
 const char *languageName(const QString &lang) {
     if (lang == "python")     return "Python";
     if (lang == "javascript") return "JavaScript";
@@ -2099,125 +2136,45 @@ void ChatPage::drawRunCode() {
     m_runCodeNote->setText(!on    ? QStringLiteral("Off: the model can't run code in this chat.")
                            : always ? QStringLiteral("Runs go ahead without asking (you chose Always for this chat). "
                                                      "Network or one of your folders still asks.")
-                                    : QStringLiteral("Each run asks you first, in the chat. macOS Seatbelt: no network, "
-                                                     "none of your files, writes only to this chat's workspace."));
+                                    : QStringLiteral("Each run asks you first, on the Runs tab. macOS Seatbelt: no "
+                                                     "network, none of your files, writes only to this chat's workspace."));
     m_askAgain->setVisible(always);
     m_openWorkspace->setVisible(on && QFileInfo(p.workspace).isDir());
+    m_runsEmpty->setVisible(m_runs.isEmpty());
+    m_runsEmpty->setText(on ? QStringLiteral("No runs yet. When the model runs code in the sandbox, it shows here "
+                                             "first, for you to allow or deny, and then with its output.")
+                            : QStringLiteral("Run code is off for this chat. Turn it on under Run code, on the Chat tab."));
 }
 
-void ChatPage::checkApprovals() {
-    if (!m_config.runCode || m_messagesPath.isEmpty())
-        return;
-    const QString dir = commands::codeRunnerPaths(m_messagesPath).approvals;
-    QStringList waiting;
-    for (const QString &name : QDir(dir).entryList({"*.json"}, QDir::Files, QDir::Name)) {
-        if (name.endsWith(QLatin1String(".answer.json")))
-            continue;
-        const QString id = name.chopped(5);
-        waiting << id;
-        if (m_approvals.contains(id))
-            continue;
-        QFile f(dir + '/' + name);
-        if (!f.open(QIODevice::ReadOnly))
-            continue;
-        const QJsonObject req = QJsonDocument::fromJson(f.readAll()).object();
-        if (req.isEmpty())
-            continue;                         // still being written: next time
-        if (!processAlive(req.value("pid").toInteger())) {
-            f.remove();                       // its server is gone
-            continue;
-        }
-        Approval a;
-        QWidget *card = approvalCard(req);
-        a.buttons = card->findChild<QWidget *>("approvalButtons");
-        a.state   = card->findChild<QLabel *>("approvalState");
-        m_approvals.insert(id, a);
-        m_stickToBottom = true;
-        addBlock(card);                       // in the transcript even when the work is beside it: it needs you
-        m_status->setText("waiting for you to approve a run…");
-        if (QWidget *w = window(); w && !w->isActiveWindow())
-            QApplication::alert(w);           // the Dock icon bounces
-    }
-    for (auto it = m_approvals.begin(); it != m_approvals.end(); ++it)
-        if (it->open && !waiting.contains(it.key()))
-            markApprovalGone(it.key(), QStringLiteral("No longer waiting: the run was withdrawn or timed out."));
-    drawRunCode();
+ChatPage::Run *ChatPage::findRun(const QString &callId, const QString &approvalId) {
+    for (Run &r : m_runs)
+        if ((!callId.isEmpty() && r.callId == callId) || (!approvalId.isEmpty() && r.approvalId == approvalId))
+            return &r;
+    return nullptr;
 }
 
-QWidget *ChatPage::approvalCard(const QJsonObject &req) {
-    const QString id   = req.value("id").toString();
-    const QString lang = req.value("language").toString();
-    const QString who  = req.value("who").toString();
-    const bool network = req.value("network").toBool();
-    const QString folder = req.value("folder").toString();
-
-    auto *card = new QFrame;
-    card->setObjectName("approvalCard");
-    card->setProperty("request", id);
-    auto *v = new QVBoxLayout(card);
-    v->setContentsMargins(12, 10, 12, 10);
-    v->setSpacing(6);
-    const char *named = languageName(lang);
-    auto *title = new QLabel(QStringLiteral("<b>Run %1 in the sandbox?</b>%2")
-                                 .arg(named ? QString::fromLatin1(named) : lang.toHtmlEscaped(),
-                                      who.isEmpty() ? QString()
-                                                    : QStringLiteral(" <span style='color:%1'>· asked by %2</span>")
-                                                          .arg(style::subtleColor(), who.toHtmlEscaped())));
-    title->setObjectName("approvalTitle");
-    title->setWordWrap(true);
-    v->addWidget(title);
-    if (const QString purpose = req.value("purpose").toString(); !purpose.isEmpty()) {
-        auto *why = new QLabel(purpose);
-        why->setTextFormat(Qt::PlainText);
-        why->setWordWrap(true);
-        v->addWidget(why);
-    }
-    QStringList access{req.value("sandbox").toString()};
-    if (!network)
-        access << QStringLiteral("no network");
-    if (folder.isEmpty())
-        access << QStringLiteral("writes only to this chat's workspace");
-    access << QStringLiteral("stops after %1 s").arg(req.value("timeout").toInt());
-    auto *where = new QLabel(access.join(QStringLiteral(" · ")));
-    where->setObjectName("subtle");
-    where->setWordWrap(true);
-    v->addWidget(where);
-    const auto warn = [&](const QString &text) {
-        auto *w = new QLabel(QStringLiteral("⚠ ") + text);
-        w->setObjectName("approvalWarning");
-        w->setWordWrap(true);
-        v->addWidget(w);
-    };
-    if (network)
-        warn(QStringLiteral("It wants the network for this run: it could send data anywhere."));
-    if (!folder.isEmpty())
-        warn(QStringLiteral("It wants to read and change your folder %1.").arg(homeShort(folder)));
-    QStringList files;
-    for (const QJsonValue &f : req.value("files").toArray())
-        files << f.toString();
-    if (!files.isEmpty()) {
-        auto *also = new QLabel(QStringLiteral("Also puts in the workspace: %1").arg(files.join(", ")));
-        also->setObjectName("subtle");
-        also->setWordWrap(true);
-        v->addWidget(also);
-    }
-
-    // The code, as a code block (with Copy). A long one shows its start, and the rest on request.
-    QString code = req.value("code").toString();
-    if (req.value("code_cut").toBool())
-        code += QStringLiteral("\n… (cut short here; the full program runs)");
+// A code block for a card, with a fence longer than any run of backticks in it.
+static QString fenced(const QString &text, const QString &lang) {
     int fence = 3;
     static const QRegularExpression ticks(QStringLiteral("`{3,}"));
-    for (auto m = ticks.globalMatch(code); m.hasNext();)
+    for (auto m = ticks.globalMatch(text); m.hasNext();)
         fence = std::max(fence, int(m.next().capturedLength()) + 1);
     const QString bar(fence, QLatin1Char('`'));
-    const auto markdown = [bar, lang](const QString &text) { return bar + lang + '\n' + text + '\n' + bar; };
-    const QStringList lines = code.split(QLatin1Char('\n'));
-    constexpr int kLines = 24;
+    return bar + lang + '\n' + text + '\n' + bar;
+}
+
+// A code block that shows its first lines, and the rest on request.
+static QWidget *foldedCode(const QString &text, const QString &lang, const char *name) {
+    constexpr int kLines = 14;
+    auto *box = new QWidget;
+    auto *v = new QVBoxLayout(box);
+    v->setContentsMargins(0, 0, 0, 0);
+    v->setSpacing(0);
+    const QStringList lines = text.split(QLatin1Char('\n'));
     const QString start = lines.mid(0, kLines).join(QLatin1Char('\n'));
     auto *view = new ChatMessageView;
-    view->setObjectName("approvalCode");
-    view->showMarkdown(markdown(start));
+    view->setObjectName(QLatin1String(name));
+    view->showMarkdown(fenced(start, lang));
     v->addWidget(view);
     if (lines.size() > kLines) {
         auto *more = new QToolButton;
@@ -2226,17 +2183,117 @@ QWidget *ChatPage::approvalCard(const QJsonObject &req) {
         more->setCheckable(true);
         const QString all = QStringLiteral("Show all %1 lines").arg(lines.size());
         more->setText(all);
-        connect(more, &QToolButton::toggled, view, [view, more, markdown, start, code, all](bool open) {
-            view->showMarkdown(markdown(open ? code : start));
+        QObject::connect(more, &QToolButton::toggled, view, [view, more, start, text, lang, all](bool open) {
+            view->showMarkdown(fenced(open ? text : start, lang));
             more->setText(open ? QStringLiteral("Show less") : all);
         });
         v->addWidget(more, 0, Qt::AlignLeft);
     }
+    return box;
+}
 
+static QString accessLine(const QString &sandbox, bool network, const QString &folder, int timeout) {
+    QStringList access;
+    if (!sandbox.isEmpty())
+        access << sandbox;
+    if (!network)
+        access << QStringLiteral("no network");
+    if (folder.isEmpty())
+        access << QStringLiteral("writes only to this chat's workspace");
+    if (timeout > 0)
+        access << QStringLiteral("stops after %1 s").arg(timeout);
+    return access.join(QStringLiteral(" · "));
+}
+
+ChatPage::Run &ChatPage::newRun(const QJsonObject &args, const QString &who) {
+    Run run;
+    run.code = args.value("code").toString();
+    const QString lang = sandboxLanguage(args.value("language").toString());
+    auto *card = new QFrame;
+    card->setObjectName("runCard");
+    run.card = card;
+    run.layout = new QVBoxLayout(card);
+    run.layout->setContentsMargins(12, 10, 12, 10);
+    run.layout->setSpacing(6);
+    auto *top = new QHBoxLayout;
+    top->setContentsMargins(0, 0, 0, 0);
+    const char *named = languageName(lang);
+    auto *title = new QLabel(QStringLiteral("<b>%1</b>%2")
+                                 .arg(named ? QString::fromLatin1(named) : lang.toHtmlEscaped(),
+                                      who.isEmpty() ? QString()
+                                                    : QStringLiteral(" <span style='color:%1'>· %2</span>")
+                                                          .arg(style::subtleColor(), who.toHtmlEscaped())));
+    title->setObjectName("runTitle");
+    title->setWordWrap(true);
+    top->addWidget(title, 1);
+    run.status = new QLabel(QStringLiteral("Starting…"));
+    run.status->setObjectName("runStatus");
+    top->addWidget(run.status, 0, Qt::AlignTop);
+    run.layout->addLayout(top);
+    if (const QString purpose = args.value("purpose").toString(); !purpose.isEmpty()) {
+        auto *why = new QLabel(purpose);
+        why->setObjectName("runPurpose");
+        why->setTextFormat(Qt::PlainText);
+        why->setWordWrap(true);
+        run.layout->addWidget(why);
+    }
+    const bool network = args.value("network").toBool();
+    const QString folder = args.value("folder").toString();
+    const int timeout = args.value("timeout_seconds").toInt(args.value("timeout").toInt(60));
+    run.access = new QLabel(accessLine(QString(), network, folder, timeout));
+    run.access->setObjectName("subtle");
+    run.access->setWordWrap(true);
+    run.layout->addWidget(run.access);
+    if (network) {
+        auto *w = new QLabel(QStringLiteral("⚠ It wants the network for this run: it could send data anywhere."));
+        w->setObjectName("approvalWarning");
+        w->setWordWrap(true);
+        run.layout->addWidget(w);
+    }
+    if (!folder.isEmpty()) {
+        auto *w = new QLabel(QStringLiteral("⚠ It wants to read and change your folder %1.").arg(homeShort(folder)));
+        w->setObjectName("approvalWarning");
+        w->setWordWrap(true);
+        run.layout->addWidget(w);
+    }
+    QStringList files;
+    const QJsonValue given = args.value("files");
+    if (given.isObject())
+        files = given.toObject().keys();
+    else
+        for (const QJsonValue &f : given.toArray())
+            files << f.toString();
+    if (!files.isEmpty()) {
+        auto *also = new QLabel(QStringLiteral("Also puts in the workspace: %1").arg(files.join(", ")));
+        also->setObjectName("subtle");
+        also->setWordWrap(true);
+        run.layout->addWidget(also);
+    }
+    QString code = run.code;
+    if (args.value("code_cut").toBool())
+        code += QStringLiteral("\n… (cut short here; the full program runs)");
+    run.layout->addWidget(foldedCode(code, lang, "runCode"));
+    m_runsList->insertWidget(0, card);        // newest on top
+    m_runs.append(run);
+    drawRunCode();
+    return m_runs.last();
+}
+
+void ChatPage::addRunApproval(Run &run, const QJsonObject &req) {
+    const QString id = req.value("id").toString();
+    run.approvalId = id;
+    run.waiting = true;
+    run.card->setProperty("request", id);
+    run.card->setObjectName("runCardWaiting");
+    run.card->style()->unpolish(run.card);
+    run.card->style()->polish(run.card);
+    run.status->setText(QStringLiteral("Waiting for you"));
+    run.access->setText(accessLine(req.value("sandbox").toString(), req.value("network").toBool(),
+                                   req.value("folder").toString(), req.value("timeout").toInt()));
     auto *buttons = new QWidget;
     buttons->setObjectName("approvalButtons");
     auto *h = new QHBoxLayout(buttons);
-    h->setContentsMargins(0, 4, 0, 0);
+    h->setContentsMargins(0, 2, 0, 0);
     auto *once = new QPushButton("Allow once");
     once->setObjectName("approveOnce");
     once->setDefault(true);
@@ -2256,21 +2313,136 @@ QWidget *ChatPage::approvalCard(const QJsonObject &req) {
     connect(deny, &QPushButton::clicked, this, [this, id] { answerApproval(id, false, false); });
     h->addWidget(deny);
     h->addStretch(1);
-    v->addWidget(buttons);
-    auto *state = new QLabel;
-    state->setObjectName("approvalState");
-    state->hide();
-    v->addWidget(state);
-    return card;
+    run.buttons = buttons;
+    run.layout->addWidget(buttons);
+    run.state = new QLabel;
+    run.state->setObjectName("approvalState");
+    run.state->hide();
+    run.layout->addWidget(run.state);
+}
+
+// The runner's report (python/sandbox.py report()): a line naming the sandbox,
+// a status line, then the output. Or "NOT RUN: why".
+void ChatPage::addRunResult(Run &run, const QString &result) {
+    run.done = true;
+    QStringList lines = result.split(QLatin1Char('\n'));
+    QString head = lines.isEmpty() ? QString() : lines.takeFirst();
+    if (head.startsWith(QLatin1String("sandbox: "))) {
+        // "macOS Seatbelt (no network, ...) · allowed once": the card already says the rest.
+        const QString name = head.mid(9).section(QStringLiteral(" ("), 0, 0).section(QStringLiteral(" · "), 0, 0);
+        if (!name.isEmpty() && !run.access->text().startsWith(name))
+            run.access->setText(name + QStringLiteral(" · ") + run.access->text());
+    }
+    QString status;
+    if (!lines.isEmpty() && lines.first().startsWith(QLatin1String("NOT RUN: "))) {
+        status = QStringLiteral("Not run");
+        run.access->setText(run.access->text() + QStringLiteral(" · ") + lines.first().mid(9));
+        lines.clear();
+    } else if (!lines.isEmpty()) {
+        status = lines.takeFirst();               // "exit code 0 · 0.11 s", "stopped: time limit (60 s) · …"
+        status[0] = status[0].toUpper();
+    } else {
+        status = QStringLiteral("Done");
+    }
+    run.status->setText(status);
+    run.status->setProperty("failed", !status.startsWith(QLatin1String("Exit code 0")));
+    run.status->style()->unpolish(run.status);
+    run.status->style()->polish(run.status);
+    if (run.waiting)
+        markApprovalGone(run.approvalId, QString());
+    // Only standard output: no need for its "--- stdout ---" heading.
+    if (!lines.isEmpty() && lines.first() == QLatin1String("--- stdout ---") &&
+        !lines.contains(QStringLiteral("--- stderr ---")))
+        lines.removeFirst();
+    const QString output = lines.join(QLatin1Char('\n')).trimmed();
+    if (!output.isEmpty() && output != QLatin1String("(no output)"))
+        run.layout->addWidget(foldedCode(output, QStringLiteral("output"), "runOutput"));
+}
+
+void ChatPage::checkApprovals() {
+    if (!m_config.runCode || m_messagesPath.isEmpty())
+        return;
+    const QString dir = commands::codeRunnerPaths(m_messagesPath).approvals;
+    QStringList waiting;
+    bool arrived = false;
+    for (const QString &name : QDir(dir).entryList({"*.json"}, QDir::Files, QDir::Name)) {
+        if (name.endsWith(QLatin1String(".answer.json")))
+            continue;
+        const QString id = name.chopped(5);
+        waiting << id;
+        if (findRun(QString(), id))
+            continue;
+        QFile f(dir + '/' + name);
+        if (!f.open(QIODevice::ReadOnly))
+            continue;
+        const QJsonObject req = QJsonDocument::fromJson(f.readAll()).object();
+        if (req.isEmpty())
+            continue;                         // still being written: next time
+        if (!processAlive(req.value("pid").toInteger())) {
+            f.remove();                       // its server is gone
+            continue;
+        }
+        // The model's own run has a card already (from its tool call); a worker's run gets one now.
+        Run *run = nullptr;
+        const QString code = req.value("code").toString();
+        for (Run &r : m_runs)
+            if (!r.done && r.approvalId.isEmpty() && !r.callId.isEmpty() && r.code.startsWith(code))
+                run = &r;
+        if (!run)
+            run = &newRun(req, req.value("who").toString());
+        addRunApproval(*run, req);
+        arrived = true;
+    }
+    for (const Run &r : std::as_const(m_runs))
+        if (r.waiting && !waiting.contains(r.approvalId))
+            markApprovalGone(r.approvalId, QStringLiteral("No longer waiting: the run was withdrawn or timed out."));
+    if (arrived) {
+        m_status->setText("waiting for you to approve a run…");
+        m_workToggle->setChecked(true);       // it needs you: open the panel on it
+        showPanel(RunsTab);
+        if (QWidget *w = window(); w && !w->isActiveWindow())
+            QApplication::alert(w);           // the Dock icon bounces
+    }
+    updateApprovalChip();
+    drawRunCode();
+}
+
+void ChatPage::updateApprovalChip() {
+    int n = 0;
+    for (const Run &r : std::as_const(m_runs))
+        n += r.waiting;
+    if (!n) {
+        if (m_approvalChip) {
+            m_approvalChip->hide();
+            m_approvalChip->deleteLater();
+            m_approvalChip = nullptr;
+        }
+        return;
+    }
+    if (!m_approvalChip) {
+        m_approvalChip = new QPushButton;
+        m_approvalChip->setObjectName("approvalChip");
+        m_approvalChip->setCursor(Qt::PointingHandCursor);
+        connect(m_approvalChip, &QPushButton::clicked, this, [this] {
+            m_workToggle->setChecked(true);
+            showPanel(RunsTab);
+        });
+        m_stickToBottom = true;
+        addBlock(m_approvalChip);
+        m_blocks->setAlignment(m_approvalChip, Qt::AlignLeft);
+    }
+    m_approvalChip->setText(n == 1 ? QStringLiteral("⏳  The model wants to run code: review it on the Runs tab")
+                                   : QStringLiteral("⏳  %1 runs wait for you on the Runs tab").arg(n));
 }
 
 void ChatPage::answerApproval(const QString &id, bool allow, bool always) {
-    auto it = m_approvals.find(id);
-    if (it == m_approvals.end() || !it->open || m_messagesPath.isEmpty())
+    Run *run = findRun(QString(), id);
+    if (!run || !run->waiting || m_messagesPath.isEmpty())
         return;
     const commands::CodeRunnerPaths p = commands::codeRunnerPaths(m_messagesPath);
     if (!QFile::exists(p.approvals + '/' + id + ".json")) {
         markApprovalGone(id, QStringLiteral("No longer waiting: the run was withdrawn or timed out."));
+        updateApprovalChip();
         return;
     }
     if (always) {                             // first, so that the runs after this one find it
@@ -2286,33 +2458,45 @@ void ChatPage::answerApproval(const QString &id, bool allow, bool always) {
                     .toJson(QJsonDocument::Compact));
         f.commit();
     }
-    it->open = false;
-    it->buttons->hide();
-    it->state->setText(!allow ? QStringLiteral("✕ Denied: it was not run.")
-                       : always ? QStringLiteral("✓ Allowed, and for the rest of this chat.")
-                                : QStringLiteral("✓ Allowed once."));
-    it->state->show();
+    markApprovalGone(id, !allow ? QStringLiteral("✕ You denied it: it was not run.")
+                         : always ? QStringLiteral("✓ Allowed, and for the rest of this chat.")
+                                  : QStringLiteral("✓ Allowed once."));
+    if (!run->done)
+        run->status->setText(allow ? QStringLiteral("Running…") : QStringLiteral("Denied"));
     m_status->setText(allow ? QStringLiteral("running in the sandbox…") : QStringLiteral("working…"));
+    updateApprovalChip();
     drawRunCode();
 }
 
+// The card stops waiting: `why` says what happened (empty: its result says it).
 void ChatPage::markApprovalGone(const QString &id, const QString &why) {
-    auto it = m_approvals.find(id);
-    if (it == m_approvals.end() || !it->open)
+    Run *run = findRun(QString(), id);
+    if (!run || !run->waiting)
         return;
-    it->open = false;
-    it->buttons->hide();
-    it->state->setText(why);
-    it->state->show();
+    run->waiting = false;
+    run->card->setObjectName("runCard");
+    run->card->style()->unpolish(run->card);
+    run->card->style()->polish(run->card);
+    run->buttons->hide();
+    if (!why.isEmpty()) {
+        run->state->setText(why);
+        run->state->show();
+        if (!run->done && why.startsWith(QLatin1String("No longer")))
+            run->status->setText(QStringLiteral("Not run"));
+    }
+    updateApprovalChip();
 }
 
 void ChatPage::withdrawApprovals() {
     if (m_messagesPath.isEmpty())
         return;
     const QString dir = commands::codeRunnerPaths(m_messagesPath).approvals;
-    for (auto it = m_approvals.begin(); it != m_approvals.end(); ++it)
-        if (it->open) {
-            QFile::remove(dir + '/' + it.key() + ".json");   // the server sees it gone: not run
-            markApprovalGone(it.key(), QStringLiteral("Withdrawn: you stopped the reply."));
-        }
+    QStringList ids;
+    for (const Run &r : std::as_const(m_runs))
+        if (r.waiting)
+            ids << r.approvalId;
+    for (const QString &id : ids) {
+        QFile::remove(dir + '/' + id + ".json");   // the server sees it gone: not run
+        markApprovalGone(id, QStringLiteral("Withdrawn: you stopped the reply."));
+    }
 }

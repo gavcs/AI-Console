@@ -295,37 +295,25 @@ void ChatMessageView::decorate() {
 
         QTextTableFormat tf;
         tf.setProperty(kCodeIndex, i);
-        tf.setBorder(0);                 // the cells draw the card's outline (outline() below)
+        tf.setBorder(0);                 // paintEvent() draws the card: a rounded box, no lines inside
         tf.setBorderCollapse(true);
         tf.setCellSpacing(0);
         tf.setCellPadding(0);
-        tf.setBackground(QColor(c.window));
         tf.setLeftMargin(indent);
-        tf.setTopMargin(2);
-        tf.setBottomMargin(2);
+        tf.setTopMargin(4);
+        tf.setBottomMargin(4);
         tf.setWidth(QTextLength(QTextLength::PercentageLength, 100));
         QTextTable *table = cur.insertTable(2, 2, tf);
         table->mergeCells(1, 0, 1, 2);
 
         // Header: the language on the left, Copy on the right.
         QTextTableCellFormat headerCell;
-        headerCell.setTopPadding(3);
-        headerCell.setBottomPadding(3);
-        headerCell.setLeftPadding(10);
-        headerCell.setRightPadding(10);
-        // Lines on the given sides of a cell (top, right, bottom, left), none on the others.
-        const QBrush line(QColor(c.border));
-        auto outline = [&line](QTextTableCellFormat f, bool top, bool right, bool bottom, bool left) {
-            f.setTopBorder(top ? 1 : 0);
-            f.setRightBorder(right ? 1 : 0);
-            f.setBottomBorder(bottom ? 1 : 0);
-            f.setLeftBorder(left ? 1 : 0);
-            f.setBorderBrush(line);
-            f.setBorderStyle(QTextFrameFormat::BorderStyle_Solid);
-            return f;
-        };
-        table->cellAt(0, 0).setFormat(outline(headerCell, true, false, true, true));
-        table->cellAt(0, 1).setFormat(outline(headerCell, true, true, true, false));
+        headerCell.setTopPadding(6);
+        headerCell.setBottomPadding(1);
+        headerCell.setLeftPadding(12);
+        headerCell.setRightPadding(12);
+        table->cellAt(0, 0).setFormat(headerCell);
+        table->cellAt(0, 1).setFormat(headerCell);
         QTextCharFormat label;
         label.setFontPointSize(base * 0.82);
         label.setForeground(QColor(c.subtle));
@@ -348,12 +336,12 @@ void ChatMessageView::decorate() {
 
         // The code itself.
         QTextTableCellFormat bodyCell;
-        bodyCell.setTopPadding(7);
-        bodyCell.setBottomPadding(7);
-        bodyCell.setLeftPadding(10);
-        bodyCell.setRightPadding(10);
+        bodyCell.setTopPadding(4);
+        bodyCell.setBottomPadding(10);
+        bodyCell.setLeftPadding(12);
+        bodyCell.setRightPadding(12);
         QTextTableCell body = table->cellAt(1, 0);
-        body.setFormat(outline(bodyCell, false, true, true, true));
+        body.setFormat(bodyCell);
         // Long lines wrap (anywhere), so that the card and its Copy link stay in view.
         QTextBlockFormat codeLine;
         codeLine.setProperty(QTextFormat::BlockCodeLanguage, lang);
@@ -394,12 +382,32 @@ void ChatMessageView::decorate() {
 }
 
 void ChatMessageView::paintEvent(QPaintEvent *e) {
+    const QPointF offset(-horizontalScrollBar()->value(), -verticalScrollBar()->value());
+    if (m_isMarkdown) {
+        // Code cards, under their text: a rounded box in the code colour, with a hairline edge.
+        QPainter p(viewport());
+        p.setRenderHint(QPainter::Antialiasing);
+        const style::Colors &c = style::colors();
+        for (QTextFrame *f : document()->rootFrame()->childFrames()) {
+            auto *table = qobject_cast<QTextTable *>(f);
+            if (!table || !table->format().hasProperty(kCodeIndex))
+                continue;
+            // Around where its text is drawn: the language label, the end of Copy, the last code line.
+            const QRect head = cursorRect(table->cellAt(0, 0).firstCursorPosition());
+            const QRect copy = cursorRect(table->cellAt(0, 1).lastCursorPosition());
+            const QRect last = cursorRect(table->cellAt(1, 0).lastCursorPosition());
+            const QRectF r(QPointF(head.left() - 10.5, head.top() - 5.5),
+                           QPointF(std::max(copy.right(), last.right()) + 10.5, last.bottom() + 8.5));
+            p.setPen(QPen(QColor(c.border), 1));
+            p.setBrush(QColor(c.log));
+            p.drawRoundedRect(r, 8, 8);
+        }
+    }
     QTextBrowser::paintEvent(e);
     if (!m_isMarkdown)
         return;
     // The bar to the left of each quoted block (consecutive ones join up).
     QPainter p(viewport());
-    const QPointF offset(-horizontalScrollBar()->value(), -verticalScrollBar()->value());
     const QColor bar(style::colors().border);
     QAbstractTextDocumentLayout *layout = document()->documentLayout();
     for (QTextBlock b = document()->begin(); b.isValid(); b = b.next()) {

@@ -424,11 +424,42 @@ static void writeRequest(const QString &dir, const QString &id, const QJsonObjec
 }
 
 static QFrame *card(ChatPage *chat, const QString &id) {
-    for (QFrame *c : chat->findChildren<QFrame *>("approvalCard"))
+    for (QFrame *c : chat->findChildren<QFrame *>())
         if (c->property("request").toString() == id)
             return c;
     return nullptr;
 }
+
+static bool inside(QWidget *w, const char *name) {
+    for (QWidget *p = w; p; p = p->parentWidget())
+        if (p->objectName() == QLatin1String(name))
+            return true;
+    return false;
+}
+
+static QString tabShown(ChatPage *chat) {
+    for (QToolButton *b : chat->findChildren<QToolButton *>("panelTab"))
+        if (b->isChecked())
+            return b->text();
+    return {};
+}
+
+// A stand-in agent whose one reply calls the code runner, waits for `go`, then gets its result.
+static const char *kRunAgent = R"PY(
+import json, os, sys, time
+def emit(o): print(json.dumps(o), flush=True)
+emit({"type": "ready", "model": "test-model", "tools": ["sandbox__run_code"]})
+for line in sys.stdin:
+    if json.loads(line).get("type") != "user":
+        continue
+    emit({"type": "tool_call", "id": "call1", "name": "sandbox__run_code",
+          "arguments": {"language": "python", "code": "print('hi')", "purpose": "say hi"}})
+    while not os.path.exists(os.environ["GO_FILE"]):
+        time.sleep(0.05)
+    emit({"type": "tool_result", "id": "call1", "name": "sandbox__run_code",
+          "content": "sandbox: macOS Seatbelt (no network, writes only to its workspace) · allowed once\nexit code 0 · 0.11 s\n--- stdout ---\nhi"})
+    emit({"type": "done", "content": "It printed hi."})
+)PY";
 
 static void checkCodeRunner() {
     fprintf(stderr, "code runner\n");
@@ -471,47 +502,73 @@ static void checkCodeRunner() {
           "the choice is saved with the chat");
 
     ChatPage chat;
-    chat.resize(900, 700);
+    chat.resize(1200, 760);
     chat.show();
-    chat.begin(c, Command{"/bin/cat", {}, {}, {}}, QProcessEnvironment::systemEnvironment(), messages);
+    const QString go = dir + "/go";
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert("GO_FILE", go);
+    chat.begin(c, Command{"python3", {"-c", kRunAgent}, {}, {}}, env, messages);
     auto *box = chat.findChild<QCheckBox *>("chatRunCode");
     check(box && box->isChecked() && QFileInfo(p.approvals).isDir(), "the Chat tab shows Run code ticked");
+    auto *log = chat.findChild<QPlainTextEdit *>("log");
+    check(log && inside(log, "sidePanel") && !inside(log, "transcriptColumn"),
+          "the agent's log is on the panel's Log tab, not under the chat");
 
+    // The model's own run: a card on the Runs tab from its tool call; the request finds it.
+    check(type(&chat, "run something"), "a message sent");
+    QFrame *run = nullptr;
+    waitFor([&] { run = chat.findChild<QFrame *>("runCard"); return run != nullptr; }, 5000);
+    check(run && inside(run, "sidePanel") && byText<QLabel>(run, "say hi"),
+          "the run gets a card on the Runs tab as soon as the model asks for it");
     writeRequest(p.approvals, "r1", {});
-    check(waitFor([&] { return card(&chat, "r1") != nullptr; }, 5000), "a run waiting for approval gets a card in the chat");
-    QFrame *c1 = card(&chat, "r1");
+    check(waitFor([&] { return card(&chat, "r1") == run; }, 5000) && tabShown(&chat) == "Runs" &&
+              chat.findChild<QPushButton *>("approvalChip") &&
+              inside(chat.findChild<QPushButton *>("approvalChip"), "transcriptColumn"),
+          "its approval request lands on that card, the panel opens on Runs, the chat says a run waits");
     bool shows = false;
-    for (QTextBrowser *b : c1->findChildren<QTextBrowser *>())
+    for (QTextBrowser *b : run->findChildren<QTextBrowser *>())
         shows |= b->toPlainText().contains("print('hi')");
-    check(shows && byText<QLabel>(c1, "say hi") && c1->findChild<QPushButton *>("approveAlways"),
-          "it shows the code, what it is for, and Allow once / Always / Deny");
+    check(shows && run->findChild<QPushButton *>("approveAlways") &&
+              run->findChild<QLabel *>("runStatus")->text() == "Waiting for you",
+          "it shows the code, and Allow once / Always / Deny");
     shot(chat, "coderunner-card");
-    c1->findChild<QPushButton *>("approveOnce")->click();
+    run->findChild<QPushButton *>("approveOnce")->click();
     const QJsonObject a1 = readJson(p.approvals + "/r1.answer.json");
     check(a1["decision"] == "allow" && !a1["always"].toBool() && !QFile::exists(p.allowFile) &&
-              !c1->findChild<QWidget *>("approvalButtons")->isVisibleTo(c1) &&
-              c1->findChild<QLabel *>("approvalState")->text().contains("Allowed once"),
-          "Allow once answers the request, and the card says so");
+              !run->findChild<QWidget *>("approvalButtons")->isVisibleTo(run) &&
+              run->findChild<QLabel *>("approvalState")->text().contains("Allowed once") &&
+              (!chat.findChild<QPushButton *>("approvalChip") || chat.findChild<QPushButton *>("approvalChip")->isHidden()),
+          "Allow once answers the request; the card says so; the chat's line goes");
     QFile::remove(p.approvals + "/r1.json");
     QFile::remove(p.approvals + "/r1.answer.json");
+    QFile(go).open(QIODevice::WriteOnly);
+    check(waitFor([&] { return !chat.isBusy(); }, 8000), "the reply finishes");
+    bool output = false;
+    for (QTextBrowser *b : run->findChildren<QTextBrowser *>("runOutput"))
+        output |= b->toPlainText().contains("hi");
+    check(output && run->findChild<QLabel *>("runStatus")->text().startsWith("Exit code 0") &&
+              notes(&chat, "↳ Exit code 0 · 0.11 s (output on the Runs tab)") == 1,
+          "its output is on the card; the chat's work shows one line for it");
+    shot(chat, "coderunner-done");
 
+    // Runs asked for by workers: a card each, from the request alone.
     writeRequest(p.approvals, "r2", {});
     waitFor([&] { return card(&chat, "r2") != nullptr; }, 5000);
     card(&chat, "r2")->findChild<QPushButton *>("approveAlways")->click();
     auto *askAgain = chat.findChild<QPushButton *>("askAgain");
     check(readJson(p.allowFile)["runs"].toBool() && readJson(p.approvals + "/r2.answer.json")["always"].toBool() &&
-              askAgain->isVisibleTo(&chat),
+              !askAgain->isHidden(),
           "Always for this chat remembers it for the chat; Ask again is offered");
     askAgain->click();
-    check(!QFile::exists(p.allowFile) && !askAgain->isVisibleTo(&chat), "Ask again forgets it");
+    check(!QFile::exists(p.allowFile) && askAgain->isHidden(), "Ask again forgets it");
     QFile::remove(p.approvals + "/r2.json");
 
     writeRequest(p.approvals, "r3", {{"network", true}, {"can_always", false}, {"who", "Claude Code · Haiku 5.5"}});
     waitFor([&] { return card(&chat, "r3") != nullptr; }, 5000);
     QFrame *c3 = card(&chat, "r3");
     check(c3 && !c3->findChild<QPushButton *>("approveAlways") && byText<QLabel>(c3, "⚠ It wants the network") &&
-              c3->findChild<QLabel *>("approvalTitle")->text().contains("Claude Code · Haiku 5.5"),
-          "a run that wants the network warns, says which worker asks, and has no Always");
+              c3->findChild<QLabel *>("runTitle")->text().contains("Claude Code · Haiku 5.5"),
+          "a worker's run that wants the network warns, says which worker asks, and has no Always");
     shot(chat, "coderunner-network");
     c3->findChild<QPushButton *>("approveDeny")->click();
     check(readJson(p.approvals + "/r3.answer.json")["decision"] == "deny", "Deny answers no");

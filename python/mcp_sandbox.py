@@ -50,14 +50,15 @@ WORKSPACE = Path.home() / ".ai-console-sandbox"
 APPROVALS: Path | None = None
 ALLOW_FILE: Path | None = None
 WHO = ""                          # who asks, shown with the request (a worker's name)
+BACKEND = "auto"                  # auto | docker | seatbelt (sandbox.py choose())
 _pending: set[Path] = set()
 PARENT = os.getppid()             # whoever started it: if it is gone, nobody waits for an answer
 RECENT: collections.deque = collections.deque(maxlen=20)   # the last runs' reports (recent_runs)
 _recent_lock = threading.Lock()
 
 mcp = FastMCP("sandbox", log_level="WARNING", instructions=(
-    "Runs code in a sandbox on the user's Mac, in this chat's workspace folder: no network, no access to "
-    "the user's files, writes only to the workspace (files stay there between runs). The user approves "
+    "Runs code in a sandbox on the user's Mac (a Docker container when Docker is running, else macOS's "
+    "Seatbelt), in this chat's workspace folder: no network, no access to the user's files, writes only to the workspace (files stay there between runs). The user approves "
     "each run in the chat, so say in `purpose` what the run is for. Ask for network or a folder only "
     "when the task needs it. The user has no way to run code in this sandbox themselves: when they ask "
     "for something to run, test or try in it, run it with run_code (they will see it and approve it) "
@@ -102,7 +103,7 @@ def ask(request: dict) -> tuple[bool, str, str]:
     path = APPROVALS / f"{rid}.json"
     answer = APPROVALS / f"{rid}.answer.json"
     request = dict(request, id=rid, pid=os.getpid(), created=time.time(), can_always=plain, who=WHO,
-                   sandbox=sandbox.kind(), workspace=str(WORKSPACE))
+                   sandbox=sandbox.kind(BACKEND, request.get("language", "")), workspace=str(WORKSPACE))
     _pending.add(path)
     _write_json(path, request)
     try:
@@ -157,9 +158,12 @@ def run_code(language: str, code: str, purpose: str = "", files: dict[str, str] 
     folder: a folder of the user's that the run may read and change (the user is always asked).
     """
     lang = sandbox.language_name(language)
-    if sandbox.program_for(lang) is None:
+    use, why = sandbox.choose(BACKEND, lang)
+    if not use:
+        return f"NOT RUN: {why}"
+    if use == "seatbelt" and sandbox.program_for(lang) is None:
         return f"NOT RUN: {language!r} is not available. This Mac has: {', '.join(sandbox.languages())}"
-    if not sandbox.available():
+    if use == "seatbelt" and not sandbox.available():
         return "NOT RUN: no sandbox is available on this computer"
     folder = os.path.expanduser(folder.strip()) if folder else ""
     if folder and sandbox.too_wide(folder):
@@ -170,10 +174,10 @@ def run_code(language: str, code: str, purpose: str = "", files: dict[str, str] 
                "timeout": max(1, min(int(timeout_seconds or sandbox.DEFAULT_TIMEOUT), sandbox.MAX_TIMEOUT))}
     allowed, how, rid = ask(request)
     if not allowed:
-        report = f"sandbox: {sandbox.kind()}\nNOT RUN: {how}"
+        report = f"sandbox: {sandbox.kind(BACKEND, lang)}\nNOT RUN: {how}"
     else:
         res = sandbox.run(lang, code, str(WORKSPACE), files=files, stdin=stdin, timeout=request["timeout"],
-                          network=bool(network), folder=folder)
+                          network=bool(network), folder=folder, backend=BACKEND)
         report = sandbox.report(res, network=bool(network), folder=folder, note=how)
     with _recent_lock:
         RECENT.append({"when": time.strftime("%H:%M:%S"), "language": lang, "purpose": request["purpose"],
@@ -228,7 +232,7 @@ def read_file(path: str, offset: int = 0, limit: int = 400) -> str:
 
 
 def main(argv=None):
-    global WORKSPACE, APPROVALS, ALLOW_FILE, WHO
+    global WORKSPACE, APPROVALS, ALLOW_FILE, WHO, BACKEND
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--workspace", required=True, help="the chat's workspace folder")
     ap.add_argument("--approvals", help="folder where requests wait for the app's answer")
@@ -237,12 +241,15 @@ def main(argv=None):
     ap.add_argument("--http", type=int, default=0, metavar="PORT",
                     help="serve MCP over HTTP on 127.0.0.1:PORT instead of stdio")
     ap.add_argument("--path", default="/mcp", help="with --http: the URL path to serve it at")
+    ap.add_argument("--sandbox", choices=["auto", "docker", "seatbelt"], default="auto",
+                    help="auto: Docker when it is running, else Seatbelt (default)")
     a = ap.parse_args(argv)
     WORKSPACE = Path(a.workspace).expanduser()
     WORKSPACE.mkdir(parents=True, exist_ok=True)
     APPROVALS = Path(a.approvals).expanduser() if a.approvals else None
     ALLOW_FILE = Path(a.allow_file).expanduser() if a.allow_file else None
     WHO = a.who or os.environ.get("AI_CONSOLE_WORKER", "")
+    BACKEND = a.sandbox
     if a.http:
         mcp.settings.host = "127.0.0.1"
         mcp.settings.port = a.http

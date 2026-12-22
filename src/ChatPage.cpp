@@ -625,8 +625,25 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent) {
         if (!m_messagesPath.isEmpty())
             QDesktopServices::openUrl(QUrl::fromLocalFile(commands::codeRunnerPaths(m_messagesPath).workspace));
     });
+    m_sandboxLine = new QLabel;
+    m_sandboxLine->setObjectName("sandboxLine");
+    m_sandboxLine->setWordWrap(true);
+    m_sandboxLine->setTextFormat(Qt::RichText);
+    chatCol->addWidget(m_sandboxLine);
+    m_startDocker = new QPushButton("Start Docker");
+    m_startDocker->setObjectName("startDocker");
+    m_startDocker->setFlat(true);
+    m_startDocker->setToolTip("Open Docker Desktop (the app never starts it by itself). Runs use Docker once it "
+                              "is running; until then they use macOS Seatbelt.");
+    connect(m_startDocker, &QPushButton::clicked, this, [this] {
+        QProcess::startDetached(QStringLiteral("/usr/bin/open"), {QStringLiteral("-a"), QStringLiteral("Docker")});
+        m_dockerWatch = 30;                   // look every 3 s for a minute and a half
+        m_startDocker->setText("Starting Docker…");
+        m_startDocker->setEnabled(false);
+    });
     auto *runCodeButtons = new QHBoxLayout;
     runCodeButtons->setContentsMargins(0, 0, 0, 0);
+    runCodeButtons->addWidget(m_startDocker);
     runCodeButtons->addWidget(m_askAgain);
     runCodeButtons->addWidget(m_openWorkspace);
     runCodeButtons->addStretch(1);
@@ -2240,10 +2257,43 @@ void ChatPage::drawRunCode() {
     m_runCodeNote->setText(!on    ? QStringLiteral("Off: the model can't run code in this chat.")
                            : always ? QStringLiteral("Runs go ahead without asking (you chose Always for this chat). "
                                                      "Network or one of your folders still asks.")
-                                    : QStringLiteral("Each run asks you first, on the Runs tab. macOS Seatbelt: no "
-                                                     "network, none of your files, writes only to this chat's workspace."));
+                                    : QStringLiteral("Each run asks you first, on the Runs tab: no network, none of "
+                                                     "your files, writes only to this chat's workspace."));
     m_askAgain->setVisible(always);
     m_openWorkspace->setVisible(on && QFileInfo(p.workspace).isDir());
+    // Which sandbox the runs use (Settings → Programs and folders), and whether Docker is up.
+    const QString pref = settings::current().sandbox;
+    if (on && pref != QLatin1String("seatbelt"))
+        probeDocker();
+    const QString sub = style::subtleColor();
+    QString line;
+    bool offerStart = false;
+    if (!on) {
+        line.clear();
+    } else if (pref == QLatin1String("seatbelt")) {
+        line = QStringLiteral("Sandbox: <b>macOS Seatbelt</b> <span style='color:%1'>(chosen in Settings)</span>").arg(sub);
+    } else if (m_dockerState.isEmpty()) {
+        line = QStringLiteral("<span style='color:%1'>Sandbox: looking for Docker…</span>").arg(sub);
+    } else if (m_dockerState == QLatin1String("running")) {
+        line = QStringLiteral("Sandbox: <b>Docker</b> <span style='color:%1'>(running: each run in a Linux "
+                              "container; zsh in Seatbelt)</span>").arg(sub);
+    } else if (pref == QLatin1String("docker")) {
+        line = m_dockerState == QLatin1String("stopped")
+                   ? QStringLiteral("Sandbox: <b>Docker only</b>, and Docker is not running: runs are refused "
+                                    "until it is.")
+                   : QStringLiteral("Sandbox: <b>Docker only</b>, but Docker is not installed: runs are refused. "
+                                    "Choose Automatic in Settings.");
+        offerStart = m_dockerState == QLatin1String("stopped");
+    } else {
+        line = m_dockerState == QLatin1String("stopped")
+                   ? QStringLiteral("Sandbox: <b>macOS Seatbelt</b> <span style='color:%1'>(Docker is installed "
+                                    "but not running)</span>").arg(sub)
+                   : QStringLiteral("Sandbox: <b>macOS Seatbelt</b>");
+        offerStart = m_dockerState == QLatin1String("stopped");
+    }
+    m_sandboxLine->setText(line);
+    m_sandboxLine->setVisible(!line.isEmpty());
+    m_startDocker->setVisible(offerStart || m_dockerWatch > 0);
     m_runsEmpty->setVisible(m_runs.isEmpty());
     m_runsEmpty->setText(on ? QStringLiteral("No runs yet. When the model runs code in the sandbox, it shows here "
                                              "first, for you to allow or deny, and then with its output.")
@@ -2889,4 +2939,35 @@ void ChatPage::drawJob() {
         QScrollBar *b = m_jobScroll->verticalScrollBar();
         b->setValue(atEnd ? b->maximum() : at);
     });
+}
+
+// Docker's state, for the Chat tab's Run code section: `docker info` answers
+// only while its daemon runs. Never starts it.
+void ChatPage::probeDocker(bool now) {
+    const qint64 at = QDateTime::currentMSecsSinceEpoch();
+    const int every = m_dockerWatch > 0 ? 3000 : 15000;
+    if ((m_dockerProbe && m_dockerProbe->state() != QProcess::NotRunning) || (!now && at - m_dockerCheckedAt < every))
+        return;
+    m_dockerCheckedAt = at;
+    const QString cli = commands::findDocker();
+    if (cli.isEmpty()) {
+        m_dockerState = QStringLiteral("missing");
+        return;
+    }
+    if (!m_dockerProbe) {
+        m_dockerProbe = new QProcess(this);
+        connect(m_dockerProbe, &QProcess::finished, this, [this](int code, QProcess::ExitStatus st) {
+            const bool up = st == QProcess::NormalExit && code == 0 &&
+                            !m_dockerProbe->readAllStandardOutput().trimmed().isEmpty();
+            m_dockerProbe->readAllStandardError();
+            m_dockerState = up ? QStringLiteral("running") : QStringLiteral("stopped");
+            if (m_dockerWatch > 0 && (up || --m_dockerWatch == 0)) {
+                m_dockerWatch = 0;
+                m_startDocker->setText("Start Docker");
+                m_startDocker->setEnabled(true);
+            }
+            drawRunCode();
+        });
+    }
+    m_dockerProbe->start(cli, {QStringLiteral("info"), QStringLiteral("--format"), QStringLiteral("{{.ServerVersion}}")});
 }

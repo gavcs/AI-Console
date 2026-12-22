@@ -345,6 +345,17 @@ inline Command remoteServiceCommand(const QString &host, int localPort, const Se
 // Where the `claude` CLI is, or empty: $AI_CONSOLE_CLAUDE, then the one chosen
 // in the settings, then the same search as python/claude_agent.py (PATH, the
 // usual install folders, the copy bundled with the VS Code extension).
+// The docker CLI (Docker Desktop's, Homebrew's, or on PATH); empty if none.
+inline QString findDocker() {
+    const QByteArray override = qgetenv("AI_CONSOLE_DOCKER");
+    if (!override.isEmpty())
+        return QString::fromLocal8Bit(override);
+    QStringList dirs = environment().value(QStringLiteral("PATH")).split(':');
+    dirs << QStringLiteral("/usr/local/bin") << QStringLiteral("/opt/homebrew/bin")
+         << QStringLiteral("/Applications/Docker.app/Contents/Resources/bin");
+    return QStandardPaths::findExecutable(QStringLiteral("docker"), dirs);
+}
+
 inline QString findClaude() {
     const QByteArray override = qgetenv("AI_CONSOLE_CLAUDE");
     if (!override.isEmpty())

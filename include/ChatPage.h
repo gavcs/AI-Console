@@ -174,6 +174,7 @@ private:
     void markApprovalGone(const QString &id, const QString &why);
     void updateApprovalChip();                // the transcript's "waiting for you" line
     void drawRunCode();                       // the Chat tab's "Run code" note, the Runs tab's empty line
+    void probeDocker(bool now = false);       // is Docker running? (at most every 15 s unless `now`)
     void addToolCall(const QString &name, const QJsonValue &arguments, const QString &id = QString());   // "⚙ Bash  make test"
     void addToolResult(const QJsonValue &content, const QString &id = QString());   // its first lines; Show all for the rest
     void appendAnswer(const QString &text);
@@ -263,6 +264,12 @@ private:
     QLabel         *m_runCodeNote  = nullptr;
     QPushButton    *m_askAgain     = nullptr; // forget "Always for this chat"
     QPushButton    *m_openWorkspace = nullptr;
+    QLabel         *m_sandboxLine  = nullptr; // which sandbox runs use, and Docker's state
+    QPushButton    *m_startDocker  = nullptr;
+    QProcess       *m_dockerProbe  = nullptr; // `docker info`, now and then
+    QString         m_dockerState;            // "running", "stopped", "missing" ("" = not known yet)
+    qint64          m_dockerCheckedAt = 0;    // ms since epoch
+    int             m_dockerWatch  = 0;       // after Start Docker: checks left, every few seconds
     QFileSystemWatcher *m_approvalWatch = nullptr;
     struct Run {
         QString      callId;                  // the model's tool call (empty: a worker's run)

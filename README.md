@@ -401,7 +401,22 @@ Tick **Run code in a sandbox** (in the start page's MCP servers box, or under
 Python (the app's own, with its packages), bash, sh, zsh, JavaScript (if
 Node is installed), Ruby and Perl. Its workers get it too. Nothing has to be
 installed: the sandbox is macOS's own, **Seatbelt** (`sandbox-exec`, what the
-App Store sandbox is built on).
+App Store sandbox is built on), unless Docker is running.
+
+**Docker.** If you have Docker Desktop and it is running, runs use it instead:
+each program runs in a container of a small official image for its language
+(`python:3.13-slim`, `node:22-slim`, `ruby:3.3-slim`, `perl:5-slim`,
+`debian:stable-slim` for bash and sh; fetched the first time it is needed),
+with no network, a read-only system, your user id rather than root, no Linux
+capabilities, a 256 MB `/tmp`, the same memory, process and time limits, and
+only the chat's workspace mounted (and a folder you allow for a run, at its
+own path). It runs in Docker's Linux VM, apart from this Mac's system. The app
+never starts Docker: when it is installed but not running, runs use Seatbelt
+and the chat's **Run code** section offers **Start Docker**. **Settings →
+Programs and folders → Code runner sandbox** chooses Automatic (the default),
+Docker only (runs are refused while Docker is not running) or macOS Seatbelt
+only. zsh always runs in Seatbelt. Each run's result says which sandbox ran it,
+and why when Docker was not used.
 
 **Every run asks you first.** The panel opens on its **Runs** tab, where the
 run's card shows the program, what the model says it is for, which worker
@@ -442,8 +457,8 @@ memory for all its processes together, files of at most 200 MB, and 64
 processes. When a run ends, everything it started is stopped, even a process
 that detached itself. Each result starts with the sandbox it ran in.
 
-Seatbelt is the first of three sandboxes planned: Docker, when it is already
-running, and Apple's own containers on macOS 26 and later will follow.
+Apple's own containers, on macOS 26 and later, are planned as a third
+sandbox.
 
 ## Appearance
 
@@ -682,9 +697,9 @@ folder the first time the app starts (nothing already there is overwritten).
 - A model may call any tool of the MCP servers in the session, without
   asking each time. Tick only what you would let it use.
 - The code runner asks before each run, unless you chose Always for the
-  chat. Its sandbox (Seatbelt) keeps a run away from your files and the
-  network, but it is not a virtual machine: a run shares this Mac's kernel,
-  and what you allow on a card (the network, a folder) it really gets.
+  chat. Its sandbox keeps a run away from your files and the network. Seatbelt
+  is not a virtual machine: a run shares this Mac's kernel; Docker runs it in
+  a Linux VM. What you allow on a card (the network, a folder) it really gets.
 - An API key entered in Settings is stored as plain text in `settings.json`.
 - Conversations, including attached images and tool results, are stored
   unencrypted in the data folder.
@@ -770,7 +785,7 @@ or network is needed and none of your settings are touched. See [tests/README.md
 | `python/gen_script.py` | "Write a script with Claude": runs `claude -p` with the agent contract as system prompt and saves the result. |
 | `python/service_watch.sh` | What a server's **Start** button runs when the server needs a background service: checks whether it is listening, starts it if not, prints what it reports about itself, copies new lines from its log, and keeps watching. Runs directly for a local service, or on the remote host through ssh. When the app closes it is told to stop the service it started. |
 | `python/mcp_files.py` | The read-only files MCP server behind the `files` preset. |
-| `python/sandbox.py`, `python/mcp_sandbox.py` | The code runner: the Seatbelt profile, limits and clean-up of one run, and the MCP server that asks you (through files in the chat's `approvals/` folder) before each run. |
+| `python/sandbox.py`, `python/mcp_sandbox.py` | The code runner: one run in Docker or Seatbelt (the profile, limits, clean-up), and the MCP server that asks you (through files in the chat's `approvals/` folder) before each run. |
 | `python/ghidra_bridge.py` | Helper used by the Ghidra preset: starts the GhidraMCP bridge pointed at one specific Ghidra. |
 | `presets/*.json` | Ready-made server entries offered in the Add dialog. |
 | `include/Settings.h` | The settings and the provider presets. |

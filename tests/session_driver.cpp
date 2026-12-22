@@ -512,6 +512,12 @@ static void checkCodeRunner() {
     check(runner["args"].toArray().contains(p.workspace) && runner["args"].toArray().contains(p.approvals) &&
               runner["tool_timeout"].toInt() >= 900 && runner["args"][0].toString().endsWith("mcp_sandbox.py"),
           "a chat with Run code gets the code runner, with its workspace and approvals in the chat's folder");
+    {
+        const QJsonArray a = runner["args"].toArray();
+        const QStringList args = QVariant(a.toVariantList()).toStringList();
+        check(args.contains("--sandbox") && args.value(args.indexOf("--sandbox") + 1) == "auto",
+              "...and the sandbox chosen in Settings (Automatic at first)");
+    }
     c.runCode = false;
     servers = readJson(commands::writeSessionConfig(c, messages))["mcp_servers"].toArray();
     check(std::none_of(servers.begin(), servers.end(), [](const QJsonValue &s) { return s["name"] == "sandbox"; }),
@@ -530,6 +536,22 @@ static void checkCodeRunner() {
     chat.begin(c, Command{"python3", {"-c", kRunAgent}, {}, {}}, env, messages);
     auto *box = chat.findChild<QCheckBox *>("chatRunCode");
     check(box && box->isChecked() && QFileInfo(p.approvals).isDir(), "the Chat tab shows Run code ticked");
+    {
+        auto *line = chat.findChild<QLabel *>("sandboxLine");
+        auto *start = chat.findChild<QPushButton *>("startDocker");
+        check(waitFor([&] { return line->text().contains("Docker is installed but not running"); }, 5000) &&
+                  !start->isHidden() && line->text().contains("macOS Seatbelt"),
+              "with Docker installed but not running, runs use Seatbelt, and Start Docker is offered");
+        const QString saved = settings::current().sandbox;
+        settings::current().sandbox = "seatbelt";
+        check(waitFor([&] { return line->text().contains("chosen in Settings"); }, 3000) && start->isHidden(),
+              "with Seatbelt chosen in Settings, it says so, and offers no Docker");
+        settings::current().sandbox = "docker";
+        check(waitFor([&] { return line->text().contains("Docker only") && line->text().contains("refused"); }, 3000) &&
+                  !start->isHidden(),
+              "with Docker only and Docker not running, it says runs are refused");
+        settings::current().sandbox = saved;
+    }
     auto *log = chat.findChild<QPlainTextEdit *>("log");
     check(log && inside(log, "sidePanel") && !inside(log, "transcriptColumn"),
           "the agent's log is on the panel's Log tab, not under the chat");

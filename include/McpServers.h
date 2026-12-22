@@ -574,7 +574,8 @@ inline QJsonObject codeRunnerServer(const QString &messagesPath) {
                        {"transport", "stdio"},
                        {"command", pythonProgram()},
                        {"args", QJsonArray{pythonDir() + "/mcp_sandbox.py", "--workspace", p.workspace,
-                                           "--approvals", p.approvals, "--allow-file", p.allowFile}},
+                                           "--approvals", p.approvals, "--allow-file", p.allowFile,
+                                           "--sandbox", settings::current().sandbox}},
                        {"tool_timeout", 1000}};   // a run waits for your answer (up to 15 minutes), then runs
 }
 

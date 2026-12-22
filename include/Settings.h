@@ -67,6 +67,8 @@ struct AppSettings {
     QString     theme;          // a style::themes() id (Style.h); unknown = the first theme
     QString     appearance;     // "system" (follow macOS), "light" or "dark"
     int         recentHours = 24;   // the folded sidebar lists the chats used in this many hours (0 = none)
+    QString     sandbox = QStringLiteral("auto");   // the code runner's: "auto" (Docker when running, else
+                                                    // Seatbelt), "docker" or "seatbelt"
     bool        setupDone = false;   // the first-run setup window was finished (or skipped)
 };
 
@@ -226,6 +228,8 @@ inline AppSettings load() {
     text("appearance", &s.appearance);
     if (o.contains("recentHours"))
         s.recentHours = qBound(0, o["recentHours"].toInt(24), 24 * 30);
+    if (const QString sb = o["sandbox"].toString(); sb == "docker" || sb == "seatbelt" || sb == "auto")
+        s.sandbox = sb;
     if (o.contains("providers")) {
         s.providers.clear();
         for (const QJsonValue &v : o["providers"].toArray()) {
@@ -278,6 +282,7 @@ inline bool save(const AppSettings &s, QString *error = nullptr) {
                         {"theme", s.theme},
                         {"appearance", s.appearance},
                         {"recentHours", s.recentHours},
+                        {"sandbox", s.sandbox},
                         {"setupDone", s.setupDone}};
     QSaveFile f(path());
     // API keys are in this file: readable by you only.

@@ -37,6 +37,7 @@ private:
     QButtonGroup   *m_themes   = nullptr;
     QComboBox      *m_appearance = nullptr;
     QSpinBox       *m_recentHours = nullptr;   // recent chats on the folded sidebar
+    QComboBox      *m_sandbox     = nullptr;   // the code runner's sandbox
     ProvidersPanel *m_providers = nullptr;
     bool            m_runSetup  = false;
     QLineEdit      *m_python   = nullptr;

@@ -1,9 +1,19 @@
 #!/usr/bin/env python3
 """Run a model's code in a sandbox, with limits. Used by mcp_sandbox.py.
 
-For now the sandbox is macOS's own, Seatbelt (`sandbox-exec`, the mechanism
-the App Store sandbox is built on): nothing to install. The profile denies
-everything by default and then allows only what running a program needs:
+Two sandboxes, chosen per run (`backend`): "auto" uses Docker when Docker is
+already running (it is never started from here) and the language has an
+image, and Seatbelt otherwise; "docker" or "seatbelt" use only that one.
+
+Docker: a container of a small official image for the language (pulled the
+first time), with no network, a read-only system, your user id (not root), no
+Linux capabilities, a 256 MB /tmp, memory, CPU and process limits, and only
+the chat's workspace (and a folder the user allowed for the run) mounted. It
+runs in Docker's Linux VM, so it does not share this Mac's kernel.
+
+Seatbelt is macOS's own (`sandbox-exec`, the mechanism the App Store sandbox
+is built on): nothing to install. The profile denies everything by default
+and then allows only what running a program needs:
 
   - reading the system (/usr, /System, ...) and the interpreter's own folder;
   - reading and writing the chat's workspace folder (its HOME and TMPDIR);
@@ -25,6 +35,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import contextlib
 import threading
 import time
 import uuid
@@ -68,8 +79,74 @@ def available() -> bool:
     return sys.platform == "darwin" and os.access(SANDBOX_EXEC, os.X_OK)
 
 
-def kind() -> str:
-    return "macOS Seatbelt" if available() else "none"
+# ---- Docker -------------------------------------------------------------------
+
+DOCKER_IMAGES = {                       # language: (image, its program)
+    "python":     ("python:3.13-slim", "python3"),
+    "javascript": ("node:22-slim", "node"),
+    "ruby":       ("ruby:3.3-slim", "ruby"),
+    "perl":       ("perl:5-slim", "perl"),
+    "bash":       ("debian:stable-slim", "bash"),
+    "sh":         ("debian:stable-slim", "sh"),
+}
+DOCKER_PATHS = ["/usr/local/bin", "/opt/homebrew/bin", "/Applications/Docker.app/Contents/Resources/bin"]
+_docker_seen: tuple[float, str] = (0.0, "")
+
+
+def docker_cli() -> str | None:
+    override = os.environ.get("AI_CONSOLE_DOCKER")
+    if override:
+        return override
+    return shutil.which("docker", path=os.pathsep.join(DOCKER_PATHS + os.environ.get("PATH", "").split(os.pathsep)))
+
+
+def docker_state() -> str:
+    """"running", "stopped" (installed, not running) or "missing". Asked at most every 10 s."""
+    global _docker_seen
+    if time.monotonic() - _docker_seen[0] < 10 and _docker_seen[1]:
+        return _docker_seen[1]
+    cli = docker_cli()
+    state = "missing"
+    if cli:
+        try:
+            r = subprocess.run([cli, "info", "--format", "{{.ServerVersion}}"], capture_output=True, text=True,
+                               timeout=8)
+            state = "running" if r.returncode == 0 and r.stdout.strip() else "stopped"
+        except (OSError, subprocess.SubprocessError):
+            state = "stopped"
+    _docker_seen = (time.monotonic(), state)
+    return state
+
+
+def choose(backend: str, language: str) -> tuple[str, str]:
+    """Which sandbox runs `language`: ("docker" | "seatbelt", why), or ("", why it can't run)."""
+    lang = language_name(language)
+    if backend == "seatbelt":
+        return "seatbelt", ""
+    state = docker_state()
+    if backend == "docker":
+        if state != "running":
+            return "", ("Docker is not running: start Docker Desktop, or set the code runner's sandbox to "
+                        "Automatic in Settings" if state == "stopped" else "Docker is not installed")
+        if lang not in DOCKER_IMAGES:
+            return "", f"Docker can't run {language!r} here: it has {', '.join(DOCKER_IMAGES)}"
+        return "docker", ""
+    if state == "running" and lang in DOCKER_IMAGES:
+        return "docker", ""
+    why = "Docker is not running" if state == "stopped" else ""
+    if state == "running":
+        why = f"Docker has no image for {lang}"
+    return "seatbelt", why
+
+
+def kind(backend: str = "seatbelt", language: str = "python") -> str:
+    """The sandbox a run would use, by name: "Docker · python:3.13-slim", "macOS Seatbelt"."""
+    use, _ = choose(backend, language)
+    if use == "docker":
+        return f"Docker · {DOCKER_IMAGES[language_name(language)][0]}"
+    if use == "seatbelt":
+        return "macOS Seatbelt" if available() else "none"
+    return "none"
 
 
 def language_name(language: str) -> str:
@@ -183,6 +260,7 @@ class RunResult:
     changed: list[tuple[str, int]] = field(default_factory=list)   # files new or changed, with sizes
     sandbox: str = ""
     error: str = ""                      # it could not be run at all
+    note: str = ""                       # why this sandbox and not another ("Docker is not running")
 
 
 def _snapshot(root: Path) -> dict[str, tuple[int, int]]:
@@ -267,14 +345,18 @@ def _reader(stream, sink: list[str], limit: int):
 
 def run(language: str, code: str, workspace: str, *, files: dict[str, str] | None = None, stdin: str = "",
         timeout: float = DEFAULT_TIMEOUT, network: bool = False, folder: str = "",
-        memory_mb: int = MAX_MEMORY_MB) -> RunResult:
-    """Run `code` in `language` inside the sandbox, in `workspace` (made if missing)."""
-    res = RunResult(sandbox=kind())
-    if not available():
+        memory_mb: int = MAX_MEMORY_MB, backend: str = "seatbelt") -> RunResult:
+    """Run `code` in `language` inside a sandbox (see the top), in `workspace` (made if missing)."""
+    lang = language_name(language)
+    use, why = choose(backend, lang)
+    res = RunResult(sandbox=kind(backend, lang), note=why)
+    if not use:
+        res.error = why
+        return res
+    if use == "seatbelt" and not available():
         res.error = "no sandbox is available on this computer (it needs macOS's sandbox-exec)"
         return res
-    lang = language_name(language)
-    program = program_for(lang)
+    program = program_for(lang) if use == "seatbelt" else DOCKER_IMAGES[lang][1]
     if program is None:
         known = ", ".join(languages())
         res.error = f"can't run {language!r} here: the languages this Mac has are {known}"
@@ -303,6 +385,9 @@ def run(language: str, code: str, workspace: str, *, files: dict[str, str] | Non
             res.error = f"{folder} is too wide to hand to the sandbox: choose a folder inside it"
             return res
         writable.append(f)
+    if use == "docker":
+        return _run_docker(res, lang, script, ws, writable, stdin=stdin, network=network, memory_mb=memory_mb,
+                           timeout=max(1.0, min(float(timeout or DEFAULT_TIMEOUT), MAX_TIMEOUT)))
     try:
         prof = profile(str(ws), read=[program_root(program)], write=writable, network=network)
     except ValueError as e:
@@ -394,6 +479,92 @@ def run(language: str, code: str, workspace: str, *, files: dict[str, str] | Non
     return res
 
 
+def _docker(*args: str, timeout: float = 30) -> subprocess.CompletedProcess:
+    return subprocess.run([docker_cli() or "docker", *args], capture_output=True, text=True, timeout=timeout)
+
+
+def _run_docker(res: RunResult, lang: str, script: Path, ws: Path, writable: list[str], *, stdin: str,
+                network: bool, memory_mb: int, timeout: float) -> RunResult:
+    image, program = DOCKER_IMAGES[lang]
+    cli = docker_cli() or "docker"
+    try:
+        if _docker("image", "inspect", image).returncode != 0:
+            pulled = _docker("pull", image, timeout=900)
+            if pulled.returncode != 0:
+                res.error = f"Docker could not get the image {image}: " + \
+                    (pulled.stderr.strip().splitlines() or ["no reason given"])[-1]
+                return res
+            res.note = (res.note + "; " if res.note else "") + f"fetched {image} first"
+    except (OSError, subprocess.SubprocessError) as e:
+        res.error = f"Docker did not answer ({type(e).__name__})"
+        return res
+    name = "aiconsole-run-" + uuid.uuid4().hex[:12]
+    mounts = ["-v", f"{ws}:{ws}"]
+    for f in writable:
+        mounts += ["-v", f"{f}:{f}"]                   # at the same path, so the code can name it as the user does
+    cmd = [cli, "run", "--name", name, "-i",
+           "--network", "bridge" if network else "none",
+           "--read-only", "--tmpfs", "/tmp:rw,size=256m",
+           "--user", f"{os.getuid()}:{os.getgid()}",
+           "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+           "--pids-limit", str(MAX_PROCESSES), "--memory", f"{memory_mb}m", "--memory-swap", f"{memory_mb}m",
+           "--cpus", "2", "--ulimit", f"fsize={MAX_FILE_MB << 20}",
+           *mounts, "-w", str(ws),
+           "-e", f"HOME={ws}", "-e", "TMPDIR=/tmp", "-e", "LANG=C.UTF-8", "-e", "PYTHONUNBUFFERED=1",
+           "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", "TERM=dumb",
+           # (stopped from inside too, should this server go away before it)
+           image, "timeout", "-s", "KILL", str(int(timeout) + 5), program, str(script)]
+    before = _snapshot(ws)
+    start = time.monotonic()
+    try:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError as e:
+        res.error = f"could not start Docker: {e}"
+        return res
+    out: list[str] = []
+    err: list[str] = []
+    readers = [threading.Thread(target=_reader, args=(proc.stdout, out, MAX_OUTPUT), daemon=True),
+               threading.Thread(target=_reader, args=(proc.stderr, err, MAX_OUTPUT), daemon=True)]
+    for t in readers:
+        t.start()
+    try:
+        if stdin:
+            proc.stdin.write(stdin.encode("utf-8"))
+        proc.stdin.close()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        res.stopped = f"time limit ({timeout:g} s)"
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            _docker("kill", name, timeout=20)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=20)
+    for t in readers:
+        t.join(timeout=2)
+    res.seconds = time.monotonic() - start
+    res.exit_code = proc.returncode
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        state = _docker("inspect", "-f", "{{.State.OOMKilled}} {{.State.ExitCode}}", name).stdout.split()
+        if state and state[0] == "true" and not res.stopped:
+            res.stopped = f"memory limit ({memory_mb} MB)"
+        if len(state) > 1 and state[1].lstrip("-").isdigit():
+            res.exit_code = int(state[1])
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        _docker("rm", "-f", name, timeout=30)
+    # Docker's own failures (not the program's) say "docker:" on stderr with exit code 125.
+    if res.exit_code == 125 and "".join(err).lstrip().startswith("docker:"):
+        res.error = "Docker refused to run it: " + "".join(err).strip().splitlines()[0][:300]
+        return res
+    res.stdout = "".join(out)
+    res.stderr = "".join(err)
+    for name_, (size, mtime) in sorted(_snapshot(ws).items()):
+        if name_ != script.name and before.get(name_) != (size, mtime):
+            res.changed.append((name_, size))
+    return res
+
+
 def describe(network: bool, folder: str) -> str:
     """What the run may do, in a few words."""
     parts = ["network allowed for this run" if network else "no network"]
@@ -406,6 +577,8 @@ def report(res: RunResult, *, network: bool = False, folder: str = "", note: str
     head = f"sandbox: {res.sandbox} ({describe(network, folder)})"
     if note:
         head += f" · {note}"
+    if res.note:
+        head += f" · {res.note}"
     if res.error:
         return f"{head}\nNOT RUN: {res.error}"
     lines = [head]

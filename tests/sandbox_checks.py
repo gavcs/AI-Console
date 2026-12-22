@@ -167,7 +167,7 @@ async def call(session, tool, **args):
 async def server_checks():
     params = StdioServerParameters(command=sys.executable,
                                    args=[str(ROOT / "python" / "mcp_sandbox.py"), "--workspace", str(TMP / "mcp_ws"),
-                                         "--approvals", str(APPROVALS), "--allow-file", str(ALLOW),
+                                         "--approvals", str(APPROVALS), "--sandbox", "seatbelt", "--allow-file", str(ALLOW),
                                          "--who", "Test worker"])
     ap = Approver()
     async with stdio_client(params) as (r, w), ClientSession(r, w) as s:
@@ -235,7 +235,7 @@ async def lifetime_checks():
         f.unlink()
     ALLOW.unlink(missing_ok=True)
     proc = subprocess.Popen([sys.executable, str(ROOT / "python" / "mcp_sandbox.py"), "--workspace", str(TMP / "mcp_ws"),
-                             "--approvals", str(APPROVALS)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             "--approvals", str(APPROVALS), "--sandbox", "seatbelt"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL)
     init = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
             "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}
@@ -259,7 +259,7 @@ async def lifetime_checks():
     number = port.getsockname()[1]
     port.close()
     srv = subprocess.Popen([sys.executable, str(ROOT / "python" / "mcp_sandbox.py"), "--workspace", str(TMP / "mcp_ws"),
-                            "--approvals", str(APPROVALS), "--http", str(number), "--path", "/p/mcp"],
+                            "--approvals", str(APPROVALS), "--sandbox", "seatbelt", "--http", str(number), "--path", "/p/mcp"],
                            stderr=subprocess.DEVNULL)
     try:
         for _ in range(100):
@@ -323,7 +323,79 @@ def wiring_checks():
           "a worker's runs say which worker asks")
 
 
+def docker_checks():
+    """Docker (a stand-in CLI): chosen when running, with its limits on the command line; Seatbelt when not."""
+    state = TMP / "fake_docker"
+    os.environ["AI_CONSOLE_DOCKER"] = str(ROOT / "tests" / "fake_docker.py")
+    os.environ["FAKE_DOCKER_DIR"] = str(state)
+
+    def fresh(**env):
+        sandbox._docker_seen = (0.0, "")       # (it remembers Docker's state for 10 s)
+        for k in ("FAKE_DOCKER_DOWN", "FAKE_DOCKER_OOM"):
+            os.environ.pop(k, None)
+        os.environ.update(env)
+
+    def runs():
+        calls = [json.loads(line) for line in open(state / "calls.jsonl")] if (state / "calls.jsonl").exists() else []
+        return [c for c in calls if c[:1] == ["run"]], calls
+
+    ws = TMP / "docker_ws"
+    fresh()
+    r = sandbox.run("python", "import os; print('in docker', os.environ['HOME'])", str(ws), backend="auto")
+    (run_args, *_), calls = runs()
+    opt = lambda name: run_args[run_args.index(name) + 1] if name in run_args else None   # noqa: E731
+    mounts = [run_args[i + 1] for i, a in enumerate(run_args) if a == "-v"]
+    real_ws = os.path.realpath(ws)
+    check(r.exit_code == 0 and "in docker" in r.stdout and r.sandbox == "Docker · python:3.13-slim",
+          "with Docker running, Automatic runs the code in Docker, and says so")
+    check(["pull", "python:3.13-slim"] in calls and "fetched python:3.13-slim first" in sandbox.report(r),
+          "...fetching the language's image the first time")
+    check(opt("--network") == "none" and "--read-only" in run_args and opt("--user") == f"{os.getuid()}:{os.getgid()}"
+          and opt("--cap-drop") == "ALL" and opt("--security-opt") == "no-new-privileges"
+          and opt("--pids-limit") == "64" and opt("--memory") == "2048m" and opt("--memory-swap") == "2048m"
+          and opt("--tmpfs").startswith("/tmp:") and mounts == [f"{real_ws}:{real_ws}"]
+          and "-p" not in run_args and "--privileged" not in run_args,
+          "no network, a read-only system, your user id, no capabilities, limits, only the workspace mounted")
+    check(["rm", "-f", opt("--name")] in calls, "the container is removed afterwards")
+    calls_before = len(calls)
+    sandbox.run("python", "print(1)", str(ws), backend="auto")
+    check(not any(c[:1] == ["pull"] for c in runs()[1][calls_before:]), "the image is fetched only once")
+
+    folder = TMP / "docker_folder"
+    folder.mkdir(exist_ok=True)
+    sandbox.run("sh", "echo hi", str(ws), backend="auto", network=True, folder=str(folder))
+    last = runs()[0][-1]
+    check(last[last.index("--network") + 1] == "bridge"
+          and f"{os.path.realpath(folder)}:{os.path.realpath(folder)}" in last,
+          "a run allowed the network and a folder gets them, the folder at its own path")
+
+    t0 = time.monotonic()
+    r = sandbox.run("python", "import time; time.sleep(30)", str(ws), backend="auto", timeout=2)
+    check(r.stopped.startswith("time limit") and time.monotonic() - t0 < 10
+          and any(c[:1] == ["kill"] for c in runs()[1]), "the time limit stops the container")
+    fresh(FAKE_DOCKER_OOM="1")
+    r = sandbox.run("python", "print(1)", str(ws), backend="auto")
+    check(r.stopped.startswith("memory limit"), "a container killed for memory says so")
+
+    fresh(FAKE_DOCKER_DOWN="1")
+    r = sandbox.run("python", "print('fell back')", str(ws), backend="auto")
+    check(r.sandbox == "macOS Seatbelt" and "fell back" in r.stdout and "Docker is not running" in sandbox.report(r),
+          "with Docker not running, Automatic uses Seatbelt and says why")
+    r = sandbox.run("python", "print(1)", str(ws), backend="docker")
+    check(r.exit_code is None and "Docker is not running" in r.error, "...and Docker only refuses, saying why")
+    fresh()
+    r = sandbox.run("zsh", "echo z", str(ws), backend="auto")
+    check(r.sandbox == "macOS Seatbelt" and "z" in r.stdout, "a language Docker has no image for runs in Seatbelt")
+    n = len(runs()[0])
+    r = sandbox.run("python", "print('sb')", str(ws), backend="seatbelt")
+    check(r.sandbox == "macOS Seatbelt" and len(runs()[0]) == n, "Seatbelt only never uses Docker")
+    for k in ("AI_CONSOLE_DOCKER", "FAKE_DOCKER_DIR", "FAKE_DOCKER_DOWN", "FAKE_DOCKER_OOM"):
+        os.environ.pop(k, None)
+    sandbox._docker_seen = (0.0, "")
+
+
 sandbox_checks()
+docker_checks()
 asyncio.run(server_checks())
 asyncio.run(lifetime_checks())
 wiring_checks()

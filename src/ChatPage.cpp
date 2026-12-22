@@ -49,6 +49,7 @@
 #include <functional>
 
 #include "EffortScale.h"
+#include "MarkdownInput.h"
 #include "History.h"
 #include "McpServers.h"
 #include "MessageView.h"
@@ -243,6 +244,18 @@ public:
     }
 
 protected:
+    // Tab is taken before keyPressEvent (it moves to the next control): a list item's comes here first.
+    bool event(QEvent *e) override {
+        if (e->type() == QEvent::KeyPress) {
+            auto *k = static_cast<QKeyEvent *>(e);
+            if ((k->key() == Qt::Key_Tab || k->key() == Qt::Key_Backtab) && mdinput::key(this, k)) {
+                k->accept();
+                return true;
+            }
+        }
+        return QPlainTextEdit::event(e);
+    }
+
     void keyPressEvent(QKeyEvent *e) override {
         const bool enter = e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter;
         if (enter && !(e->modifiers() & Qt::ShiftModifier)) {
@@ -250,7 +263,17 @@ protected:
                 onSubmit();
             return;
         }
+        if (mdinput::key(this, e))                // lists, ⌘B / ⌘I (see MarkdownInput.h)
+            return;
         QPlainTextEdit::keyPressEvent(e);
+    }
+
+    void insertFromMimeData(const QMimeData *source) override {
+        const QString md = mdinput::pastedMarkdown(source);
+        if (md.isEmpty())
+            QPlainTextEdit::insertFromMimeData(source);
+        else
+            insertPlainText(md);
     }
 
     void resizeEvent(QResizeEvent *e) override {
@@ -1435,9 +1458,15 @@ void ChatPage::addToolResult(const QJsonValue &content, const QString &id) {
         if (o.size() == 1 && o.value(QLatin1String("result")).isString())
             text = o.value(QLatin1String("result")).toString().trimmed();
     }
-    if (Run *run = id.isEmpty() ? nullptr : findRun(id, QString())) {
+    Run *run = id.isEmpty() ? nullptr : findRun(id, QString());
+    if (!run && !id.isEmpty())                // its card may have its report already (from the result file)
+        for (auto it = m_runs.rbegin(); it != m_runs.rend() && !run; ++it)
+            if (it->callId == id)
+                run = &*it;
+    if (run) {
         // A sandbox run: its output is on the Runs tab; here, one line.
-        addRunResult(*run, text);
+        if (!run->done)
+            addRunResult(*run, text);
         addNote(QStringLiteral("↳ %1 (output on the Runs tab)").arg(run->status->text()), true);
         return;
     }
@@ -2359,6 +2388,7 @@ ChatPage::Run &ChatPage::newRun(const QJsonObject &args, const QString &who) {
 void ChatPage::addRunApproval(Run &run, const QJsonObject &req) {
     const QString id = req.value("id").toString();
     run.approvalId = id;
+    run.serverPid = req.value("pid").toInteger();
     run.waiting = true;
     run.card->setProperty("request", id);
     run.card->setObjectName("runCardWaiting");
@@ -2443,6 +2473,19 @@ void ChatPage::checkApprovals() {
     QStringList waiting;
     bool arrived = false;
     for (const QString &name : QDir(dir).entryList({"*.json"}, QDir::Files, QDir::Name)) {
+        if (name.endsWith(QLatin1String(".result.json"))) {
+            // An approved run's report: on its card, even if the model stopped waiting for it.
+            QFile rf(dir + '/' + name);
+            const QString rid = name.chopped(12);
+            if (rf.open(QIODevice::ReadOnly)) {
+                const QString report = QJsonDocument::fromJson(rf.readAll()).object()["report"].toString();
+                if (Run *r = findRun(QString(), rid); r && !r->done && !report.isEmpty())
+                    addRunResult(*r, report);
+            }
+            if (!findRun(QString(), rid) || findRun(QString(), rid)->done)
+                rf.remove();
+            continue;
+        }
         if (name.endsWith(QLatin1String(".answer.json")))
             continue;
         const QString id = name.chopped(5);
@@ -2470,9 +2513,20 @@ void ChatPage::checkApprovals() {
         addRunApproval(*run, req);
         arrived = true;
     }
+    QStringList gone;
     for (const Run &r : std::as_const(m_runs))
-        if (r.waiting && !waiting.contains(r.approvalId))
-            markApprovalGone(r.approvalId, QStringLiteral("No longer waiting: the run was withdrawn or timed out."));
+        if (r.waiting && (!waiting.contains(r.approvalId) || !processAlive(r.serverPid)))
+            gone << r.approvalId;
+    for (const QString &id : gone) {
+        const Run *r = findRun(QString(), id);
+        const bool died = r && waiting.contains(id);
+        QFile::remove(dir + '/' + id + ".json");          // its server is gone: nobody will read these
+        QFile::remove(dir + '/' + id + ".answer.json");
+        markApprovalGone(id, !died ? QStringLiteral("No longer waiting: the run was withdrawn or timed out.")
+                             : r->callId.isEmpty() ? QStringLiteral("No longer waiting: the worker that asked has stopped.")
+                                                   : QStringLiteral("No longer waiting: the model stopped waiting for it, "
+                                                                    "so it was not run."));
+    }
     if (arrived) {
         m_status->setText("waiting for you to approve a run…");
         m_workToggle->setChecked(true);       // it needs you: open the panel on it

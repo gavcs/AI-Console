@@ -429,6 +429,13 @@ What a run can do:
 - one folder of yours, read and write, if you allowed it for that run (never
   your whole home folder, nor anything above it).
 
+The model is asked to wait for a run's result, but it may end its reply
+without (Codex can leave a call running and answer at once). In a Codex chat
+the code runner stays up for the whole chat, as the delegate does, so a run you
+allow after that still runs, and its output still reaches its card; the
+runner's `recent_runs` gives the model the runs it missed. A card whose runner
+has gone (a worker that was stopped, say) stops waiting and says why.
+
 It also gets none of the app's environment (no API keys), and limits: a time
 limit (60 s unless the model asks for more, at most 10 minutes), 2 GB of
 memory for all its processes together, files of at most 200 MB, and 64
@@ -449,6 +456,13 @@ theme's colours while it runs.
 ## Chat
 
 - **Enter** sends, **Shift+Enter** starts a new line.
+- The message box writes Markdown as a notes app does: Shift+Enter in a list
+  starts the next item (`2.` after `1.`, `-` after `-`, `- [ ]` after a
+  checkbox) and ends the list on an empty one, renumbering the items after it;
+  **Tab** / **Shift+Tab** indent and outdent list items (elsewhere Tab moves on
+  to the next control); ⌘B / ⌘I put `**bold**` / `*italic*` around the
+  selection. A list pasted from a web page or another app keeps its numbers
+  and bullets.
 - While a reply is being written, **Send** becomes **Stop** (or press Esc).
   What was written so far is kept, in the transcript and in what the model sees
   next.

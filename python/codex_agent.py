@@ -246,18 +246,22 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
-async def serve_delegate_over_http(servers: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The delegate server (workers), started once for the whole chat and reached over HTTP.
+LONG_LIVED = ("delegate", "sandbox")
+
+
+async def serve_over_http(servers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The app's own servers that hold work in progress, started once for the whole chat and reached
+    over HTTP: the delegate (worker jobs) and the code runner (runs waiting for the user's answer).
 
     Codex opens the session's MCP servers for each message (one `codex exec`
-    each) and closes them when its answer is done; started that way the
-    delegate would end with every message, and so would the worker jobs it is
-    running, its job numbers starting from 1 again. Its address has a random
-    path, and it listens on 127.0.0.1 only.
+    each) and closes them when its answer is done; started that way, a worker
+    job would end with the message that started it (and job numbers start from
+    1 again), and so would a run the user has not answered yet. Their
+    addresses have a random path, and they listen on 127.0.0.1 only.
     """
     out = []
     for s in servers:
-        if s.get("name") != "delegate" or s.get("transport", "stdio") != "stdio" or not s.get("command"):
+        if s.get("name") not in LONG_LIVED or s.get("transport", "stdio") != "stdio" or not s.get("command"):
             out.append(s)
             continue
         port, path = _free_port(), f"/{secrets.token_urlsafe(16)}/mcp"
@@ -276,11 +280,14 @@ async def serve_delegate_over_http(servers: list[dict[str, Any]]) -> list[dict[s
         else:
             proc.poll()
         if proc.returncode is not None:
-            log(f"[mcp] delegate: could not start it over HTTP (exit code {proc.returncode}); "
-                "worker jobs end with each message")
+            log(f"[mcp] {s['name']}: could not start it over HTTP (exit code {proc.returncode}); "
+                "what it is doing ends with each message")
             out.append(s)
             continue
-        out.append({"name": "delegate", "transport": "http", "url": f"http://127.0.0.1:{port}{path}"})
+        entry = {"name": s["name"], "transport": "http", "url": f"http://127.0.0.1:{port}{path}"}
+        if s.get("tool_timeout"):
+            entry["tool_timeout"] = s["tool_timeout"]
+        out.append(entry)
     return out
 
 
@@ -339,7 +346,7 @@ class CodexSession:
         elif self.history.messages:
             self.carry_over = saved.transcript(self.history.messages)
             log(f"[codex] continuing a saved conversation ({len(self.history.messages)} messages) in a new Codex thread")
-        self.servers = await serve_delegate_over_http(self.servers)
+        self.servers = await serve_over_http(self.servers)
         return await self._tool_names()
 
     async def _tool_names(self) -> list[str]:

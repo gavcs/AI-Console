@@ -185,7 +185,11 @@ def main():
     with open(cfg2, "w") as f:
         json.dump({"history": os.path.join(TMP, "codex_hist2", "messages.json"), "label": "Codex",
                    "mcp_servers": [{"name": "delegate", "transport": "stdio", "command": sys.executable,
-                                    "args": [os.path.join(ROOT, "python", "mcp_delegate.py"), "--config", dcfg]}]}, f)
+                                    "args": [os.path.join(ROOT, "python", "mcp_delegate.py"), "--config", dcfg]},
+                                   {"name": "sandbox", "transport": "stdio", "command": sys.executable,
+                                    "args": [os.path.join(ROOT, "python", "mcp_sandbox.py"), "--workspace",
+                                             os.path.join(TMP, "ws"), "--approvals", os.path.join(TMP, "appr")],
+                                    "tool_timeout": 1000}]}, f)
     os.makedirs(os.path.join(TMP, "codex_hist2"), exist_ok=True)
     c = Agent(cfg2)
     c.read_until({"ready"})
@@ -197,10 +201,14 @@ def main():
         argv = runs()[-1]["argv"]
         configs = [argv[i + 1] for i, x in enumerate(argv) if x == "-c"]
         urls += [x for x in configs if x.startswith("mcp_servers.delegate.url=")]
+        sandbox_ok = (any(x.startswith('mcp_servers.sandbox.url="http://127.0.0.1:') for x in configs)
+                      and "mcp_servers.sandbox.tool_timeout_sec=1000" in configs
+                      and not any(x.startswith("mcp_servers.sandbox.command=") for x in configs))
         check(not any(x.startswith("mcp_servers.delegate.command=") for x in configs),
               "with workers, Codex is given the delegate's address, not a command to start it each message")
     check(len(urls) == 2 and urls[0] == urls[1] and '"http://127.0.0.1:' in urls[0],
           "...the same delegate for every message, on this Mac only")
+    check(sandbox_ok, "the code runner too, so a run the user answers after the reply ended still runs")
     check(len(ids) == 2 and ids[0] != ids[1], f"tool calls of different messages have different ids ({ids})")
     c.close()
 

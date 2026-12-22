@@ -267,6 +267,7 @@ private:
     struct Run {
         QString      callId;                  // the model's tool call (empty: a worker's run)
         QString      approvalId;              // its request in the approvals folder, once it asked
+        qint64       serverPid = 0;           // the code runner that asked (gone: nobody waits for it)
         QString      code;
         QFrame      *card    = nullptr;
         QVBoxLayout *layout  = nullptr;

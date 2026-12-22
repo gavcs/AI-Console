@@ -15,15 +15,26 @@ approvals folder and waits for the app to write the answer next to it:
 writes and this server only reads: plain runs then go ahead without asking.
 A run that wants the network or one of your folders asks every time.
 
+Once an approved run is done, its report is also written next to its request
+(<id>.result.json), so the chat shows it even if the model stopped waiting for
+it; recent_runs gives the model the runs of this server it may have missed.
+With --http PORT it serves MCP over HTTP on 127.0.0.1 (at --path) instead of
+stdio: a Codex chat keeps it for the whole chat, so that a run allowed after
+Codex ended its reply still runs.
+
 The same server is handed to a chat's workers, so a worker's runs ask in
 the chat too.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import atexit
+import collections
 import json
 import os
+import signal
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -40,6 +51,9 @@ APPROVALS: Path | None = None
 ALLOW_FILE: Path | None = None
 WHO = ""                          # who asks, shown with the request (a worker's name)
 _pending: set[Path] = set()
+PARENT = os.getppid()             # whoever started it: if it is gone, nobody waits for an answer
+RECENT: collections.deque = collections.deque(maxlen=20)   # the last runs' reports (recent_runs)
+_recent_lock = threading.Lock()
 
 mcp = FastMCP("sandbox", log_level="WARNING", instructions=(
     "Runs code in a sandbox on the user's Mac, in this chat's workspace folder: no network, no access to "
@@ -47,7 +61,8 @@ mcp = FastMCP("sandbox", log_level="WARNING", instructions=(
     "each run in the chat, so say in `purpose` what the run is for. Ask for network or a folder only "
     "when the task needs it. The user has no way to run code in this sandbox themselves: when they ask "
     "for something to run, test or try in it, run it with run_code (they will see it and approve it) "
-    "instead of handing them the code."))
+    "instead of handing them the code. Always wait for run_code to return before you end your reply: the "
+    "user may take a while to approve it. If a run's result never reached you, recent_runs has it."))
 
 
 def _write_json(path: Path, obj) -> None:
@@ -75,13 +90,13 @@ def _cleanup():
 atexit.register(_cleanup)
 
 
-def ask(request: dict) -> tuple[bool, str]:
-    """Ask the user about a run. Returns (allowed, how it was decided)."""
+def ask(request: dict) -> tuple[bool, str, str]:
+    """Ask the user about a run. Returns (allowed, how it was decided, the request's id or "")."""
     plain = not request.get("network") and not request.get("folder")
     if plain and _always_allowed():
-        return True, "allowed for this chat"
+        return True, "allowed for this chat", ""
     if APPROVALS is None:
-        return False, "nobody can approve runs here"
+        return False, "nobody can approve runs here", ""
     APPROVALS.mkdir(parents=True, exist_ok=True)
     rid = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:8]
     path = APPROVALS / f"{rid}.json"
@@ -100,13 +115,15 @@ def ask(request: dict) -> tuple[bool, str]:
                     time.sleep(0.1)          # being written
                     continue
                 if a.get("decision") == "allow":
-                    return True, "allowed for this chat" if a.get("always") else "allowed once"
+                    return True, "allowed for this chat" if a.get("always") else "allowed once", rid
                 why = str(a.get("note") or "").strip()
-                return False, "the user said no" + (f": {why}" if why else "")
+                return False, "the user said no" + (f": {why}" if why else ""), rid
             if not path.exists():            # the app took it back (the chat was stopped)
-                return False, "the request was withdrawn"
+                return False, "the request was withdrawn", rid
+            if os.getppid() != PARENT:       # its client is gone (a worker that was stopped, say)
+                return False, "nobody waits for this run any more", rid
             time.sleep(0.2)
-        return False, f"nobody answered within {APPROVAL_WAIT // 60} minutes"
+        return False, f"nobody answered within {APPROVAL_WAIT // 60} minutes", rid
     finally:
         _pending.discard(path)
         for f in (path, answer):
@@ -151,12 +168,33 @@ def run_code(language: str, code: str, purpose: str = "", files: dict[str, str] 
                "purpose": purpose.strip()[:500], "files": sorted((files or {}).keys())[:50],
                "network": bool(network), "folder": folder,
                "timeout": max(1, min(int(timeout_seconds or sandbox.DEFAULT_TIMEOUT), sandbox.MAX_TIMEOUT))}
-    allowed, how = ask(request)
+    allowed, how, rid = ask(request)
     if not allowed:
-        return f"sandbox: {sandbox.kind()}\nNOT RUN: {how}"
-    res = sandbox.run(lang, code, str(WORKSPACE), files=files, stdin=stdin, timeout=request["timeout"],
-                      network=bool(network), folder=folder)
-    return sandbox.report(res, network=bool(network), folder=folder, note=how)
+        report = f"sandbox: {sandbox.kind()}\nNOT RUN: {how}"
+    else:
+        res = sandbox.run(lang, code, str(WORKSPACE), files=files, stdin=stdin, timeout=request["timeout"],
+                          network=bool(network), folder=folder)
+        report = sandbox.report(res, network=bool(network), folder=folder, note=how)
+    with _recent_lock:
+        RECENT.append({"when": time.strftime("%H:%M:%S"), "language": lang, "purpose": request["purpose"],
+                       "report": report})
+    if rid and APPROVALS is not None and allowed:
+        # For the chat's card, in case nobody waits for this answer any more.
+        with contextlib.suppress(OSError):
+            _write_json(APPROVALS / f"{rid}.result.json", {"report": report})
+    return report
+
+
+@mcp.tool()
+def recent_runs(count: int = 5) -> str:
+    """The last runs of run_code (newest last), with their output: for a run whose result you did
+    not wait for, or no longer have."""
+    with _recent_lock:
+        runs = list(RECENT)[-max(1, min(int(count or 5), 20)):]
+    if not runs:
+        return "No runs yet."
+    return "\n\n".join(f"[{r['when']}] {r['language']}: {r['purpose'] or '(no purpose given)'}\n{r['report']}"
+                       for r in runs)
 
 
 @mcp.tool()
@@ -196,13 +234,25 @@ def main(argv=None):
     ap.add_argument("--approvals", help="folder where requests wait for the app's answer")
     ap.add_argument("--allow-file", help="JSON the app writes when runs are allowed for the whole chat")
     ap.add_argument("--who", default="", help="who is asking, shown with each request")
+    ap.add_argument("--http", type=int, default=0, metavar="PORT",
+                    help="serve MCP over HTTP on 127.0.0.1:PORT instead of stdio")
+    ap.add_argument("--path", default="/mcp", help="with --http: the URL path to serve it at")
     a = ap.parse_args(argv)
     WORKSPACE = Path(a.workspace).expanduser()
     WORKSPACE.mkdir(parents=True, exist_ok=True)
     APPROVALS = Path(a.approvals).expanduser() if a.approvals else None
     ALLOW_FILE = Path(a.allow_file).expanduser() if a.allow_file else None
     WHO = a.who or os.environ.get("AI_CONSOLE_WORKER", "")
-    mcp.run()
+    if a.http:
+        mcp.settings.host = "127.0.0.1"
+        mcp.settings.port = a.http
+        mcp.settings.streamable_http_path = a.path
+        mcp.run(transport="streamable-http")
+    else:
+        # Stopped by its client (Codex ends its servers with each message): take back
+        # what still waits, so that the chat doesn't keep asking about it.
+        signal.signal(signal.SIGTERM, lambda *_: (_cleanup(), os._exit(0)))
+        mcp.run()
 
 
 if __name__ == "__main__":

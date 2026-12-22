@@ -140,7 +140,7 @@ class Approver:
     def loop(self):
         while not self.stop:
             for req in sorted(APPROVALS.glob("*.json")) if APPROVALS.exists() else []:
-                if req.name.endswith(".answer.json") or req.name.endswith(".tmp"):
+                if req.name.endswith((".answer.json", ".result.json", ".tmp")):
                     continue
                 if any(s.get("id") == req.stem for s in self.seen):
                     continue
@@ -182,6 +182,10 @@ async def server_checks():
               "an allowed run runs, and says which sandbox ran it")
         check(req.get("purpose") == "say hi" and req.get("who") == "Test worker" and req.get("can_always") is True
               and "print('approved run')" in req.get("code", ""), "the request shows the code, purpose and who asked")
+        result = APPROVALS / f"{req.get('id')}.result.json"
+        check(result.exists() and "approved run" in json.loads(result.read_text())["report"],
+              "an approved run's report is left for the chat's card, in case nobody waits for it")
+        result.unlink()
         check(not any(APPROVALS.glob("*.json")), "request and answer files are removed afterwards")
 
         ap.answers = [{"decision": "deny", "note": "not now"}]
@@ -216,7 +220,92 @@ async def server_checks():
         text = await call(s, "read_file", path="main.sh")
         check("echo second" in text, "read_file reads from it")
         check("ERROR" in await call(s, "read_file", path="../allow.json"), "read_file stays inside the workspace")
+        recent = await call(s, "recent_runs", count=20)
+        check("approved run" in recent and "echo second" not in recent and "second" in recent and "NOT RUN" in recent,
+              "recent_runs gives the model the runs it may have missed, with their output")
     ap.stop = True
+
+
+async def lifetime_checks():
+    """Stopped while a run waits (Codex ends its servers with each message): its request is taken back.
+    Over HTTP (a Codex chat keeps it for the whole chat): a run answered after its client is gone still runs."""
+    import subprocess
+    from mcp.client.streamable_http import streamablehttp_client
+    for f in APPROVALS.glob("*"):
+        f.unlink()
+    ALLOW.unlink(missing_ok=True)
+    proc = subprocess.Popen([sys.executable, str(ROOT / "python" / "mcp_sandbox.py"), "--workspace", str(TMP / "mcp_ws"),
+                             "--approvals", str(APPROVALS)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL)
+    init = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}
+    proc.stdin.write((json.dumps(init) + "\n").encode())
+    proc.stdin.write((json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n").encode())
+    proc.stdin.write((json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                                  "params": {"name": "run_code", "arguments": {"language": "sh", "code": "echo x"}}})
+                      + "\n").encode())
+    proc.stdin.flush()
+    for _ in range(100):
+        if any(not f.name.endswith((".answer.json", ".result.json")) for f in APPROVALS.glob("*.json")):
+            break
+        time.sleep(0.05)
+    waited = list(APPROVALS.glob("*.json"))
+    proc.terminate()
+    proc.wait(timeout=5)
+    check(waited and not any(APPROVALS.glob("*.json")), "stopped while a run waits, it takes the request back")
+
+    port = socket.socket()
+    port.bind(("127.0.0.1", 0))
+    number = port.getsockname()[1]
+    port.close()
+    srv = subprocess.Popen([sys.executable, str(ROOT / "python" / "mcp_sandbox.py"), "--workspace", str(TMP / "mcp_ws"),
+                            "--approvals", str(APPROVALS), "--http", str(number), "--path", "/p/mcp"],
+                           stderr=subprocess.DEVNULL)
+    try:
+        for _ in range(100):
+            try:
+                socket.create_connection(("127.0.0.1", number), 0.2).close()
+                break
+            except OSError:
+                time.sleep(0.1)
+        url = f"http://127.0.0.1:{number}/p/mcp"
+
+        # A client that asks for a run and then goes away (as `codex exec` does when its reply ends).
+        client = subprocess.Popen([sys.executable, "-c", (
+            "import asyncio, sys\n"
+            "from mcp import ClientSession\n"
+            "from mcp.client.streamable_http import streamablehttp_client\n"
+            "async def main():\n"
+            "    async with streamablehttp_client(sys.argv[1]) as (r, w, _), ClientSession(r, w) as s:\n"
+            "        await s.initialize()\n"
+            "        await s.call_tool('run_code', {'language': 'sh', 'code': 'echo late answer'})\n"
+            "asyncio.run(main())\n"), url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(100):
+            if any(not f.name.endswith((".answer.json", ".result.json")) for f in APPROVALS.glob("*.json")):
+                break
+            time.sleep(0.1)
+        client.kill()
+        client.wait()
+        req = next((f for f in APPROVALS.glob("*.json") if not f.name.endswith((".answer.json", ".result.json"))), None)
+        if req:
+            (APPROVALS / f"{req.stem}.answer.json").write_text(json.dumps({"decision": "allow"}))
+        result = None
+        for _ in range(100):
+            result = next(APPROVALS.glob("*.result.json"), None)
+            if result:
+                break
+            time.sleep(0.1)
+        check(req is not None and result is not None and "late answer" in json.loads(result.read_text())["report"],
+              "over HTTP, a run allowed after its client stopped waiting still runs, and its report is left for the chat")
+        async with streamablehttp_client(url) as (r, w, _), ClientSession(r, w) as s:
+            await s.initialize()
+            check("late answer" in await call(s, "recent_runs"), "...and the model can get it with recent_runs")
+    finally:
+        srv.terminate()
+        try:
+            srv.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            srv.kill()
 
 
 def wiring_checks():
@@ -236,5 +325,6 @@ def wiring_checks():
 
 sandbox_checks()
 asyncio.run(server_checks())
+asyncio.run(lifetime_checks())
 wiring_checks()
 sys.exit(1 if failures else 0)

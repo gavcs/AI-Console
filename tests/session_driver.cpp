@@ -27,6 +27,7 @@
 #include "LaunchPage.h"
 #include "MainWindow.h"
 #include "McpServers.h"
+#include "MarkdownInput.h"
 #include "ProcessPage.h"
 #include "SettingsDialog.h"
 #include "Style.h"
@@ -41,6 +42,10 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QPlainTextEdit>
+#include <QProcess>
+#include <QClipboard>
+#include <QMimeData>
+#include <QTextCursor>
 #include <QPushButton>
 #include <QRadioButton>
 #include <QCheckBox>
@@ -598,6 +603,98 @@ static void checkCodeRunner() {
     waitFor([] { return false; }, 1500);
     check(!card(&chat, "r5") && !QFile::exists(p.approvals + "/r5.json"),
           "a request whose server is gone is cleared, not shown");
+
+    // A run allowed after nobody waits for it any more: its report comes in a file, onto its card.
+    writeRequest(p.approvals, "r6", {});
+    waitFor([&] { return card(&chat, "r6") != nullptr; }, 5000);
+    card(&chat, "r6")->findChild<QPushButton *>("approveOnce")->click();
+    QFile::remove(p.approvals + "/r6.json");
+    QFile::remove(p.approvals + "/r6.answer.json");
+    {
+        QFile f(p.approvals + "/r6.result.json");
+        f.open(QIODevice::WriteOnly);
+        f.write(QJsonDocument(QJsonObject{{"report", "sandbox: macOS Seatbelt (no network, writes only to its "
+                                                     "workspace) · allowed once\nexit code 0 · 0.05 s\n--- stdout ---\nlate hi"}}).toJson());
+    }
+    bool late = waitFor([&] {
+        for (QTextBrowser *b : card(&chat, "r6")->findChildren<QTextBrowser *>("runOutput"))
+            if (b->toPlainText().contains("late hi"))
+                return true;
+        return false;
+    }, 5000);
+    check(late && card(&chat, "r6")->findChild<QLabel *>("runStatus")->text().startsWith("Exit code 0") &&
+              !QFile::exists(p.approvals + "/r6.result.json"),
+          "a run's report left in a file reaches its card, even when the model did not wait for it");
+
+    // The server that asked goes away while its card waits (a worker stopped, a reply that ended).
+    QProcess asker;
+    asker.start("/bin/sleep", {"30"});
+    asker.waitForStarted();
+    writeRequest(p.approvals, "r7", {{"pid", qint64(asker.processId())}, {"who", "Claude Code · Sonnet 5.5"}});
+    waitFor([&] { return card(&chat, "r7") != nullptr; }, 5000);
+    asker.kill();
+    asker.waitForFinished();
+    check(waitFor([&] {
+              return card(&chat, "r7") &&
+                     card(&chat, "r7")->findChild<QLabel *>("approvalState")->text().contains("the worker that asked has stopped");
+          }, 5000) && !QFile::exists(p.approvals + "/r7.json"),
+          "when the server that asked is gone, its card stops waiting and says why");
+    // Markdown while typing a message: lists go on, indent, and end; ⌘B; a pasted list keeps its numbers.
+    {
+        auto *in = chat.findChild<QPlainTextEdit *>("chatInput");
+        const auto press = [in](int key, Qt::KeyboardModifiers mods = Qt::NoModifier, const QString &text = {}) {
+            QKeyEvent e(QEvent::KeyPress, key, mods, text);
+            QCoreApplication::sendEvent(in, &e);
+        };
+        const auto typed = [in](const QString &text, int cursorAt = -1) {
+            in->setPlainText(text);
+            QTextCursor c = in->textCursor();
+            c.setPosition(cursorAt < 0 ? int(text.size()) : cursorAt);
+            in->setTextCursor(c);
+        };
+        typed("1. first");
+        press(Qt::Key_Return, Qt::ShiftModifier);
+        in->insertPlainText("second");
+        press(Qt::Key_Return, Qt::ShiftModifier);
+        const QString three = in->toPlainText();
+        press(Qt::Key_Return, Qt::ShiftModifier);
+        check(three == "1. first\n2. second\n3. " && in->toPlainText() == "1. first\n2. second\n",
+              "⇧⏎ in a numbered list starts the next number; on an empty item it ends the list");
+        typed("- a");
+        press(Qt::Key_Return, Qt::ShiftModifier);
+        const QString bullet = in->toPlainText();
+        typed("- [x] done");
+        press(Qt::Key_Return, Qt::ShiftModifier);
+        check(bullet == "- a\n- " && in->toPlainText() == "- [x] done\n- [ ] ", "...bullets and checkboxes too");
+        typed("1. a\n2. b", 4);
+        press(Qt::Key_Return, Qt::ShiftModifier);
+        check(in->toPlainText() == "1. a\n2. \n3. b", "an item put in between renumbers the ones after it");
+        typed("1. a\n2. b\n3. c", 9);
+        press(Qt::Key_Tab);
+        const QString in1 = in->toPlainText();
+        press(Qt::Key_Backtab, Qt::ShiftModifier);
+        check(in1 == "1. a\n   1. b\n2. c" && in->toPlainText() == "1. a\n2. b\n3. c",
+              "Tab makes an item a sub-item (numbered anew), ⇧Tab moves it back");
+        typed("plain words");
+        press(Qt::Key_Tab);
+        check(in->toPlainText() == "plain words", "Tab outside a list adds nothing");
+        typed("a word here");
+        QTextCursor c = in->textCursor();
+        c.setPosition(2);
+        c.setPosition(6, QTextCursor::KeepAnchor);
+        in->setTextCursor(c);
+        press(Qt::Key_B, Qt::ControlModifier);
+        check(in->toPlainText() == "a **word** here", "⌘B makes the selection bold (Markdown)");
+        in->clear();
+        QMimeData mime;
+        mime.setHtml("<p>Steps:</p><ol><li>one</li><li>two</li></ol>");
+        mime.setText("Steps:\none\ntwo");
+        const QString md = mdinput::pastedMarkdown(&mime);
+        in->insertPlainText(md);
+        check(in->toPlainText() == "Steps:\n\n1. one\n2. two",
+              "a list pasted from a web page or another app keeps its numbers");
+        in->clear();
+    }
     chat.stopAgent();
     QDir(dir).removeRecursively();
 }

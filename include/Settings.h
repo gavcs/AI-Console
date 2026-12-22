@@ -66,6 +66,7 @@ struct AppSettings {
     QString     scriptsDir;     // where generated scripts go (empty = Documents/AI Console/scripts)
     QString     theme;          // a style::themes() id (Style.h); unknown = the first theme
     QString     appearance;     // "system" (follow macOS), "light" or "dark"
+    int         recentHours = 24;   // the folded sidebar lists the chats used in this many hours (0 = none)
     bool        setupDone = false;   // the first-run setup window was finished (or skipped)
 };
 
@@ -223,6 +224,8 @@ inline AppSettings load() {
     text("scriptsDir", &s.scriptsDir);
     text("theme", &s.theme);
     text("appearance", &s.appearance);
+    if (o.contains("recentHours"))
+        s.recentHours = qBound(0, o["recentHours"].toInt(24), 24 * 30);
     if (o.contains("providers")) {
         s.providers.clear();
         for (const QJsonValue &v : o["providers"].toArray()) {
@@ -274,6 +277,7 @@ inline bool save(const AppSettings &s, QString *error = nullptr) {
                         {"scriptsDir", s.scriptsDir},
                         {"theme", s.theme},
                         {"appearance", s.appearance},
+                        {"recentHours", s.recentHours},
                         {"setupDone", s.setupDone}};
     QSaveFile f(path());
     // API keys are in this file: readable by you only.

@@ -6,6 +6,7 @@
 
 class QLineEdit;
 class QListWidget;
+class QVBoxLayout;
 class QStackedWidget;
 class LaunchPage;
 class ChatPage;
@@ -54,6 +55,7 @@ protected:
 private:
     void buildMenus();
     void setSidebarHidden(bool hidden);   // the session list, or a narrow rail in its place (kept in QSettings)
+    void refreshRail();                   // the rail's buttons for recent chats (Settings > Appearance)
     void openSettings();
     void showAbout();
     void showServerPage(const LaunchConfig &config, bool alreadyUp);
@@ -80,6 +82,7 @@ private:
     QListWidget    *m_sessions  = nullptr;
     QWidget        *m_sidebar   = nullptr;
     QWidget        *m_rail      = nullptr;    // in place of the sidebar while it is hidden
+    QVBoxLayout    *m_railRecent = nullptr;   // ...with a button for each chat used recently
     QAction        *m_sidebarAction = nullptr;
     QStackedWidget *m_pages     = nullptr;
     LaunchPage     *m_launch    = nullptr;

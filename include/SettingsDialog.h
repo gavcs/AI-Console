@@ -4,6 +4,7 @@
 
 class QButtonGroup;
 class QComboBox;
+class QSpinBox;
 class QTabWidget;
 class ProvidersPanel;
 class QLabel;
@@ -35,6 +36,7 @@ private:
     QTabWidget     *m_tabs     = nullptr;
     QButtonGroup   *m_themes   = nullptr;
     QComboBox      *m_appearance = nullptr;
+    QSpinBox       *m_recentHours = nullptr;   // recent chats on the folded sidebar
     ProvidersPanel *m_providers = nullptr;
     bool            m_runSetup  = false;
     QLineEdit      *m_python   = nullptr;

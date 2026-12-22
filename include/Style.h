@@ -228,6 +228,11 @@ QToolTip { background: %card; color: %text; border: 1px solid %border; border-ra
 QToolButton#sidebarToggle { border: none; background: transparent; border-radius: 6px; padding: 3px; }
 QToolButton#sidebarToggle:hover, QToolButton#railButton:hover { background: %hover; }
 QToolButton#railButton { border: none; background: transparent; border-radius: 6px; padding: 4px; font-size: 16px; color: %text; }
+QToolButton#railChat { border: 1px solid %border; background: %card; border-radius: 8px; color: %text;
+                       font-size: 11px; font-weight: 600; }
+QToolButton#railChat:hover { background: %hover; }
+QToolButton#railChat:checked { background: %selected; border-color: %accent; }
+QFrame#railLine { background: %border; }
 #appTitle { font-size: 15px; font-weight: 700; }
 QListWidget#sessions { background: transparent; border: none; outline: 0; }
 QListWidget#sessions::item { padding: 7px 10px; margin: 1px 0; border-radius: 8px; color: %text; }

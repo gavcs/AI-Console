@@ -662,6 +662,11 @@ int main(int argc, char **argv) {
                 b->click();
         check(sessionsList->isVisibleTo(&window) && !QSettings().value("window/sidebarHidden").toBool(),
               "...and shows again");
+        sidebarToggle->click();
+        check(window.findChildren<QToolButton *>("railChat").isEmpty(), "with no chats yet the rail lists none");
+        for (QToolButton *b : window.findChildren<QToolButton *>("railButton"))
+            if (b->toolTip().startsWith("Show the sidebar"))
+                b->click();
 
         fprintf(stderr, "new chat, local model\n");
         pickProvider(launch, "local");
@@ -682,6 +687,30 @@ int main(int argc, char **argv) {
                   usageText().contains("120 tokens in"),
               "the Chat tab shows the API's rate limits and this chat's tokens");
         check(list->count() == 1 && list->item(0)->text().startsWith("first question"), "chat listed under its first message");
+        {
+            window.findChild<QToolButton *>("sidebarToggle")->click();
+            const QList<QToolButton *> recent = window.findChildren<QToolButton *>("railChat");
+            check(recent.size() == 1 && recent.first()->text() == "FQ" && recent.first()->isChecked() &&
+                      recent.first()->toolTip().startsWith("first question"),
+                  "the folded sidebar keeps a button for the chat just used, its initials, marked as open");
+            shot(window, "1b-rail-recent");
+            recent.first()->click();                  // opens it (and redraws the rail under the click)
+            waitFor([] { return false; }, 100);
+            check(pages->currentWidget() == chat && window.findChildren<QToolButton *>("railChat").size() == 1,
+                  "clicking it opens that chat");
+            const int hours = settings::current().recentHours;
+            settings::current().recentHours = 0;
+            QMetaObject::invokeMethod(&window, [&window] {}, Qt::DirectConnection);
+            for (QToolButton *b : window.findChildren<QToolButton *>("railButton"))
+                if (b->toolTip().startsWith("Show the sidebar"))
+                    b->click();
+            window.findChild<QToolButton *>("sidebarToggle")->click();
+            check(window.findChildren<QToolButton *>("railChat").isEmpty(), "...and none when the setting is 0 hours");
+            settings::current().recentHours = hours;
+            for (QToolButton *b : window.findChildren<QToolButton *>("railButton"))
+                if (b->toolTip().startsWith("Show the sidebar"))
+                    b->click();
+        }
         chatId = list->count() ? list->item(0)->data(Qt::UserRole).toString() : QString();
         shot(window, "2-chat-local");
 

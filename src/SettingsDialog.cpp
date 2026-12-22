@@ -7,6 +7,7 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
+#include <QSpinBox>
 #include <QGridLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
@@ -97,6 +98,15 @@ SettingsDialog::SettingsDialog(const AppSettings &current, QWidget *parent) : QD
     auto *lookForm = new QFormLayout(lookBox);
     lookForm->addRow("Theme:", themeGrid);
     lookForm->addRow("Light or dark:", m_appearance);
+    m_recentHours = new QSpinBox;
+    m_recentHours->setObjectName("recentHours");
+    m_recentHours->setRange(0, 24 * 30);
+    m_recentHours->setSuffix(" hours");
+    m_recentHours->setSpecialValueText("none");
+    m_recentHours->setValue(current.recentHours);
+    m_recentHours->setToolTip("When the sidebar is folded, it keeps a button for each chat used in this many hours");
+    lookForm->addRow("Recent chats:", m_recentHours);
+    lookForm->addRow(QString(), hint("The folded sidebar keeps a button for each chat used this recently."));
     lookForm->addRow(QString(), hint("The theme colours the whole app, and its :3 icon in the Dock while it runs."));
 
     // ---- programs ---------------------------------------------------------
@@ -141,6 +151,7 @@ SettingsDialog::SettingsDialog(const AppSettings &current, QWidget *parent) : QD
         for (QAbstractButton *b : m_themes->buttons())
             b->setChecked(b->property("themeId").toString() == d.theme);
         m_appearance->setCurrentIndex(qMax(0, m_appearance->findData(d.appearance)));
+        m_recentHours->setValue(d.recentHours);
         preview();
     });
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
@@ -192,6 +203,7 @@ void SettingsDialog::accept() {
     m_result.scriptsDir = m_scripts->text().trimmed();
     m_result.theme      = pickedTheme();
     m_result.appearance = m_appearance->currentData().toString();
+    m_result.recentHours = m_recentHours->value();
     QDialog::accept();
 }
 

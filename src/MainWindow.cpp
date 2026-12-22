@@ -10,6 +10,10 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMenu>
+#include <QFrame>
+#include <QTimer>
+#include <QLocale>
+#include <QRegularExpression>
 #include <QIcon>
 #include <QToolButton>
 #include <QMenuBar>
@@ -150,7 +154,21 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     connect(railSettings, &QToolButton::clicked, this, &MainWindow::openSettings);
     railLayout->addWidget(showSide, 0, Qt::AlignHCenter);
     railLayout->addWidget(railNew, 0, Qt::AlignHCenter);
+    auto *railLine = new QFrame;
+    railLine->setObjectName("railLine");
+    railLine->setFixedSize(24, 1);
+    railLayout->addSpacing(4);
+    railLayout->addWidget(railLine, 0, Qt::AlignHCenter);
+    railLayout->addSpacing(2);
+    m_railRecent = new QVBoxLayout;
+    m_railRecent->setSpacing(6);
+    railLayout->addLayout(m_railRecent);
     railLayout->addStretch(1);
+    // Chats drop off the rail as they get older than the setting, also while nothing else happens.
+    auto *railTimer = new QTimer(this);
+    railTimer->setInterval(5 * 60 * 1000);
+    connect(railTimer, &QTimer::timeout, this, &MainWindow::refreshRail);
+    railTimer->start();
     railLayout->addWidget(railSettings, 0, Qt::AlignHCenter);
     m_rail->hide();
 
@@ -283,9 +301,54 @@ void MainWindow::buildMenus() {
     command("Select All", QKeySequence::SelectAll, "selectAll");
 }
 
+void MainWindow::refreshRail() {
+    if (!m_railRecent)
+        return;
+    while (QLayoutItem *item = m_railRecent->takeAt(0)) {
+        // Later, not now: this may run from the click of the very button being replaced.
+        if (QWidget *w = item->widget()) {
+            w->hide();
+            w->setParent(nullptr);
+            w->deleteLater();
+        }
+        delete item;
+    }
+    const int hours = settings::current().recentHours;
+    if (hours <= 0)
+        return;
+    const QDateTime since = QDateTime::currentDateTime().addSecs(-qint64(hours) * 3600);
+    const QString open = m_pages->currentWidget() == m_chat ? m_chatRecord.id : QString();
+    int shown = 0;
+    for (const SessionRecord &r : history::list()) {           // most recently used first
+        if (!r.chat || r.updated < since)
+            continue;
+        if (++shown > 10)                                       // the rail is narrow; the sidebar has them all
+            break;
+        // Its initials: the first letters of its first two words (":3" style, short and stable).
+        QString initials;
+        for (const QString &word : r.displayTitle().split(QRegularExpression(QStringLiteral("[^\\w]+")), Qt::SkipEmptyParts)) {
+            initials += word.at(0).toUpper();
+            if (initials.size() == 2)
+                break;
+        }
+        auto *b = new QToolButton;
+        b->setObjectName("railChat");
+        b->setText(initials.isEmpty() ? QStringLiteral("•") : initials);
+        b->setCheckable(true);
+        b->setChecked(r.id == open);
+        b->setFixedSize(34, 30);
+        b->setToolTip(QStringLiteral("%1\n%2 · %3").arg(r.displayTitle(),
+                                                        QLocale().toString(r.updated, QLocale::ShortFormat),
+                                                        r.config.shortModel()));
+        connect(b, &QToolButton::clicked, this, [this, id = r.id] { openSession(id); });
+        m_railRecent->addWidget(b, 0, Qt::AlignHCenter);
+    }
+}
+
 void MainWindow::setSidebarHidden(bool hidden) {
     m_sidebar->setVisible(!hidden);
     m_rail->setVisible(hidden);
+    refreshRail();
     if (m_sidebarAction)
         m_sidebarAction->setText(hidden ? "Show Sidebar" : "Hide Sidebar");
     QSettings().setValue("window/sidebarHidden", hidden);
@@ -303,6 +366,7 @@ void MainWindow::openSettings() {
     }
     style::showSaved();
     m_launch->settingsChanged();
+    refreshRail();                            // the hours for recent chats may have changed
     statusBar()->showMessage("Settings saved — they apply to sessions started from now on", 6000);
     if (dialog.setupRequested())
         runSetup();
@@ -660,6 +724,7 @@ void MainWindow::showLaunchPage() {
 // ---- the session list ---------------------------------------------------------
 
 void MainWindow::refreshSessions() {
+    refreshRail();
     // What is on screen decides which row is highlighted.
     QString current;
     if (m_pages->currentWidget() == m_chat)

@@ -498,6 +498,10 @@ sidebar, most recently used first. Click one to open it; right-click to rename
 or delete it; type in **Filter** (⌘F) to narrow the list. The button next to
 the app's name (or **View > Hide Sidebar**, ⌃⌘S) folds the sidebar to a narrow
 rail with **New session** and **Settings**; the app remembers which you chose.
+The rail also keeps a button for each chat used in the last 24 hours (up to ten,
+by the first letters of their titles; hover for the title and when it was last
+used, click to open it). **Settings > Appearance > Recent chats** sets the
+hours (0 for none).
 
 - **Chats** come back with their whole transcript (thinking, tool calls,
   attachments) and can be continued. A chat that was cut off mid-reply (the

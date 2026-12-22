@@ -19,7 +19,9 @@ is not written to the capture file but counted in <capture>.refused.
 import json
 import sys
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
+
+from quick_server import QuickServer   # starts listening at once (see quick_server.py)
 
 PORT = int(sys.argv[1])
 CAPTURE = sys.argv[2]
@@ -90,4 +92,4 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+    QuickServer(("127.0.0.1", PORT), Handler).serve_forever()

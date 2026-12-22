@@ -44,6 +44,9 @@
 #include <QPushButton>
 #include <QRadioButton>
 #include <QCheckBox>
+#include <QDir>
+#include <QMenu>
+#include <QToolButton>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -178,6 +181,12 @@ static bool listening(int port) {
 
 static ProviderConfig &localProvider();
 
+// A little HTTP server that starts listening at once (tests/quick_server.py;
+// `python3 -m http.server` can take ~35 s to on GitHub's macOS runners).
+static QString quickServer() {
+    return QDir::cleanPath(commands::pythonDir() + "/../tests/quick_server.py");
+}
+
 static void checkShutdown() {
     fprintf(stderr, "closing the window\n");
     const QList<ServerConfig> before = commands::servers();
@@ -187,22 +196,58 @@ static void checkShutdown() {
     // A service the app is asked to start, and one that is already running.
     QString error;
     const QString json = QStringLiteral(
-        R"({"started": {"command": "true", "service": {"port": %1, "start": "exec python3 -m http.server %1 --bind 127.0.0.1"}},
-            "kept":    {"command": "true", "service": {"port": %2, "start": "false"}}})").arg(servicePort).arg(keptPort);
+        R"({"started": {"command": "true", "service": {"port": %1, "start": "exec python3 '%3' %1"}},
+            "kept":    {"command": "true", "service": {"port": %2, "start": "false"}}})")
+            .arg(servicePort).arg(keptPort).arg(quickServer());
     const QList<ServerConfig> servers = mcp::parseServers(json.toUtf8(), &error);
     check(servers.size() == 2 && commands::setServers(servers, &error), "two servers with a service configured");
     if (!error.isEmpty())
         fprintf(stderr, "    %s\n", qPrintable(error));
     QProcess already;
-    already.start("python3", {"-m", "http.server", QString::number(keptPort), "--bind", "127.0.0.1"});
+    already.start("python3", {quickServer(), QString::number(keptPort)});
     // A "model server" that is a shell with a worker of its own: stopping the shell must stop the worker.
     localProvider().startCommand =
-        QStringLiteral("sh -c \"python3 -m http.server %1 --bind 127.0.0.1 & wait\"").arg(workerPort);
+        QStringLiteral("sh -c \"python3 '%2' %1 & wait\"").arg(workerPort).arg(quickServer());
     check(waitFor([&] { return listening(keptPort); }, 8000), "a service is already running before the app starts");
     {
         MainWindow window;
         window.show();
         auto *launch = window.findChild<LaunchPage *>();
+
+        // The MCP section lists only the session's servers; Add offers the others.
+        const auto listed = [&] {
+            QStringList names;
+            for (QLabel *l : launch->findChildren<QLabel *>("toolName"))
+                if (l->isVisibleTo(launch))
+                    names << l->text();
+            return names;
+        };
+        const auto addFromMenu = [&](const QString &name) {
+            QMenu *menu = launch->findChild<QPushButton *>("addTool")->menu();
+            emit menu->aboutToShow();
+            for (QAction *a : menu->actions())
+                if (a->text().section(' ', 0, 0) == name && a->isEnabled()) {
+                    a->trigger();
+                    return true;
+                }
+            return false;
+        };
+        launch->setConfig(LaunchConfig{});           // a session with no servers
+        QCoreApplication::processEvents();
+        check(listed().isEmpty() && !launch->config().tools.size(), "no MCP servers in the session: none listed");
+        check(addFromMenu("kept") && listed() == QStringList{"kept"} && launch->config().tools.size() == 1 &&
+                  launch->config().tools.first().name == "kept",
+              "Add puts a server in the session, and only that one is listed");
+        check(!addFromMenu("kept") && addFromMenu("started") && listed().size() == 2,
+              "the Add menu offers only servers not in the session yet");
+        for (QToolButton *b : launch->findChildren<QToolButton *>("removeTool"))
+            if (b->isVisibleTo(launch)) {
+                b->click();
+                break;
+            }
+        QCoreApplication::processEvents();
+        check(listed().size() == 1 && launch->config().tools.size() == 1, "✕ takes a server out of the session");
+
         emit launch->toolPageRequested("started", "local", false);
         emit launch->toolPageRequested("kept", "local", true);
         for (ProcessPage *page : window.findChildren<ProcessPage *>())      // the page of "kept" was only shown idle

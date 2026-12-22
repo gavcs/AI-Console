@@ -7,6 +7,7 @@
 #include <QDir>
 #include <QFileDialog>
 #include <QFormLayout>
+#include <QGridLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QJsonArray>
@@ -14,6 +15,7 @@
 #include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMenu>
 #include <QMessageBox>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
@@ -122,17 +124,25 @@ LaunchPage::LaunchPage(QWidget *parent)
     setWorkers(savedWorkers);
 
     // ---- tools ------------------------------------------------------------
-    // Rows come from the user's mcp_servers.json; nothing is built in.
+    // The servers come from the user's mcp_servers.json (nothing is built in).
+    // Only the ones chosen for this session are listed; Add offers the rest,
+    // and a new one.
     auto *toolBox = new QGroupBox("MCP servers");
     m_toolBoxLayout = new QVBoxLayout(toolBox);
-    auto *addServer    = new QPushButton("Add MCP server…");
-    auto *importServer = new QPushButton("Import JSON…");
-    connect(addServer,    &QPushButton::clicked, this, [this] { editServer(QString()); });
-    connect(importServer, &QPushButton::clicked, this, &LaunchPage::importServers);
+    m_toolBoxLayout->setSpacing(8);
+    m_toolNote = new QLabel;
+    m_toolNote->setObjectName("subtle");
+    m_toolNote->setWordWrap(true);
+    m_addTool = new QPushButton("Add…");
+    m_addTool->setObjectName("addTool");
+    m_addTool->setToolTip("Give this session another of your MCP servers, or set up a new one");
+    m_addToolMenu = new QMenu(m_addTool);
+    m_addToolMenu->setToolTipsVisible(true);
+    connect(m_addToolMenu, &QMenu::aboutToShow, this, &LaunchPage::fillAddToolMenu);
+    m_addTool->setMenu(m_addToolMenu);
     auto *toolButtons = new QHBoxLayout;
-    toolButtons->addWidget(addServer);
-    toolButtons->addWidget(importServer);
-    toolButtons->addStretch();
+    toolButtons->addWidget(m_toolNote, 1);
+    toolButtons->addWidget(m_addTool, 0, Qt::AlignTop);
     m_toolBoxLayout->addLayout(toolButtons);
     rebuildToolRows();
 
@@ -441,10 +451,30 @@ void LaunchPage::updateWorkersBox() {
 
 // Things a new user is likely to be missing, said in plain words on the start
 // page instead of surfacing later as an error in a log.
+// Before the widgets go: a check still running would otherwise report back,
+// from its own destructor, to a page that is half taken apart.
+LaunchPage::~LaunchPage() {
+    if (m_pythonProbe) {
+        m_pythonProbe->disconnect(this);
+        m_pythonProbe->kill();
+    }
+    for (QNetworkReply *reply : std::as_const(m_probes)) {
+        reply->disconnect(this);
+        reply->abort();
+    }
+    m_probes.clear();
+}
+
 void LaunchPage::checkSetup() {
     const QString python = commands::pythonProgram();
     const QProcessEnvironment env = commands::environment();
+    if (m_pythonProbe) {                       // a check still running: drop it, this one is newer
+        m_pythonProbe->disconnect(this);
+        m_pythonProbe->kill();
+        m_pythonProbe->deleteLater();
+    }
     auto *probe = new QProcess(this);
+    m_pythonProbe = probe;
     probe->setProcessEnvironment(env);
     const auto done = [this, probe](const QString &problem) {
         m_pythonProblem = problem;
@@ -485,69 +515,182 @@ void LaunchPage::updateSetupNote() {
     m_setupNote->setVisible(!problems.isEmpty());
 }
 
-// (Re)create one row per configured server. Called at start and after every
-// edit of the server list.
+// Reload the configured servers. What was chosen (and which location) is
+// kept in the preferences, per server name.
 void LaunchPage::rebuildToolRows() {
+    QSettings settings;
+    QHash<QString, ToolRow> rows;
+    for (const McpTool &tool : commands::allTools()) {
+        ToolRow row;
+        row.chosen = settings.value("tool/" + tool.name + "/enabled", false).toBool();
+        QString wanted = settings.value("tool/" + tool.name + "/location").toString();
+        if (wanted.isEmpty() && settings.contains("tool/" + tool.name + "/remote"))   // setting from older builds
+            wanted = settings.value("tool/" + tool.name + "/remote").toBool() ? "remote" : "local";
+        const ToolLocation *loc = tool.location(wanted);
+        row.location = loc ? loc->id : QString();
+        row.up = m_tools.value(tool.name).up && m_tools.value(tool.name).location == row.location;
+        rows.insert(tool.name, row);
+    }
+    m_tools = rows;
+    layoutToolRows();
+}
+
+// One row per server in the session, in aligned columns: name, where it runs,
+// status, Start/Log, Edit, remove. Widths follow the text, so nothing is cut off.
+void LaunchPage::layoutToolRows() {
     if (m_toolRows) {
         // Not `delete`: this can run from a click on a button inside the old rows.
         m_toolBoxLayout->removeWidget(m_toolRows);
         m_toolRows->hide();
         m_toolRows->deleteLater();
     }
-    m_tools.clear();
+    for (ToolRow &row : m_tools) {
+        row.where  = nullptr;
+        row.status = nullptr;
+        row.button = nullptr;
+    }
     m_toolRows = new QWidget;
     m_toolBoxLayout->insertWidget(0, m_toolRows);
-    auto *grid = new QFormLayout(m_toolRows);
+    auto *grid = new QGridLayout(m_toolRows);
     grid->setContentsMargins(0, 0, 0, 0);
-    QSettings settings;
-    if (!commands::serverState().loadError.isEmpty())
-        grid->addRow(new QLabel(QStringLiteral("<b>Could not read %1:</b> %2")
-                                    .arg(mcp::configPath().toHtmlEscaped(), commands::serverState().loadError.toHtmlEscaped())));
-    for (const McpTool &tool : commands::allTools()) {
-        ToolRow row;
-        row.enabled = new QCheckBox(tool.name);
-        row.enabled->setToolTip(tool.description);
-        row.enabled->ensurePolished();                                   // size it with the app's style applied
-        row.enabled->setMinimumWidth(row.enabled->sizeHint().width() + 2);   // never clip the server's name
-        row.enabled->setChecked(settings.value("tool/" + tool.name + "/enabled", false).toBool());
+    grid->setHorizontalSpacing(12);
+    grid->setVerticalSpacing(6);
 
-        // Which location to use: the dropdown lists every place this tool's
-        // service can run. Status, the Start/Log button and the session all
-        // follow whatever is selected here.
-        row.location = new QComboBox;
-        for (const ToolLocation &loc : tool.locations)
-            row.location->addItem(loc.label, loc.id);
-        row.location->setEnabled(tool.locations.size() > 1);
-        QString wanted = settings.value("tool/" + tool.name + "/location").toString();
-        if (wanted.isEmpty() && settings.contains("tool/" + tool.name + "/remote"))   // setting from older builds
-            wanted = settings.value("tool/" + tool.name + "/remote").toBool() ? "remote" : "local";
-        row.location->setCurrentIndex(qMax(0, row.location->findData(wanted)));
+    int line = 0;
+    if (!commands::serverState().loadError.isEmpty())
+        grid->addWidget(new QLabel(QStringLiteral("<b>Could not read %1:</b> %2")
+                                       .arg(mcp::configPath().toHtmlEscaped(),
+                                            commands::serverState().loadError.toHtmlEscaped())),
+                        line++, 0, 1, 6);
+
+    QStringList names = m_tools.keys();
+    names.sort(Qt::CaseInsensitive);
+    QFont nameFont = font();
+    nameFont.setWeight(QFont::DemiBold);
+    const QFontMetrics fm(nameFont);
+    constexpr int kNameMax = 260;   // a longer name is shortened in the middle, in full in its tooltip
+    int nameWidth = 0;
+    for (const QString &name : names)
+        if (m_tools[name].chosen)
+            nameWidth = qMax(nameWidth, qMin(kNameMax, fm.horizontalAdvance(name) + 6));
+
+    int chosen = 0;
+    for (const QString &name : names) {
+        ToolRow &row = m_tools[name];
+        const McpTool *tool = commands::findTool(name);
+        if (!row.chosen || !tool)
+            continue;
+        ++chosen;
+        auto *label = new QLabel(fm.elidedText(name, Qt::ElideMiddle, kNameMax));
+        label->setFont(nameFont);
+        label->setObjectName("toolName");
+        label->setMinimumWidth(nameWidth);
+        label->setToolTip(tool->description.isEmpty() ? name : QStringLiteral("%1 — %2").arg(name, tool->description));
+
+        // Where it runs, in a word ("Local", "Remote"): the rest of a location's
+        // label ("Local · Ghidra on this Mac") repeats the name, so it is in the tooltip.
+        const auto shortLabel = [](const ToolLocation &loc) { return loc.label.section(QStringLiteral(" · "), 0, 0); };
+        QWidget *where = nullptr;
+        if (tool->locations.size() > 1) {
+            row.where = new QComboBox;
+            row.where->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+            for (const ToolLocation &loc : tool->locations) {
+                row.where->addItem(shortLabel(loc), loc.id);
+                row.where->setItemData(row.where->count() - 1, loc.label, Qt::ToolTipRole);
+            }
+            row.where->setCurrentIndex(qMax(0, row.where->findData(row.location)));
+            row.where->setToolTip("Where this server runs: " + tool->location(row.location)->label);
+            row.where->ensurePolished();       // the stylesheet's arrow padding is not in the size hint
+            row.where->setMinimumWidth(row.where->sizeHint().width() + 16);
+            connect(row.where, &QComboBox::currentIndexChanged, this, [this, name] { toolLocationChanged(name); });
+            where = row.where;
+        } else {
+            const ToolLocation *loc = tool->location(row.location);
+            auto *only = new QLabel(loc ? shortLabel(*loc) : QString());
+            only->setObjectName("subtle");
+            only->setToolTip(loc ? loc->label : QString());
+            where = only;
+        }
 
         row.status = new QLabel;
+        row.status->setTextFormat(Qt::RichText);
         row.button = new QPushButton;
-        const QString name = tool.name;
         connect(row.button, &QPushButton::clicked, this, [this, name] {
             emit toolPageRequested(name, toolLocationId(name), m_tools[name].up);
         });
-        connect(row.location, &QComboBox::currentIndexChanged, this, [this, name] { toolLocationChanged(name); });
-        connect(row.enabled, &QCheckBox::toggled, this, [name](bool on) {
-            QSettings().setValue("tool/" + name + "/enabled", on);
-        });
-        auto *edit = new QPushButton("Edit…");
-        connect(edit, &QPushButton::clicked, this, [this, name] { editServer(name); });
+        auto *edit = new QToolButton;
+        edit->setText("Edit");
+        edit->setToolTip("Change this server's settings");
+        connect(edit, &QToolButton::clicked, this, [this, name] { editServer(name); });
+        auto *remove = new QToolButton;
+        remove->setText("✕");
+        remove->setObjectName("removeTool");
+        remove->setToolTip("Leave this server out of the session (it stays in the Add menu)");
+        connect(remove, &QToolButton::clicked, this, [this, name] { setToolChosen(name, false); });
 
-        auto *h = new QHBoxLayout;
-        h->addWidget(row.location);
-        h->addWidget(row.status, 1);
-        h->addWidget(row.button);
-        h->addWidget(edit);
-        grid->addRow(row.enabled, h);
-        m_tools.insert(tool.name, row);
+        grid->addWidget(label, line, 0);
+        grid->addWidget(where, line, 1);
+        grid->addWidget(row.status, line, 2);
+        grid->addWidget(row.button, line, 3);
+        grid->addWidget(edit, line, 4);
+        grid->addWidget(remove, line, 5);
+        ++line;
+        setToolStatus(name, row.up);
     }
-    if (m_tools.isEmpty())
-        grid->addRow(new QLabel("<i>No MCP servers yet. Add one below; the Add dialog also offers presets.</i>"));
-    for (const QString &name : m_tools.keys())
-        setToolStatus(name, false);
+    grid->setColumnStretch(2, 1);
+
+    const int total = int(m_tools.size());
+    if (total == 0)
+        m_toolNote->setText("No MCP servers set up yet. Add one: the New server form has presets.");
+    else if (chosen == 0)
+        m_toolNote->setText(QStringLiteral("None in this session. Add the ones it should use (%1 set up).").arg(total));
+    else
+        m_toolNote->setText(chosen == total ? QStringLiteral("All your servers are in this session.")
+                                            : QStringLiteral("%1 more set up, in the Add menu.").arg(total - chosen));
+    m_toolRows->setVisible(chosen > 0 || !commands::serverState().loadError.isEmpty());
+}
+
+void LaunchPage::setToolChosen(const QString &name, bool chosen) {
+    if (!m_tools.contains(name))
+        return;
+    m_tools[name].chosen = chosen;
+    QSettings().setValue("tool/" + name + "/enabled", chosen);
+    layoutToolRows();
+    if (chosen)
+        probeTool(name);
+}
+
+// The Add menu: the servers not in the session, then new ones, then editing any.
+void LaunchPage::fillAddToolMenu() {
+    m_addToolMenu->clear();
+    QStringList names = m_tools.keys();
+    names.sort(Qt::CaseInsensitive);
+    const QFontMetrics fm(m_addToolMenu->font());
+    int offered = 0;
+    for (const QString &name : names) {
+        if (m_tools[name].chosen)
+            continue;
+        const McpTool *tool = commands::findTool(name);
+        const QString about = tool ? tool->description : QString();
+        QAction *a = m_addToolMenu->addAction(
+            about.isEmpty() ? name : QStringLiteral("%1   —   %2").arg(name, fm.elidedText(about, Qt::ElideRight, 320)),
+            this, [this, name] { setToolChosen(name, true); });
+        a->setToolTip(about);
+        ++offered;
+    }
+    if (offered == 0) {
+        QAction *none = m_addToolMenu->addAction(m_tools.isEmpty() ? "No servers set up yet"
+                                                                   : "All your servers are in this session");
+        none->setEnabled(false);
+    }
+    m_addToolMenu->addSeparator();
+    m_addToolMenu->addAction("New MCP server…", this, [this] { editServer(QString()); });
+    m_addToolMenu->addAction("Import JSON…", this, &LaunchPage::importServers);
+    if (!names.isEmpty()) {
+        QMenu *editMenu = m_addToolMenu->addMenu("Edit a server");
+        for (const QString &name : names)
+            editMenu->addAction(name, this, [this, name] { editServer(name); });
+    }
 }
 
 void LaunchPage::editServer(const QString &name) {
@@ -567,8 +710,10 @@ void LaunchPage::editServer(const QString &name) {
         all.removeAt(index);
     else if (index >= 0)
         all[index] = dlg.server();
-    else
+    else {
         all.append(dlg.server());
+        QSettings().setValue("tool/" + dlg.server().name + "/enabled", true);   // a new server joins the session
+    }
     applyServers(all);
 }
 
@@ -621,8 +766,8 @@ LaunchConfig LaunchPage::config() const {
     c.workers = workerChoices();
     c.mode  = m_scriptMode->isChecked() ? LaunchConfig::PromptMode::Script : LaunchConfig::PromptMode::Chat;
     for (auto it = m_tools.cbegin(); it != m_tools.cend(); ++it)
-        if (it->enabled->isChecked())
-            c.tools.append({it.key(), it->location->currentData().toString()});
+        if (it->chosen)
+            c.tools.append({it.key(), it->location});
     if (m_scriptGen->isChecked()) {
         c.scriptSource = LaunchConfig::ScriptSource::Generate;
         c.scriptPrompt = m_scriptPrompt->toPlainText().trimmed();
@@ -677,13 +822,21 @@ void LaunchPage::setConfig(const LaunchConfig &config) {
     m_effort->setBackend(c.backend);
     m_effort->setLevel(c.effort);
     setWorkers(c.workers);
+    QSettings settings;
     for (auto it = m_tools.begin(); it != m_tools.end(); ++it) {
         const auto chosen = std::find_if(c.tools.cbegin(), c.tools.cend(),
                                          [&](const ToolChoice &t) { return t.name == it.key(); });
-        it->enabled->setChecked(chosen != c.tools.cend());
-        if (chosen != c.tools.cend() && it->location->findData(chosen->location) >= 0)
-            it->location->setCurrentIndex(it->location->findData(chosen->location));
+        it->chosen = chosen != c.tools.cend();
+        settings.setValue("tool/" + it.key() + "/enabled", it->chosen);
+        const McpTool *tool = commands::findTool(it.key());
+        if (it->chosen && tool && tool->location(chosen->location) &&
+            tool->location(chosen->location)->id == chosen->location && it->location != chosen->location) {
+            it->location = chosen->location;
+            it->up = false;
+            settings.setValue("tool/" + it.key() + "/location", it->location);
+        }
     }
+    layoutToolRows();
 }
 
 void LaunchPage::setOpenConversation(bool open, const QString &title) {
@@ -788,14 +941,15 @@ void LaunchPage::probeAll() {
         });
     }
 
-    for (const McpTool &tool : commands::allTools())
-        probeTool(tool.name);
+    for (auto it = m_tools.cbegin(); it != m_tools.cend(); ++it)   // only the servers in the session
+        if (it->chosen)
+            probeTool(it.key());
 }
 
-// Empty if there is no such row (any more).
+// Empty if there is no such server (any more).
 QString LaunchPage::toolLocationId(const QString &name) const {
     const auto it = m_tools.constFind(name);
-    return it == m_tools.constEnd() ? QString() : it->location->currentData().toString();
+    return it == m_tools.constEnd() ? QString() : it->location;
 }
 
 // Probe the location currently selected for `name`. The reply is keyed by
@@ -828,7 +982,12 @@ void LaunchPage::probeTool(const QString &name) {
 }
 
 void LaunchPage::toolLocationChanged(const QString &name) {
-    QSettings().setValue("tool/" + name + "/location", toolLocationId(name));
+    ToolRow &row = m_tools[name];
+    if (row.where) {
+        row.location = row.where->currentData().toString();
+        row.where->setToolTip("Where this server runs: " + row.where->currentData(Qt::ToolTipRole).toString());
+    }
+    QSettings().setValue("tool/" + name + "/location", row.location);
     setToolStatus(name, false);   // not known to be up until the new location answers
     probeTool(name);
 }
@@ -902,17 +1061,21 @@ void LaunchPage::setToolStatus(const QString &name, bool up) {
     const McpTool *tool = commands::findTool(name);
     const ToolLocation *loc = tool ? tool->location(toolLocationId(name)) : nullptr;
     if (!loc || loc->healthUrl.isEmpty()) {   // the MCP server is the tool; nothing to run first
-        row.status->setText(QStringLiteral("%1 starts with the session").arg(kGreenDot));
-        row.button->hide();
         row.up = true;
+        if (row.status) {
+            row.status->setText(QStringLiteral("%1 starts with the session").arg(kGreenDot));
+            row.button->hide();
+        }
         return;
     }
-    // Name the location in the status so it is clear which one this is about.
+    row.up = up;
+    if (!row.status)                          // not in the session: nothing on screen
+        return;
+    // Short, so it is never cut off; the address is in the tooltip.
     const QString addr = QUrl(loc->healthUrl).toString(QUrl::RemoveScheme | QUrl::RemovePath).mid(2);
-    row.status->setText(up ? QStringLiteral("%1 %2 service up (%3)").arg(kGreenDot, loc->id, addr)
-                           : QStringLiteral("%1 %2 service not reachable (%3)").arg(kRedDot, loc->id, addr));
-    row.status->setToolTip(loc->healthUrl);
+    row.status->setText(up ? QStringLiteral("%1 service running").arg(kGreenDot)
+                           : QStringLiteral("%1 service not running").arg(kRedDot));
+    row.status->setToolTip(QStringLiteral("%1 service at %2").arg(loc->label, addr));
     row.button->setText(up ? "Log" : "Start");
     row.button->setVisible(up || loc->start.isValid());
-    row.up = up;
 }

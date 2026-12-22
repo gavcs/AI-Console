@@ -63,8 +63,12 @@ sha() { shasum -a 256 "$SRV/$1" | cut -d' ' -f1; }
 # ---- a web server, with /redirect/<file> answering 302 like GitHub's releases do ----
 PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
 python3 - "$SRV" "$PORT" >"$WORK/server.log" 2>&1 <<'PY' &
-import functools, http.server, sys
+import functools, http.server, socketserver, sys
 root, port = sys.argv[1], int(sys.argv[2])
+class QuickServer(http.server.ThreadingHTTPServer):   # no name lookup when binding: see quick_server.py
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 class Handler(http.server.SimpleHTTPRequestHandler):
     def do_GET(self):
         if self.path.startswith("/redirect/"):
@@ -74,7 +78,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self.end_headers()
             return
         super().do_GET()
-http.server.ThreadingHTTPServer(("127.0.0.1", port), functools.partial(Handler, directory=root)).serve_forever()
+QuickServer(("127.0.0.1", port), functools.partial(Handler, directory=root)).serve_forever()
 PY
 SERVER_PID=$!
 for _ in $(seq 50); do

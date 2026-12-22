@@ -100,11 +100,10 @@ Then, in the app:
 1. **Providers.** The setup window opens on the first start; pick who should
    answer. A development build has no Python to download, so it uses
    `python3` (with the requirements installed). See [Providers](#providers).
-2. **MCP servers.** On the start page, **Add MCP server…** and pick a preset
-   (`files` is a good first one: read-only access to your home folder), or
-   paste a snippet with **Import JSON…**.
-3. Choose a **Provider** and one of its models, tick the servers to use, and
-   press **Start**.
+2. **MCP servers.** On the start page, **MCP servers → Add… → New MCP
+   server…** and pick a preset (`files` is a good first one: read-only access
+   to your home folder), or paste a snippet with **Import JSON…**.
+3. Choose a **Provider** and one of its models, and press **Start**.
 
 If something needed is missing (Python can't import `mcp`, the server command
 isn't installed), the start page says so at the top.
@@ -195,7 +194,7 @@ by name and number (Fable 5.2, Opus 5.5, Sonnet 5.5, Haiku 5.5), each pinned
 to exactly that model; any other model name or alias (`opus`, `sonnet`, …) can
 be typed, and left empty, Claude Code uses its default.
 
-- **Tools.** Claude gets the MCP servers ticked for the session and nothing
+- **Tools.** Claude gets the MCP servers in the session and nothing
   else: Claude Code's own tools (shell, file editing, web) are switched off,
   and MCP servers configured in Claude Code itself are not loaded. Nobody can
   answer a permission prompt from the chat window, so the session's MCP tools
@@ -216,13 +215,20 @@ be typed, and left empty, Claude Code uses its default.
 ## MCP servers
 
 No server is built in. Servers live in `mcp_servers.json` in the app's data
-folder and are managed from the start page:
+folder and are managed from the start page. The **MCP servers** box lists only
+the ones in the session, one line each: the name, where it runs (a list when it
+can run in more than one place), whether its service is up, **Start**/**Log**,
+**Edit** and **✕** (leave it out of the session; it stays set up). **Add…**
+has the rest:
 
-- **Add MCP server…** opens a form. "Start from" offers the presets in
-  `presets/` (edit hosts and paths before saving).
-- **Import JSON…** takes the configuration snippet most servers publish in
-  their README.
-- **Edit…** on a row changes or deletes that server.
+- your other servers, to put one in the session;
+- **New MCP server…**, a form whose "Start from" offers the presets in
+  `presets/` (edit hosts and paths before saving); a new server joins the
+  session;
+- **Import JSON…**, for the configuration snippet most servers publish in
+  their README;
+- **Edit a server**, for one that is not in the session (to change or delete
+  it).
 
 Changes are saved immediately and survive restarts.
 
@@ -393,8 +399,8 @@ start a service, read a server log, or run a script, and then return with
 **Continue “…”** (or by clicking the chat in the sidebar). A reply that was
 being written when you left carries on in the background.
 
-To **add or remove MCP servers mid-conversation**, go Back, change the ticked
-servers (and, if you like, the model and the effort), and press
+To **add or remove MCP servers mid-conversation**, go Back, change the
+session's servers (and, if you like, the model and the effort), and press
 **Continue “…”**. The agent restarts with the new settings and the same
 conversation. The model alone can be changed without leaving the chat; see
 [Changing the model](#changing-the-model). Either way it works between any
@@ -453,7 +459,7 @@ on; the folders are named after its bundle id, `io.github.gavcs.ai-console`:
 - `~/Library/Caches/io.github.gavcs.ai-console/`: small images it can draw
   again; safe to delete.
 - `~/Library/Preferences/io.github.gavcs.ai-console.plist`: the choices on
-  the start page (last model, effort, ticked servers) and the window's size.
+  the start page (last model, effort, the session's servers) and the window's size.
 - `~/Documents/AI Console/scripts/`: scripts you have Claude write (change it
   in **Settings → Programs and folders**). macOS asks once whether the app may
   use your Documents folder.
@@ -478,7 +484,7 @@ folder the first time the app starts (nothing already there is overwritten).
 - The app runs what you configure: the model server's start command, MCP
   server commands, and ssh to the hosts you name. Read a preset or a pasted
   snippet before saving it.
-- A model may call any tool of the MCP servers ticked for the session, without
+- A model may call any tool of the MCP servers in the session, without
   asking each time. Tick only what you would let it use.
 - An API key entered in Settings is stored as plain text in `settings.json`.
 - Conversations, including attached images and tool results, are stored

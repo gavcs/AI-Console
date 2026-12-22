@@ -1,5 +1,7 @@
 #pragma once
 #include <QHash>
+#include <QPointer>
+#include <QProcess>
 #include <QTimer>
 #include <QWidget>
 #include "LaunchConfig.h"
@@ -11,6 +13,7 @@ class QCheckBox;
 class QComboBox;
 class QLabel;
 class QLineEdit;
+class QMenu;
 class QNetworkAccessManager;
 class QNetworkReply;
 class QPlainTextEdit;
@@ -29,6 +32,7 @@ class LaunchPage : public QWidget {
     Q_OBJECT
 public:
     explicit LaunchPage(QWidget *parent = nullptr);
+    ~LaunchPage() override;
 
     LaunchConfig config() const;
 
@@ -61,15 +65,21 @@ protected:
     void hideEvent(QHideEvent *event) override;
 
 private:
+    // One configured MCP server. Only the ones chosen for the session get a
+    // row on the page (the widgets below); the others are in the Add menu.
     struct ToolRow {
-        QCheckBox   *enabled  = nullptr;
-        QComboBox   *location = nullptr;   // itemData: ToolLocation::id
+        bool         chosen   = false;     // in this session
+        QString      location;             // ToolLocation::id in use
+        QComboBox   *where    = nullptr;   // itemData: ToolLocation::id (only with several locations)
         QLabel      *status   = nullptr;
-        QPushButton *button   = nullptr;
+        QPushButton *button   = nullptr;   // Start / Log, for a server with a service
         bool         up       = false;
     };
 
-    void rebuildToolRows();
+    void rebuildToolRows();          // reload mcp_servers.json, keep what is chosen
+    void layoutToolRows();           // redraw the rows of the servers in the session
+    void setToolChosen(const QString &name, bool chosen);
+    void fillAddToolMenu();
     void editServer(const QString &name);   // empty name = add a new one
     void importServers();
     void applyServers(const QList<ServerConfig> &servers);
@@ -122,6 +132,9 @@ private:
     QHash<QString, ToolRow> m_tools;
     QVBoxLayout            *m_toolBoxLayout = nullptr;
     QWidget                *m_toolRows      = nullptr;
+    QLabel                 *m_toolNote      = nullptr;
+    QPushButton            *m_addTool       = nullptr;
+    QMenu                  *m_addToolMenu   = nullptr;
 
     // prompt mode
     QRadioButton   *m_chatMode     = nullptr;
@@ -136,6 +149,7 @@ private:
     // what is missing on this machine, if anything (hidden when nothing is)
     QLabel  *m_setupNote = nullptr;
     QString  m_pythonProblem;
+    QPointer<QProcess> m_pythonProbe;     // the check that Python can import mcp, while it runs
 
     QPushButton *m_start    = nullptr;
     QPushButton *m_continue = nullptr;   // shown while a chat is open

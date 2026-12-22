@@ -7,8 +7,8 @@ appends each command line to $FAKE_VM_DIR/calls.jsonl.
   check            "ok" ($FAKE_VM_UNSUPPORTED: "needs macOS 26 or later", exit 1)
   fetch-kernel     writes 2 MB to --out after "downloading" ($FAKE_VM_404: fails as a
                    release without the file would)
-  run ... -- CMD   runs CMD on this machine instead of in a VM, in --workdir, with
-                   the --env variables; stops it at --timeout; writes --status.
+  run ... -- CMD   runs CMD on this machine instead of in a VM, in --workspace (paths
+                   under --workdir mean that folder), with the --env variables; stops it at --timeout; writes --status.
                    $FAKE_VM_OOM: "killed for memory" (exit 137).
 """
 import json
@@ -72,7 +72,13 @@ if args[:1] == ["run"]:
     else:
         if cmd and cmd[0] == "python3":
             cmd[0] = sys.executable
-        proc = subprocess.Popen(cmd, cwd=opt("--workdir"), env=env)
+        guest, ws = opt("--workdir"), opt("--workspace") or opt("--workdir")
+
+        def host(p):                   # a path in the VM, on this machine
+            return ws + p[len(guest):] if p == guest or p.startswith(guest + "/") else p
+        cmd = [host(a) for a in cmd]
+        env = {k: host(v) for k, v in env.items()}
+        proc = subprocess.Popen(cmd, cwd=ws, env=env)
         try:
             done["exit_code"] = proc.wait(timeout=float(opt("--timeout", "60")))
         except subprocess.TimeoutExpired:

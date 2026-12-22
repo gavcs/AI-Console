@@ -59,7 +59,7 @@ if args[:1] == ["run"]:
     # docker run [options] IMAGE CMD...: options taking a value, then the image.
     takes_value = {"--name", "--network", "--tmpfs", "--user", "--cap-drop", "--security-opt", "--pids-limit",
                    "--memory", "--memory-swap", "--cpus", "--ulimit", "-v", "-w", "-e"}
-    i, name, cwd, env = 1, "", None, {"PATH": os.environ.get("PATH", "")}
+    i, name, cwd, env, mounts = 1, "", None, {"PATH": os.environ.get("PATH", "")}, {}
     while i < len(args) and args[i].startswith("-"):
         opt = args[i]
         value = args[i + 1] if opt in takes_value else None
@@ -67,11 +67,23 @@ if args[:1] == ["run"]:
             name = value
         elif opt == "-w":
             cwd = value
+        elif opt == "-v":
+            host, _, guest = value.partition(":")
+            mounts[guest] = host
         elif opt == "-e":
             k, _, v = value.partition("=")
             env[k] = v
         i += 2 if opt in takes_value else 1
     image, cmd = args[i], args[i + 1:]
+
+    def host(p):                       # a path in the container, on this machine
+        for guest, h in mounts.items():
+            if p == guest or p.startswith(guest + "/"):
+                return h + p[len(guest):]
+        return p
+    cwd = host(cwd) if cwd else cwd
+    cmd = [host(a) for a in cmd]
+    env = {k: host(v) for k, v in env.items()}
     containers = load("containers.json", {})
     if os.environ.get("FAKE_DOCKER_OOM"):
         containers[name] = {"oom": True, "code": 137}

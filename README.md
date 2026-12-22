@@ -414,9 +414,10 @@ kernel they boot (29 MB, checked against its checksum). Each language's image
 time they are needed; all of it takes about 300 MB on disk. A run then starts
 in under a second, as your user id, with no capabilities, no new privileges, a
 read-only system, a 256 MB `/tmp`, the VM's memory and CPUs as its limits, 64
-processes, files of at most 200 MB, and only the chat's workspace (and a folder
-you allow for a run) shared in. Nothing of this Mac is in the VM, not even its
-kernel. A run allowed the network gets it through macOS's own NAT for virtual
+processes, files of at most 200 MB, and only the chat's workspace (at
+`/workspace`) and a folder you allow for a run (at its own path) shared in.
+Nothing of this Mac is in the VM, not even its kernel, and no path in it names
+your user name or the app's data folder. A run allowed the network gets it through macOS's own NAT for virtual
 machines. On Automatic, Apple containers come first, then Docker if it is
 running, then Seatbelt.
 
@@ -426,8 +427,8 @@ each program runs in a container of a small official image for its language
 `debian:stable-slim` for bash and sh; fetched the first time it is needed),
 with no network, a read-only system, your user id rather than root, no Linux
 capabilities, a 256 MB `/tmp`, the same memory, process and time limits, and
-only the chat's workspace mounted (and a folder you allow for a run, at its
-own path). It runs in Docker's Linux VM, apart from this Mac's system. The app
+only the chat's workspace mounted, at `/workspace` (and a folder you allow for
+a run, at its own path). It runs in Docker's Linux VM, apart from this Mac's system. The app
 never starts Docker: when it is installed but not running, runs use Seatbelt
 and the chat's **Run code** section offers **Start Docker**. **Settings →
 Programs and folders → Code runner sandbox** chooses Automatic (the default),

@@ -353,9 +353,11 @@ def docker_checks():
     check(opt("--network") == "none" and "--read-only" in run_args and opt("--user") == f"{os.getuid()}:{os.getgid()}"
           and opt("--cap-drop") == "ALL" and opt("--security-opt") == "no-new-privileges"
           and opt("--pids-limit") == "64" and opt("--memory") == "2048m" and opt("--memory-swap") == "2048m"
-          and opt("--tmpfs").startswith("/tmp:") and mounts == [f"{real_ws}:{real_ws}"]
+          and opt("--tmpfs").startswith("/tmp:") and mounts == [f"{real_ws}:/workspace"]
+          and opt("-w") == "/workspace" and f"HOME=/workspace" in run_args and run_args[-1] == "/workspace/main.py"
           and "-p" not in run_args and "--privileged" not in run_args,
-          "no network, a read-only system, your user id, no capabilities, limits, only the workspace mounted")
+          "no network, a read-only system, your user id, no capabilities, limits, only the workspace mounted "
+          "(at /workspace: nothing in the container names this Mac's folders)")
     check(["rm", "-f", opt("--name")] in calls, "the container is removed afterwards")
     calls_before = len(calls)
     sandbox.run("python", "print(1)", str(ws), backend="auto")
@@ -433,7 +435,9 @@ def apple_checks():
     check(r.exit_code == 0 and "in the vm" in r.stdout and r.sandbox == "Apple container · python:3.13-slim",
           "once set up, Automatic runs the code in an Apple container, and says so")
     check(opt("--kernel") == str(vm_dir / kernel["file"]) and opt("--init") == kernel["init_image"]
-          and opt("--image") == "docker.io/library/python:3.13-slim" and opt("--workdir") == real_ws
+          and opt("--image") == "docker.io/library/python:3.13-slim"
+          and opt("--workdir") == "/workspace" and opt("--workspace") == real_ws
+          and "HOME=/workspace" in args and args[-1] == "/workspace/main.py"
           and opt("--uid") == str(os.getuid()) and opt("--memory") == "2048" and opt("--root") == str(vm_dir / "store"),
           "the VM gets the kernel, the init image, the language's image, the workspace, your user id and limits")
     check("--network" not in args and "--share" not in args, "...and no network, and no other folder")

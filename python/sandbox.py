@@ -11,14 +11,15 @@ Apple container: a lightweight Linux virtual machine of its own for each run
 kernel in vm_kernel.json, with the same image per language as Docker. In it
 the program runs as your user id with no capabilities, no new privileges, a
 read-only system, a 256 MB /tmp, 64 processes, files of at most 200 MB, the
-VM's memory and CPUs as its limits, and only the workspace (and an allowed
-folder) shared in. No network unless the run is allowed it. Nothing of this
+VM's memory and CPUs as its limits, and only the workspace (at /workspace)
+and an allowed folder shared in. No network unless the run is allowed it. Nothing of this
 Mac is in the VM: not even its kernel.
 
 Docker: a container of a small official image for the language (pulled the
 first time), with no network, a read-only system, your user id (not root), no
 Linux capabilities, a 256 MB /tmp, memory, CPU and process limits, and only
-the chat's workspace (and a folder the user allowed for the run) mounted. It
+the chat's workspace (at /workspace) and a folder the user allowed for the run
+mounted. It
 runs in Docker's Linux VM, so it does not share this Mac's kernel.
 
 Seatbelt is macOS's own (`sandbox-exec`, the mechanism the App Store sandbox
@@ -544,6 +545,18 @@ def _docker(*args: str, timeout: float = 30) -> subprocess.CompletedProcess:
     return subprocess.run([docker_cli() or "docker", *args], capture_output=True, text=True, timeout=timeout)
 
 
+# Where the chat's workspace is inside a container or VM: a path of its own, so
+# nothing in there names this Mac's folders (your user name, the app's data
+# folder). A folder you allow for a run keeps its own path, so the code can
+# name it as you do.
+GUEST_WS = "/workspace"
+
+
+def _in_guest(path: Path, ws: Path) -> str:
+    """`path`, inside the workspace, as the container or VM sees it."""
+    return str(Path(GUEST_WS) / path.relative_to(ws))
+
+
 def _run_docker(res: RunResult, lang: str, script: Path, ws: Path, writable: list[str], *, stdin: str,
                 network: bool, memory_mb: int, timeout: float) -> RunResult:
     image, program = DOCKER_IMAGES[lang]
@@ -560,7 +573,7 @@ def _run_docker(res: RunResult, lang: str, script: Path, ws: Path, writable: lis
         res.error = f"Docker did not answer ({type(e).__name__})"
         return res
     name = "aiconsole-run-" + uuid.uuid4().hex[:12]
-    mounts = ["-v", f"{ws}:{ws}"]
+    mounts = ["-v", f"{ws}:{GUEST_WS}"]
     for f in writable:
         mounts += ["-v", f"{f}:{f}"]                   # at the same path, so the code can name it as the user does
     cmd = [cli, "run", "--name", name, "-i",
@@ -570,11 +583,11 @@ def _run_docker(res: RunResult, lang: str, script: Path, ws: Path, writable: lis
            "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
            "--pids-limit", str(MAX_PROCESSES), "--memory", f"{memory_mb}m", "--memory-swap", f"{memory_mb}m",
            "--cpus", "2", "--ulimit", f"fsize={MAX_FILE_MB << 20}",
-           *mounts, "-w", str(ws),
-           "-e", f"HOME={ws}", "-e", "TMPDIR=/tmp", "-e", "LANG=C.UTF-8", "-e", "PYTHONUNBUFFERED=1",
+           *mounts, "-w", GUEST_WS,
+           "-e", f"HOME={GUEST_WS}", "-e", "TMPDIR=/tmp", "-e", "LANG=C.UTF-8", "-e", "PYTHONUNBUFFERED=1",
            "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", "TERM=dumb",
            # (stopped from inside too, should this server go away before it)
-           image, "timeout", "-s", "KILL", str(int(timeout) + 5), program, str(script)]
+           image, "timeout", "-s", "KILL", str(int(timeout) + 5), program, _in_guest(script, ws)]
     before = _snapshot(ws)
     start = time.monotonic()
     try:
@@ -633,16 +646,17 @@ def _run_apple(res: RunResult, lang: str, script: Path, ws: Path, writable: list
     status = Path(VM_DIR) / "runs" / f"{uuid.uuid4().hex}.json"
     status.parent.mkdir(parents=True, exist_ok=True)
     cmd = [VM_HELPER, "run", "--root", str(Path(VM_DIR) / "store"), "--kernel", str(Path(VM_DIR) / k["file"]),
-           "--init", k["init_image"], "--image", f"docker.io/library/{image}", "--workdir", str(ws),
+           "--init", k["init_image"], "--image", f"docker.io/library/{image}",
+           "--workdir", GUEST_WS, "--workspace", str(ws),
            "--uid", str(os.getuid()), "--gid", str(os.getgid()), "--memory", str(memory_mb), "--cpus", "2",
            "--timeout", f"{timeout:g}", "--status", str(status),
-           "--env", f"HOME={ws}", "--env", "TMPDIR=/tmp", "--env", "LANG=C.UTF-8", "--env", "PYTHONUNBUFFERED=1",
+           "--env", f"HOME={GUEST_WS}", "--env", "TMPDIR=/tmp", "--env", "LANG=C.UTF-8", "--env", "PYTHONUNBUFFERED=1",
            "--env", "PYTHONDONTWRITEBYTECODE=1", "--env", "TERM=dumb"]
     for f in writable:
         cmd += ["--share", f]                          # at its own path, so the code names it as the user does
     if network:
         cmd += ["--network"]
-    cmd += ["--", program, str(script)]
+    cmd += ["--", program, _in_guest(script, ws)]
     before = _snapshot(ws)
     start = time.monotonic()
     try:

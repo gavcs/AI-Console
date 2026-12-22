@@ -10,15 +10,17 @@
 //   aiconsole-vm check
 //       Prints "ok" when this Mac can run it (macOS 26 or later, Apple silicon).
 //   aiconsole-vm run --root DIR --kernel FILE --init IMAGE --image IMAGE --workdir DIR
-//                    [--share DIR]... [--env NAME=VALUE]... [--memory MB] [--cpus N]
+//                    [--workspace DIR] [--share DIR]... [--env NAME=VALUE]... [--memory MB] [--cpus N]
 //                    [--timeout SECONDS] [--network] [--uid N] [--gid N] [--status FILE]
 //                    -- PROGRAM [ARGS...]
 //       --root      where images and their unpacked file systems are kept
 //       --kernel    the Linux kernel (vmlinux) to boot
 //       --init      the init image (vminitd), e.g. ghcr.io/apple/containerization/vminit:0.60.1
 //       --image     the image to run in, e.g. docker.io/library/python:3.13-slim
+//       --workdir   the program's working folder in the VM, e.g. /workspace
+//       --workspace the folder of this Mac shared in at --workdir, read-write
+//                   (without it, the folder --workdir names, at its own path)
 //       --share     a folder of this Mac shared in at the same path, read-write
-//                   (the workdir is always shared)
 //       --status    a JSON file written at the end: exit code, whether the time
 //                   limit stopped it, an error
 //   aiconsole-vm fetch-kernel --url URL --digest sha256:HEX [--member PATH] --out FILE
@@ -45,6 +47,7 @@ struct Options {
     var initImage = ""
     var image = ""
     var workdir = ""
+    var workspace = ""
     var shares: [String] = []
     var env: [String] = []
     var memoryMB: UInt64 = 2048
@@ -78,6 +81,7 @@ func parse(_ args: [String]) -> Options {
         case "--init": o.initImage = value()
         case "--image": o.image = value()
         case "--workdir": o.workdir = value()
+        case "--workspace": o.workspace = value()
         case "--share": o.shares.append(value())
         case "--env": o.env.append(value())
         case "--memory": o.memoryMB = UInt64(value()) ?? o.memoryMB
@@ -196,7 +200,11 @@ func run(_ o: Options) async -> Int32 {
             config.process.stderr = Out(handle: FileHandle.standardError)
             config.mounts.append(.any(type: "tmpfs", source: "tmpfs", destination: "/tmp",
                                       options: ["nosuid", "nodev", "mode=1777", "size=262144k"]))
-            for dir in Set([o.workdir] + o.shares) {
+            // The workspace at the working folder (a path of its own, such as /workspace, so
+            // nothing in the VM names this Mac's folders), or the working folder at its own path.
+            config.mounts.append(.share(source: o.workspace.isEmpty ? o.workdir : o.workspace,
+                                        destination: o.workdir))
+            for dir in Set(o.shares) where dir != o.workdir {
                 config.mounts.append(.share(source: dir, destination: dir))
             }
             if o.network {

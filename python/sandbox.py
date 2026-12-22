@@ -141,16 +141,20 @@ def permissions(use: str, sandbox_name: str, *, network: bool, folder: str, root
     lines.append({"label": "Network", "warn": network,
                   "value": "the internet and your local network (it could send data anywhere)" if network
                   else "none"})
+    # One line per thing to look at, so that each ⚠ marks the thing itself, not a list.
     if root:
-        who = "root, with root's usual powers in a container" + \
-              (" and " + ", ".join(POWERS[p][1] for p in powers if POWERS[p][0] not in ROOT_CAPS)
-               if any(POWERS[p][0] not in ROOT_CAPS for p in powers) else "")
-    elif powers:
-        what = ", ".join(POWERS[p][1] for p in powers)
-        who = f"root, with only {what}" if as_root else f"you (not root), with {what}"
+        lines.append({"label": "Runs as", "value": "root", "warn": True})
+    elif as_root:
+        lines.append({"label": "Runs as", "value": "root (Docker gives powers only to root)", "warn": True})
     else:
-        who = "you (not root), with no special powers"
-    lines.append({"label": "Runs as", "value": who, "warn": bool(root or powers)})
+        lines.append({"label": "Runs as", "value": "you (not root)", "warn": False})
+    if root:
+        lines.append({"label": "Powers", "value": "root's usual powers in a container", "warn": False})
+    extra = [q for q in powers if not (root and POWERS[q][0] in ROOT_CAPS)]
+    for q in extra:
+        lines.append({"label": "Powers", "value": POWERS[q][1], "warn": True})
+    if not root and not extra:
+        lines.append({"label": "Powers", "value": "none", "warn": False})
     if as_root and use == "docker":
         lines.append({"label": "Note", "warn": True,
                       "value": "root in Docker is a weaker wall: every container shares Docker's one Linux VM, "

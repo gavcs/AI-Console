@@ -20,6 +20,7 @@
 // Exit code 0 if every step did what it should; each failure is printed.
 // What the backends were sent is asserted on by run_tests.sh afterwards.
 
+#include "temp_data.h"
 #include "ChatPage.h"
 #include "Commands.h"
 #include "EffortScale.h"
@@ -673,7 +674,9 @@ static void checkCodeRunner() {
                                      {"permissions", QJsonArray{
                                          QJsonObject{{"label", "Sandbox"}, {"value", "Docker · python:3.13-slim"}, {"warn", false}},
                                          QJsonObject{{"label", "Network"}, {"value", "none"}, {"warn", false}},
-                                         QJsonObject{{"label", "Runs as"}, {"value", "root, with root's usual powers in a container"}, {"warn", true}},
+                                         QJsonObject{{"label", "Runs as"}, {"value", "root"}, {"warn", true}},
+                                         QJsonObject{{"label", "Powers"}, {"value", "root's usual powers in a container"}, {"warn", false}},
+                                         QJsonObject{{"label", "Powers"}, {"value", "trace and debug other programs"}, {"warn", true}},
                                          QJsonObject{{"label", "Note"}, {"value", "root in Docker is a weaker wall"}, {"warn", true}},
                                          QJsonObject{{"label", "Your files"}, {"value", "none: only this chat's workspace"}, {"warn", false}},
                                          QJsonObject{{"label", "Limits"}, {"value", "stops after 60 s, 2048 MB of memory"}, {"warn", false}}}}});
@@ -691,6 +694,17 @@ static void checkCodeRunner() {
                   value("Network")->text() == "none" && value("Network")->objectName() == "permissionValue" &&
                   value("Note")->objectName() == "approvalWarning",
               "the card lists every permission the run asks for, the risky ones marked");
+        {
+            QStringList headings, marked;
+            for (QLabel *l : c8->findChildren<QLabel *>())
+                if (l->property("permission").toString() == "Powers")
+                    marked << (l->text().startsWith("⚠ ") ? "⚠" : "-");
+            for (QLabel *l : c8->findChild<QWidget *>("runPermissions")->findChildren<QLabel *>())
+                if (l->text() == "Powers")
+                    headings << l->text();
+            check(marked == QStringList({"-", "⚠"}) && headings.size() == 1,
+                  "each power is a line of its own, only the risky one marked, under one Powers heading");
+        }
         check(!c8->findChild<QPushButton *>("approveAlways") && !c8->findChild<QPushButton *>("approveAll") &&
                   byText<QLabel>(c8, "Runs like this one always ask: it wants root in Docker"),
               "root in Docker has no Always or Allow all, and the card says it always asks");
@@ -1024,6 +1038,7 @@ static void checkSettings() {
 }
 
 int main(int argc, char **argv) {
+    useTempData();                        // never the user's own data (temp_data.h)
     QApplication app(argc, argv);
     QCoreApplication::setOrganizationName("AI Console Test");
     QCoreApplication::setApplicationName("AI Console");

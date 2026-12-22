@@ -22,6 +22,7 @@
 // Exit code: 0 if the agent reached "ready" and the turn completed, 1 otherwise
 // (the screenshot is still written). Assertions live in run_tests.sh.
 
+#include "temp_data.h"
 #include "ChatPage.h"
 #include "LaunchConfig.h"
 #include "Commands.h"
@@ -55,6 +56,7 @@ static bool waitEnabled(QWidget *input, int ms) {
 }
 
 int main(int argc, char **argv) {
+    useTempData();                        // never the user's own data (temp_data.h)
     QApplication app(argc, argv);
     style::apply(app);
 

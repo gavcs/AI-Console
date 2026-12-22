@@ -2552,10 +2552,14 @@ void ChatPage::addRunApproval(Run &run, const QJsonObject &req) {
         g->setHorizontalSpacing(10);
         g->setVerticalSpacing(3);
         int row = 0;
+        QString previous;
         for (const QJsonValue &v : perms) {
             const QJsonObject line = v.toObject();
             const bool risky = line.value("warn").toBool();
-            auto *label = new QLabel(line.value("label").toString());
+            // Several lines under one heading (one per power): the heading once.
+            const QString heading = line.value("label").toString();
+            auto *label = new QLabel(heading == previous ? QString() : heading);
+            previous = heading;
             label->setObjectName("subtle");
             auto *value = new QLabel((risky ? QStringLiteral("⚠ ") : QString()) + line.value("value").toString());
             value->setObjectName(risky ? "approvalWarning" : "permissionValue");

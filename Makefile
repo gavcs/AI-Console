@@ -101,12 +101,12 @@ APP_OBJS_NO_MAIN := $(filter-out $(OBJ_DIR)/main.o,$(OBJS)) $(MOC_OBJS)
 SESSION_TEST_BIN := $(BIN_DIR)/session_driver
 FORMAT_TEST_BIN  := $(BIN_DIR)/format_driver
 
-$(TEST_BIN) $(SESSION_TEST_BIN) $(FORMAT_TEST_BIN): $(BIN_DIR)/%: tests/%.cpp $(APP_OBJS_NO_MAIN) | $(BIN_DIR)
+$(TEST_BIN) $(SESSION_TEST_BIN) $(FORMAT_TEST_BIN): $(BIN_DIR)/%: tests/%.cpp tests/temp_data.h $(APP_OBJS_NO_MAIN) | $(BIN_DIR)
 	$(CXX) $(CXXFLAGS) $< $(APP_OBJS_NO_MAIN) $(LDFLAGS) -o $@
 
 # The Python runtime installer on its own (tests/runtime_checks.sh).
 RUNTIME_TEST_BIN := $(BIN_DIR)/runtime_driver
-$(RUNTIME_TEST_BIN): tests/runtime_driver.cpp $(INC_DIR)/Runtime.h $(OBJ_DIR)/Runtime.o $(MOC_DIR)/moc_Runtime.o $(FLAGS_STAMP) | $(BIN_DIR)
+$(RUNTIME_TEST_BIN): tests/runtime_driver.cpp tests/temp_data.h $(INC_DIR)/Runtime.h $(OBJ_DIR)/Runtime.o $(MOC_DIR)/moc_Runtime.o $(FLAGS_STAMP) | $(BIN_DIR)
 	$(CXX) $(CXXFLAGS) $< $(OBJ_DIR)/Runtime.o $(MOC_DIR)/moc_Runtime.o $(LDFLAGS) -o $@
 
 test: $(TEST_BIN) $(SESSION_TEST_BIN) $(FORMAT_TEST_BIN) $(RUNTIME_TEST_BIN)

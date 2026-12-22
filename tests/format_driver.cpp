@@ -3,6 +3,7 @@
 // Runs headless:  QT_QPA_PLATFORM=offscreen format_driver [--shot out.png]
 // Prints PASS/FAIL lines; exit code 0 if all passed.
 
+#include "temp_data.h"
 #include "MessageView.h"
 #include "Style.h"
 #include "TextKeys.h"
@@ -72,6 +73,7 @@ static QTextBlock blockWith(QTextDocument *doc, const QString &text) {
 }
 
 int main(int argc, char **argv) {
+    useTempData();                        // never the user's own data (temp_data.h)
     QApplication app(argc, argv);
     style::apply(app);
     QString shot;

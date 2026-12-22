@@ -97,7 +97,7 @@ Requires the same toolchain as the app (Qt 6 via Homebrew, `clang++`) plus a
 | `AI_CONSOLE_SERVER_PORT` | Talk to a model server on this local port instead of the one in Settings. |
 | `AI_CONSOLE_CLAUDE` | The `claude` program to run. |
 | `AI_CONSOLE_HISTORY_DIR` | Where sessions are saved. |
-| `AI_CONSOLE_DATA_DIR` | The app's data folder (settings, MCP servers, working files); `run_tests.sh` points it at a temp folder. |
+| `AI_CONSOLE_DATA_DIR` | The app's data folder (settings, MCP servers, working files); `run_tests.sh` points it at a temp folder. A driver started without it (or without `AI_CONSOLE_HISTORY_DIR`) makes a temp folder of its own (`temp_data.h`), so running one by hand never touches your own data. |
 
 ## Coverage
 

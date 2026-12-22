@@ -230,7 +230,7 @@ async def server_checks():
         req = ap.seen[-2]
         labels = [x["label"] for x in req.get("permissions", [])]
         net = next((x for x in req.get("permissions", []) if x["label"] == "Network"), {})
-        check(labels == ["Sandbox", "Network", "Runs as", "Your files", "Limits"] and net.get("warn")
+        check(labels == ["Sandbox", "Network", "Runs as", "Powers", "Your files", "Limits"] and net.get("warn")
               and req.get("always_asks") == "" and req.get("root") is False and req.get("powers") == [],
               "a request lists every permission the run asks for, the network marked")
 
@@ -422,7 +422,9 @@ def docker_checks():
     perms = sandbox.permissions("docker", "Docker · python:3.13-slim", network=False, folder="", root=False,
                                 powers=["net_raw"], timeout=60)
     who = next(x for x in perms if x["label"] == "Runs as")
-    check(who["warn"] and who["value"].startswith("root, with only raw network")
+    powers_shown = [x for x in perms if x["label"] == "Powers"]
+    check(who["warn"] and who["value"].startswith("root (Docker gives powers only to root)")
+          and [x["value"] for x in powers_shown] == [sandbox.POWERS["net_raw"][1]] and powers_shown[0]["warn"]
           and any(x["label"] == "Note" and "weaker wall" in x["value"] for x in perms),
           "the permissions say a power in Docker is root, and that root in Docker is a weaker wall")
 
@@ -516,12 +518,19 @@ def apple_checks():
     check(args[args.index("--uid") + 1] == "0" and "CHOWN" in caps and "SYS_ADMIN" not in caps,
           "root in a VM is root with root's usual container powers")
     perms = sandbox.permissions("apple", "Apple container · python:3.13-slim", network=True, folder="", root=False,
-                                powers=["net_raw"], timeout=30)
+                                powers=["net_raw", "ptrace"], timeout=30)
     by = {x["label"]: x for x in perms}
-    check(set(by) == {"Sandbox", "Network", "Runs as", "Your files", "Limits"} and by["Network"]["warn"]
-          and by["Runs as"]["value"].startswith("you (not root), with raw network") and not by["Your files"]["warn"]
-          and by["Limits"]["value"].startswith("stops after 30 s"),
-          "the permissions list every line: sandbox, network, who it runs as, your files, limits")
+    shown = [(x["label"], x["warn"]) for x in perms]
+    check(shown == [("Sandbox", False), ("Network", True), ("Runs as", False), ("Powers", True), ("Powers", True),
+                    ("Your files", False), ("Limits", False)]
+          and by["Runs as"]["value"] == "you (not root)" and by["Limits"]["value"].startswith("stops after 30 s"),
+          "the permissions list every line, and each power on its own line, marked: not one mark on a list")
+    perms = sandbox.permissions("apple", "x", network=False, folder="", root=True, powers=["net_raw", "ptrace"],
+                                timeout=30)
+    check([(x["label"], x["value"], x["warn"]) for x in perms if x["label"] in ("Runs as", "Powers")] ==
+          [("Runs as", "root", True), ("Powers", "root's usual powers in a container", False),
+           ("Powers", sandbox.POWERS["ptrace"][1], True)],
+          "root is marked once; a power root already has is not listed again, one it lacks is")
     r = sandbox.run("python", "import time; time.sleep(30)", str(ws), backend="apple", timeout=1)
     check(r.stopped.startswith("time limit"), "the time limit stops it")
     os.environ["FAKE_VM_OOM"] = "1"

@@ -13,6 +13,7 @@
 //   runtime_driver info                       print url/sha256/size/downloadable/pythonBin
 //
 // The exit code is 0 when finished(ok) was emitted, 1 when it failed, 2 on misuse.
+#include "temp_data.h"
 #include "Runtime.h"
 
 #include <QCoreApplication>
@@ -25,6 +26,7 @@ static void out(const QString &line) {
 }
 
 int main(int argc, char **argv) {
+    useTempData();                        // never the user's own data (temp_data.h)
     QCoreApplication app(argc, argv);
     const QStringList args = app.arguments().mid(1);
     const QString mode = args.value(0);

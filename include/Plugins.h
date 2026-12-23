@@ -35,18 +35,40 @@ namespace plugins {
 
 // ---- what this app supports --------------------------------------------------------------
 
-inline QStringList apis() { return {QStringLiteral("0.1")}; }
+// The plugin APIs this app takes (docs/plugin-protocol.md): 0.1, the data-only kinds; 0.2, a
+// program and the kinds that need one or add to the UI.
+inline QStringList apis() { return {QStringLiteral("0.1"), QStringLiteral("0.2")}; }
 
 // The kinds of contribution this app takes, and the newest version of each.
 inline const QMap<QString, int> &kinds() {
-    static const QMap<QString, int> k{{"tool-server", 1}, {"system", 1}, {"switch", 1}};
+    static const QMap<QString, int> k{{"tool-server", 1}, {"system", 1}, {"switch", 1}, {"command", 1},
+                                      {"file-action", 1}, {"chat-preset", 1}, {"panel", 1}, {"card", 1},
+                                      {"settings", 1}, {"sandbox-backend", 1}};
     return k;
+}
+
+// The kinds a plugin written for plugin API 0.1 may use (the rest came with 0.2).
+inline bool kindInApi(const QString &kind, const QString &api) {
+    static const QStringList first{"tool-server", "system", "switch"};
+    return api != QLatin1String("0.1") || first.contains(kind);
 }
 
 // Kinds that are planned (docs/plugins.md) but not taken by this version.
 inline const QStringList &laterKinds() {
-    static const QStringList k{"chat-preset", "command", "file-action", "panel", "card", "settings",
-                               "sandbox-backend", "provider"};
+    static const QStringList k{"provider"};
+    return k;
+}
+
+// The permissions a plugin may ask for (docs/plugin-protocol.md, section 4).
+inline const QStringList &permissionKinds() {
+    static const QStringList k{"storage", "chat.read", "chat.write", "chat.send", "workspace", "files", "app",
+                               "network", "sandbox"};
+    return k;
+}
+
+// The ids the app's own code runner sandboxes have (a sandbox-backend can't take them).
+inline const QStringList &builtInBackends() {
+    static const QStringList k{"apple", "docker", "seatbelt", "auto", "standard"};
     return k;
 }
 
@@ -119,8 +141,69 @@ inline QString contributionProblem(const Contribution &c) {
     } else if (c.kind == QLatin1String("switch")) {
         if (c.json.value("name").toString().isEmpty())
             return QStringLiteral("a switch needs a name (what it allows)");
+    } else if (c.kind == QLatin1String("command") || c.kind == QLatin1String("file-action")) {
+        static const QRegularExpression slashRe(QStringLiteral("^[a-z0-9][a-z0-9-]{0,31}$"));
+        const bool prompt = !c.json.value("prompt").toString().trimmed().isEmpty(), run = c.json.value("run").toBool();
+        if (c.json.value("title").toString().trimmed().isEmpty())
+            return QStringLiteral("it needs a title");
+        if (prompt == run)
+            return QStringLiteral("it needs a prompt or \"run\": true (one of them)");
+        if (c.kind == QLatin1String("command") && c.json.contains("slash") &&
+            !slashRe.match(c.json.value("slash").toString()).hasMatch())
+            return QStringLiteral("its slash must be lowercase letters, digits and -");
+        if (c.kind == QLatin1String("file-action")) {
+            const QJsonObject match = c.json.value("match").toObject();
+            static const QRegularExpression hexRe(QStringLiteral("^([0-9a-fA-F]{2}){1,16}$"));
+            bool any = false;
+            for (const QJsonValue &e : match.value("extensions").toArray())
+                any = any || !e.toString().isEmpty();
+            for (const QJsonValue &m : match.value("magic").toArray()) {
+                if (!hexRe.match(m.toString()).hasMatch())
+                    return QStringLiteral("its magic must be hex bytes (at most 16)");
+                any = true;
+            }
+            if (!any)
+                return QStringLiteral("its match needs extensions or magic");
+        }
+    } else if (c.kind == QLatin1String("chat-preset")) {
+        if (c.json.value("title").toString().trimmed().isEmpty())
+            return QStringLiteral("it needs a title");
+    } else if (c.kind == QLatin1String("panel")) {
+        if (c.json.value("title").toString().trimmed().isEmpty())
+            return QStringLiteral("it needs a title");
+    } else if (c.kind == QLatin1String("card")) {
+        static const QStringList shows{"code", "markdown", "text"};
+        if (c.json.value("tool").toString().trimmed().isEmpty())
+            return QStringLiteral("it needs the tool it shows");
+        if (!shows.contains(c.json.value("show").toString()))
+            return QStringLiteral("its show must be code, markdown or text");
+    } else if (c.kind == QLatin1String("settings")) {
+        static const QStringList types{"text", "number", "checkbox", "choice", "secret"};
+        static const QRegularExpression fieldRe(QStringLiteral("^[a-z0-9_-]{1,32}$"));
+        const QJsonArray fields = c.json.value("fields").toArray();
+        if (fields.isEmpty())
+            return QStringLiteral("it needs fields");
+        for (const QJsonValue &f : fields)
+            if (!fieldRe.match(f["id"].toString()).hasMatch() || !types.contains(f["type"].toString()) ||
+                f["label"].toString().trimmed().isEmpty())
+                return QStringLiteral("each field needs an id, a label and a type (text, number, checkbox, choice, "
+                                      "secret)");
+    } else if (c.kind == QLatin1String("sandbox-backend")) {
+        static const QStringList isolations{"vm", "container", "process"};
+        if (c.json.value("title").toString().trimmed().isEmpty())
+            return QStringLiteral("it needs a title");
+        if (!isolations.contains(c.json.value("isolation").toString()))
+            return QStringLiteral("its isolation must be vm, container or process");
+        if (builtInBackends().contains(c.id))
+            return QStringLiteral("%1 is one of the app's own sandboxes").arg(c.id);
     }
     return {};
+}
+
+// Whether a contribution needs the plugin's program to work.
+inline bool needsProgram(const Contribution &c) {
+    return c.kind == QLatin1String("panel") || c.kind == QLatin1String("sandbox-backend") ||
+           ((c.kind == QLatin1String("command") || c.kind == QLatin1String("file-action")) && c.json.value("run").toBool());
 }
 
 // Read a plugin.json. False, with why, if the plugin can't be used by this app at all.
@@ -167,9 +250,24 @@ inline bool parseManifest(const QByteArray &bytes, Manifest *m, QString *error) 
     if (!error->isEmpty())
         return false;
     m->program = o.value("program").toObject();
-    for (const QJsonValue &p : o.value("permissions").toArray())
-        if (p.isObject() && !p["kind"].toString().isEmpty())
-            m->permissions.append(p);
+    if (!m->program.isEmpty() && (m->api == QLatin1String("0.1") || m->program.value("command").toString().isEmpty())) {
+        *error = m->api == QLatin1String("0.1") ? QStringLiteral("a program needs plugin API 0.2")
+                                                : QStringLiteral("its program needs a command");
+        return false;
+    }
+    for (const QJsonValue &p : o.value("permissions").toArray()) {
+        const QString kind = p["kind"].toString();
+        if (!p.isObject() || !permissionKinds().contains(kind)) {
+            *error = QStringLiteral("it asks for a permission this app doesn't know: %1").arg(kind);
+            return false;
+        }
+        if (kind == QLatin1String("app") && !QRegularExpression(QStringLiteral("^[a-z0-9][a-z0-9-]{0,31}$"))
+                                                   .match(p["id"].toString()).hasMatch()) {
+            *error = QStringLiteral("an app permission needs an id (lowercase letters, digits and -)");
+            return false;
+        }
+        m->permissions.append(p);
+    }
     m->downloads = o.value("downloads").toArray();
     for (const QJsonValue &w : o.value("warnings").toArray())
         if (!w.toString().trimmed().isEmpty())
@@ -199,13 +297,17 @@ inline bool parseManifest(const QByteArray &bytes, Manifest *m, QString *error) 
         }
         seen << key;
         QString why;
-        if (!kinds().contains(c.kind))
+        if (kinds().contains(c.kind) && !kindInApi(c.kind, m->api))
+            why = QStringLiteral("%1 needs plugin API 0.2 (this plugin says %2)").arg(c.kind, m->api);
+        else if (!kinds().contains(c.kind))
             why = laterKinds().contains(c.kind) ? QStringLiteral("%1 isn't supported by this version of AI Console").arg(c.kind)
                                                 : QStringLiteral("this app doesn't know the kind %1").arg(c.kind);
         else if (c.version > kinds().value(c.kind))
             why = QStringLiteral("needs %1 v%2; this app has v%3").arg(c.kind).arg(c.version).arg(kinds().value(c.kind));
         else
             why = contributionProblem(c);
+        if (why.isEmpty() && needsProgram(c) && m->program.value("command").toString().isEmpty())
+            why = QStringLiteral("it needs the plugin's program, and the plugin has none");
         if (why.isEmpty()) {
             m->contributions << c;
         } else if (c.required) {
@@ -410,6 +512,105 @@ inline bool find(const QString &id, Plugin *found) {
 inline QString folderOf(const QString &id) {
     Plugin p;
     return find(id, &p) ? p.dir : QString();
+}
+
+// ---- a plugin's settings (its "settings" contribution) --------------------------------------
+
+inline QString settingsPath(const QString &id) { return dataFolder(id) + QStringLiteral("/settings.json"); }
+
+// Its settings: each field's saved value, or its default.
+inline QJsonObject settingsOf(const Plugin &p) {
+    QJsonObject saved;
+    QFile f(settingsPath(p.m.id));
+    if (f.open(QIODevice::ReadOnly))
+        saved = QJsonDocument::fromJson(f.readAll()).object();
+    QJsonObject out;
+    for (const Contribution &c : p.m.of("settings"))
+        for (const QJsonValue &field : c.json.value("fields").toArray()) {
+            const QString id = field["id"].toString();
+            out[id] = saved.contains(id) ? saved.value(id) : field["default"];
+        }
+    return out;
+}
+
+inline bool saveSettings(const QString &id, const QJsonObject &values, QString *error) {
+    QDir().mkpath(dataFolder(id));
+    QSaveFile f(settingsPath(id));
+    if (!f.open(QIODevice::WriteOnly) || f.write(QJsonDocument(values).toJson()) < 0 || !f.commit()) {
+        *error = f.errorString();
+        return false;
+    }
+    QFile::setPermissions(settingsPath(id), QFileDevice::ReadOwner | QFileDevice::WriteOwner);   // secrets
+    return true;
+}
+
+// Whether the plugin was allowed a permission (for "app": that app's id).
+inline bool allowed(const Plugin &p, const QString &kind, const QString &app = QString()) {
+    for (const QJsonValue &g : p.granted)
+        if (g["kind"].toString() == kind && (app.isEmpty() || g["id"].toString() == app))
+            return true;
+    return kind == QLatin1String("storage");
+}
+
+// The app permission called `app` the plugin was allowed, or {}.
+inline QJsonObject appPermission(const Plugin &p, const QString &app) {
+    for (const QJsonValue &g : p.granted)
+        if (g["kind"].toString() == QLatin1String("app") && g["id"].toString() == app)
+            return g.toObject();
+    return {};
+}
+
+// The plugin library for Python programs (sdk/python: aiconsole_plugin).
+inline QString sdkDir() {
+    const QByteArray override = qgetenv("AI_CONSOLE_SDK_DIR");
+    return !override.isEmpty() ? QString::fromLocal8Bit(override)
+                               : QDir::cleanPath(commands::pythonDir() + QStringLiteral("/../sdk/python"));
+}
+
+// ---- sandbox backends' probes (docs/plugin-protocol.md section 7) ------------------------------
+
+// One digest of every file the plugin has (as they are now): its probes hold only for these.
+inline QString filesDigest(const Plugin &p) {
+    QCryptographicHash h(QCryptographicHash::Sha256);
+    const QMap<QString, QString> files = hashFiles(p.dir, nullptr, false);
+    for (auto it = files.cbegin(); it != files.cend(); ++it)
+        h.addData((it.key() + ':' + it.value() + '\n').toUtf8());
+    return QString::fromLatin1(h.result().toHex());
+}
+
+// What the probes found for the plugin's backends: {"digest", "when", "backends": {id: {"ok",
+// "results": [{"name", "ok", "detail"}]}}}, kept with the plugin's record.
+inline QJsonObject probes(const QString &id) {
+    const QJsonObject record = readRecord();
+    const QJsonObject mine = record.value("plugins").toObject().value(id).toObject();
+    return (mine.isEmpty() ? record.value("app").toObject().value(id).toObject() : mine).value("probes").toObject();
+}
+
+inline bool saveProbes(const Plugin &p, const QString &backend, const QJsonObject &result, QString *error) {
+    QJsonObject record = readRecord();
+    const char *section = p.origin == QLatin1String("app") ? "app" : "plugins";
+    QJsonObject list = record.value(QLatin1String(section)).toObject();
+    QJsonObject r = list.value(p.m.id).toObject();
+    QJsonObject pr = r.value("probes").toObject();
+    const QString digest = filesDigest(p);
+    if (pr.value("digest").toString() != digest)
+        pr = QJsonObject{};                        // its files changed: what was found before no longer holds
+    pr["digest"] = digest;
+    pr["when"] = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
+    QJsonObject backends = pr.value("backends").toObject();
+    backends[backend] = result;
+    pr["backends"] = backends;
+    r["probes"] = pr;
+    list[p.m.id] = r;
+    record[QLatin1String(section)] = list;
+    return writeRecord(record, error);
+}
+
+// Whether a plugin's backend passed every probe, for the files the plugin has now.
+inline bool backendPassed(const Plugin &p, const QString &backend) {
+    const QJsonObject pr = probes(p.m.id);
+    return pr.value("digest").toString() == filesDigest(p) &&
+           pr.value("backends").toObject().value(backend).toObject().value("ok").toBool();
 }
 
 // ---- installing ------------------------------------------------------------------------------
@@ -690,6 +891,24 @@ inline QString contributionText(const Contribution &c) {
             .arg(c.json.value("system").toObject().value("name").toString(c.id), c.id);
     if (c.kind == QLatin1String("switch"))
         return QStringLiteral("a sandbox switch: %1 (off until you turn it on)").arg(c.json.value("name").toString(c.id));
+    const QString title = c.json.value("title").toString(c.id);
+    if (c.kind == QLatin1String("command"))
+        return QStringLiteral("a command, /%1: %2%3").arg(c.json.value("slash").toString(c.id), title,
+                                                          c.json.value("run").toBool() ? QStringLiteral(" (its program answers)")
+                                                                                       : QString());
+    if (c.kind == QLatin1String("file-action"))
+        return QStringLiteral("a file action, %1, offered on files it matches").arg(title);
+    if (c.kind == QLatin1String("chat-preset"))
+        return QStringLiteral("a chat preset, %1, offered on the start page").arg(title);
+    if (c.kind == QLatin1String("panel"))
+        return QStringLiteral("a panel, %1, on a chat's Plugins tab").arg(title);
+    if (c.kind == QLatin1String("card"))
+        return QStringLiteral("a card: how results of %1 are shown").arg(c.json.value("tool").toString());
+    if (c.kind == QLatin1String("settings"))
+        return QStringLiteral("settings of its own, here under the plugin");
+    if (c.kind == QLatin1String("sandbox-backend"))
+        return QStringLiteral("a code runner sandbox, %1 (%2), offered once it passes the checks").arg(
+            title, c.json.value("isolation").toString());
     return c.kind + ' ' + c.id;
 }
 

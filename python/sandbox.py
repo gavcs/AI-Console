@@ -156,6 +156,11 @@ def permissions(use: str, sandbox_name: str, *, network: bool, folder: str, root
     run names one (or the chat has one set: `fixed`)."""
     as_root, caps = run_as(use, root, powers)
     lines = [{"label": "Sandbox", "value": sandbox_name, "warn": False}]
+    if isinstance(backend(use), PluginBackend):
+        b = backend(use)
+        lines.append({"label": "Isolation", "warn": True,
+                      "value": f"{ISOLATION_WORDS[b.isolation]}, as the {b.plugin} plugin describes it (it passed the "
+                               "app's checks: no network, none of your files)"})
     if system is not None or fixed:
         lines.append(system_line(system, image, fixed))
     if arch == INTEL:
@@ -367,7 +372,7 @@ def install(manager: str, packages, workspace: str, box: str, *, backend: str = 
         res = BACKENDS[use].execute(res, image, program, ws / ".install", ws, [], stdin="", network=True,
                                     memory_mb=memory_mb, timeout=max(1.0, min(float(timeout), INSTALL_TIMEOUT)),
                                     as_root=True, caps=ROOT_CAPS, box=box, keep=True, argv=argv,
-                                    env=system_env(system), arch=arch)
+                                    env=system_env(system), arch=arch, language=lang)
     return res
 
 
@@ -455,13 +460,13 @@ def start_job(job_id: str, command: str, workspace: str, jobs_dir: str, *, box: 
     shell = shell_language(system)
     arch = INTEL if system is not None and system.arch == INTEL else arch
     use, why = choose(backend, shell)
-    if not use or not BACKENDS[use].linux:
-        return None, (f"long jobs need {linux_names()}: this chat's runs use {BACKENDS[use].title}"
+    if not use or not BACKENDS[use].jobs:
+        return None, (f"long jobs need {job_names()}: this chat's runs use {BACKENDS[use].title}"
                       if use else why or "no sandbox for it")
     powers, unknown = power_names(powers)
     if unknown:
         return None, f"unknown powers {', '.join(unknown)}"
-    if refused := arch_refused(use, arch):
+    if refused := system_refused(use, system) or privileges_refused(use, root, powers) or arch_refused(use, arch):
         return None, refused
     ws = Path(workspace).expanduser()
     ws.mkdir(parents=True, exist_ok=True)
@@ -966,6 +971,9 @@ class Backend:
     powers_need_root = False    # gives powers only to root (so asking for one means root)
     where = ""                  # said after its title when it can't do something: ", which runs ..."
     root_warning = ""           # shown on a card that runs as root in it (and such a run always asks)
+    executes = True             # runs through execute() (Seatbelt runs in run() itself)
+    jobs = False                # can run background jobs (start_job)
+    plugin = ""                 # the plugin it comes from (its name), for a plugin's sandbox
 
     def state(self) -> str:
         return "ready"
@@ -1018,6 +1026,7 @@ class Backend:
 
 class SeatbeltBackend(Backend):
     id, title, name, where = "seatbelt", "macOS Seatbelt", "macOS Seatbelt", ", which runs on your Mac itself"
+    executes = False
 
     def has_language(self, lang: str) -> bool:
         return True                             # run() says so if this Mac has no such interpreter
@@ -1028,7 +1037,7 @@ class SeatbeltBackend(Backend):
 
 class DockerBackend(Backend):
     id, title, name = "docker", "Docker", "Docker"
-    isolation, linux, powers_need_root = "container", True, True
+    isolation, linux, powers_need_root, jobs = "container", True, True, True
     root_warning = ("root in Docker is a weaker wall: every container shares Docker's one Linux VM, "
                     "and Docker Desktop shares your /Users folder with that VM")
 
@@ -1049,6 +1058,7 @@ class DockerBackend(Backend):
         return _docker_has(docker_box_tag(box, image))
 
     def execute(self, res, image, program, script, ws, writable, *, arch, **how):
+        how.pop("language", None)
         return _run_docker(res, image, program, script, ws, writable, **how)
 
     def job_command(self, job_id, image, program, script, ws, jobs, *, as_root, caps, memory_mb, timeout,
@@ -1076,7 +1086,7 @@ class DockerBackend(Backend):
 
 class AppleBackend(Backend):
     id, title, name = "apple", "Apple container", "an Apple container"
-    isolation, linux, intel = "vm", True, True
+    isolation, linux, intel, jobs = "vm", True, True, True
 
     def state(self) -> str:
         return apple_state()
@@ -1111,6 +1121,7 @@ class AppleBackend(Backend):
         return _box_lock(box, image, arch)
 
     def execute(self, res, image, program, script, ws, writable, *, arch, **how):
+        how.pop("language", None)
         return _run_apple(res, image, program, script, ws, writable, arch=arch, **how)
 
     def job_command(self, job_id, image, program, script, ws, jobs, *, as_root, caps, memory_mb, timeout,
@@ -1140,6 +1151,160 @@ class AppleBackend(Backend):
         return cmd, cleanup, "", ""
 
 
+SDK_DIR = os.environ.get("AI_CONSOLE_SDK_DIR", "")      # aiconsole_plugin (set by mcp_sandbox.py --sdk)
+PLUGIN_JOB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "plugin_job.py")
+ISOLATION_WORDS = {"vm": "a virtual machine", "container": "a container", "process": "a process on this Mac"}
+
+
+class PluginBackend(Backend):
+    """A plugin's sandbox (docs/plugin-protocol.md section 7): its program runs the code. The code
+    runner starts that program itself, once, and keeps it while it lives (and again if it died).
+    The app passes only those that passed the probes for the plugin's files as they are."""
+
+    jobs = True
+
+    def __init__(self, spec: dict, plugin_dir: str, data_dir: str, plugin_name: str, plugin_id: str):
+        self.id = str(spec["id"])
+        self.title = str(spec.get("title") or self.id)[:40]
+        self.name = str(spec.get("name") or self.title)[:40]
+        self.isolation = spec.get("isolation") if spec.get("isolation") in ISOLATION_WORDS else "process"
+        self.linux, self.intel = bool(spec.get("linux")), bool(spec.get("intel"))
+        self.root_warning = str(spec.get("root_warning") or "")[:300]
+        self.languages = {language_name(x) for x in spec.get("languages") or [] if isinstance(x, str)}
+        self.plugin, self.plugin_id = plugin_name, plugin_id
+        self.dir, self.data = plugin_dir, data_dir
+        self.where = f", from the {plugin_name} plugin"
+        self._client = None
+        self._why = ""
+        self._lock = threading.Lock()
+
+    def client(self):
+        """Its program, started (and its handshake done) if it isn't running."""
+        with self._lock:
+            if self._client is not None and self._client.alive:
+                return self._client
+            if SDK_DIR and SDK_DIR not in sys.path:
+                sys.path.insert(0, SDK_DIR)
+            from aiconsole_plugin.client import ProgramClient   # noqa: PLC0415 (only with a plugin's sandbox)
+            c = ProgramClient(self.dir, data_dir=self.data, sdk_path=SDK_DIR or None)
+            c.initialize(permissions=[], settings={}, kinds={"sandbox-backend": [1]}, events=[])
+            self._client = c
+            return c
+
+    def close(self) -> None:
+        with self._lock:
+            if self._client is not None:
+                with contextlib.suppress(Exception):
+                    self._client.close()
+                self._client = None
+
+    def state(self) -> str:
+        try:
+            r = self.client().backend_state(self.id)
+        except Exception as e:  # noqa: BLE001 - whatever stopped its program, it can't run now
+            self._why = f"its program didn't start or answer: {e}"
+            return "unavailable"
+        state = str(r.get("state", "")) if isinstance(r, dict) else ""
+        self._why = str(r.get("why", "")) if isinstance(r, dict) else ""
+        return state or "unavailable"
+
+    def unready(self, state: str) -> str:
+        return f"{self.title} (the {self.plugin} plugin's sandbox) can't run now: {self._why or state}"
+
+    def has_language(self, lang: str) -> bool:
+        return lang in DOCKER_IMAGES if self.linux else lang in self.languages
+
+    def language_refused(self, language: str) -> str:
+        have = sorted(DOCKER_IMAGES) if self.linux else sorted(self.languages)
+        return f"{self.title} can't run {language!r}: it runs {', '.join(have) or 'nothing'}"
+
+    def label(self, lang: str, system: "System | None", arch: str) -> str:
+        image = f" · {image_for(lang, system)[0]}" if self.linux else ""
+        return f"{self.title}{image} (the {self.plugin} plugin's)"
+
+    def _box(self, box: str) -> str:
+        """Its part of the chat's box: a folder of its own there (Reset box deletes it all)."""
+        if not box:
+            return ""
+        d = Path(box) / f"plugin-{self.id}"
+        d.mkdir(parents=True, exist_ok=True)
+        return str(d)
+
+    def in_box(self, box: str, image: str, arch: str) -> bool:
+        return bool(box)
+
+    def run_lock(self, box: str, image: str, arch: str):
+        return _box_lock(box, f"plugin-{self.id}", arch) if box else contextlib.nullcontext()
+
+    def params(self, image: str, program: str, script: Path, ws: Path, writable: list[str], *, arch: str,
+               language: str = "", stdin: str = "", network: bool = False, memory_mb: int = MAX_MEMORY_MB,
+               timeout: float = DEFAULT_TIMEOUT, as_root: bool = False, caps=(), box: str = "", keep: bool = False,
+               argv=None, env=()) -> dict:
+        """backend/run's params (docs/plugin-protocol.md section 7)."""
+        return {"run": uuid.uuid4().hex, "backend": self.id, "language": language, "image": image,
+                "program": program, "script": str(script), "argv": list(argv or []), "workspace": str(ws),
+                "writable": list(writable), "stdin": stdin, "network": bool(network), "memory_mb": int(memory_mb),
+                "timeout": float(timeout), "as_root": bool(as_root), "caps": list(caps), "box": self._box(box),
+                "keep": bool(keep), "env": list(env), "arch": arch}
+
+    def execute(self, res, image, program, script, ws, writable, *, arch, **how):
+        params = self.params(image, program, script, ws, writable, arch=arch, **how)
+        start = time.monotonic()
+        try:
+            r = self.client().backend_run(params)
+        except Exception as e:  # noqa: BLE001 - its program stopped, timed out, or refused
+            res.error = f"the {self.plugin} plugin's sandbox couldn't run it: {e}"
+            return res
+        if not isinstance(r, dict):
+            res.error = f"the {self.plugin} plugin's sandbox gave no result"
+            return res
+        res.exit_code = r.get("exit_code") if isinstance(r.get("exit_code"), int) else None
+        res.stdout = str(r.get("stdout") or "")[:MAX_OUTPUT]
+        res.stderr = str(r.get("stderr") or "")[:MAX_OUTPUT]
+        res.stopped = str(r.get("stopped") or "")[:300]
+        res.error = str(r.get("error") or "")[:2000]
+        res.seconds = float(r.get("seconds") or (time.monotonic() - start))
+        if r.get("note"):
+            res.note = (res.note + "; " if res.note else "") + str(r["note"])[:300]
+        return res
+
+    def job_command(self, job_id, image, program, script, ws, jobs, *, as_root, caps, memory_mb, timeout,
+                    network, env, box, arch):
+        # A helper that starts the plugin's program for the job, and writes its output as it comes.
+        spec = jobs / f"{job_id}.plugin.json"
+        spec.write_text(json.dumps({
+            "plugin_dir": self.dir, "data_dir": self.data, "sdk": SDK_DIR, "status": str(jobs / f"{job_id}.vm.json"),
+            "params": self.params(image, program, script, ws, [], arch=arch, language=shell_language(None),
+                                  network=network, memory_mb=memory_mb, timeout=timeout, as_root=as_root, caps=caps,
+                                  box=box, env=env)}), encoding="utf-8")
+        return [sys.executable, "-I", PLUGIN_JOB, str(spec)], [spec, jobs / f"{job_id}.vm.json"], "", ""
+
+
+def register_plugin_backend(entry: str, plugin_data: str) -> str:
+    """Add a plugin's sandbox, from mcp_sandbox.py's --backend-plugin "<id>=<plugin folder>": "" if
+    it was added, else why not."""
+    backend_id, _, folder = entry.partition("=")
+    try:
+        manifest = json.loads((Path(folder) / "plugin.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        return f"{entry}: can't read its plugin.json ({e})"
+    spec = next((c for c in manifest.get("contributes", []) if isinstance(c, dict)
+                 and c.get("kind") == "sandbox-backend" and c.get("id") == backend_id), None)
+    if spec is None:
+        return f"{entry}: its plugin has no sandbox-backend {backend_id}"
+    if backend_id in BACKENDS or backend_id in ("auto", "standard"):
+        return f"{entry}: {backend_id} is taken"
+    plugin_id = str(manifest.get("id", ""))
+    BACKENDS[backend_id] = PluginBackend(spec, folder, str(Path(plugin_data) / plugin_id),
+                                         str(manifest.get("name") or plugin_id)[:60], plugin_id)
+    return ""
+
+
+def job_names() -> str:
+    """"an Apple container or Docker": the backends that can run background jobs."""
+    return " or ".join(b.name for b in BACKENDS.values() if b.jobs)
+
+
 BACKENDS: dict[str, Backend] = {b.id: b for b in (AppleBackend(), DockerBackend(), SeatbeltBackend())}
 AUTO_ORDER = ["apple", "docker", "seatbelt"]     # Automatic tries them in this order
 
@@ -1166,6 +1331,9 @@ def choose(backend: str, language: str) -> tuple[str, str]:
         if not b.has_language(lang):
             return "", b.language_refused(language)
         return b.id, ""
+    if backend != "auto":
+        return "", (f"the sandbox chosen in Settings ({backend}) can't be used now: its plugin is off, or "
+                    "hasn't passed the checks (Settings → Sandbox)")
     passed, no_image = [], False
     for b in (BACKENDS[i] for i in AUTO_ORDER):
         state = b.state()
@@ -1408,7 +1576,8 @@ def run(language: str, code: str, workspace: str, *, files: dict[str, str] | Non
     if use == "seatbelt" and not available():
         res.error = "no sandbox is available on this computer (it needs macOS's sandbox-exec)"
         return res
-    program = image_for(lang, system)[1] if BACKENDS[use].linux else program_for(lang)
+    b = BACKENDS[use]
+    program = image_for(lang, system)[1] if b.linux else program_for(lang) if not b.executes else program_for(lang) or lang
     if program is None:
         known = ", ".join(languages())
         res.error = f"can't run {language!r} here: the languages this Mac has are {known}"
@@ -1437,15 +1606,15 @@ def run(language: str, code: str, workspace: str, *, files: dict[str, str] | Non
             res.error = f"{folder} is too wide to hand to the sandbox: choose a folder inside it"
             return res
         writable.append(f)
-    b = BACKENDS[use]
-    if b.linux:
+    if b.executes:
         as_root, caps = run_as(use, root, powers)
-        image, program = image_for(lang, system)
+        image, program = image_for(lang, system) if b.linux else ("", program)
         in_box = bool(box) and b.in_box(box, image, arch)
         with b.run_lock(box if in_box else "", image, arch):
             res = b.execute(res, image, program, script, ws, writable, stdin=stdin, network=network,
                             memory_mb=memory_mb, timeout=max(1.0, min(float(timeout or DEFAULT_TIMEOUT), MAX_TIMEOUT)),
-                            as_root=as_root, caps=caps, box=box if in_box else "", env=system_env(system), arch=arch)
+                            as_root=as_root, caps=caps, box=box if in_box else "", env=system_env(system), arch=arch,
+                            language=lang)
         if system is not None and "failed to find target executable" in res.error:
             # (the helper says so before the program starts; Docker gives exit code 127)
             res.error = (f"{program} is not in {system.name} yet: ask for it with install_tools (manager "

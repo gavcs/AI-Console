@@ -27,6 +27,7 @@
 #include <algorithm>
 
 #include "ChatPage.h"
+#include "PluginHost.h"
 #include "Commands.h"
 #include "LaunchPage.h"
 #include "McpServers.h"
@@ -45,6 +46,31 @@ QString when(const QDateTime &t) {
 }
 } // namespace
 
+namespace {
+// The chats, as plugins' programs see them: only the one open can be written to.
+class ChatsForPlugins : public PluginChats {
+public:
+    explicit ChatsForPlugins(ChatPage *chat) : m_chat(chat) {}
+    QString openChat() const override { return m_chat->chatId(); }
+    bool draft(const QString &chat, const QString &text) override {
+        return mine(chat) && (m_chat->pluginDraft(text), true);
+    }
+    bool note(const QString &chat, const QString &plugin, const QString &text) override {
+        return mine(chat) && (m_chat->pluginNote(plugin, text), true);
+    }
+    bool send(const QString &chat, const QString &plugin, const QString &text) override {
+        return mine(chat) && (m_chat->pluginSend(plugin, text), true);
+    }
+    bool show(const QString &chat, const QString &plugin, const QString &text) override {
+        return mine(chat) && (m_chat->pluginShow(plugin, text), true);
+    }
+
+private:
+    bool mine(const QString &chat) const { return !chat.isEmpty() && chat == m_chat->chatId(); }
+    ChatPage *m_chat;
+};
+} // namespace
+
 MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     setWindowTitle("AI Console");
     resize(1240, 780);
@@ -52,6 +78,13 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
 
     m_launch    = new LaunchPage;
     m_chat      = new ChatPage;
+    // Plugins' programs (PluginHost.h): what they may do to a chat goes to the one open.
+    static ChatsForPlugins chats(m_chat);
+    PluginHost::instance().setChats(&chats);
+    QTimer::singleShot(0, this, [this] {
+        PluginHost::instance().sync();
+        m_chat->refreshPlugins();
+    });
     m_scriptGen = new ProcessPage;
     m_scriptRun = new ProcessPage;
 
@@ -356,7 +389,12 @@ void MainWindow::setSidebarHidden(bool hidden) {
 
 void MainWindow::openSettings() {
     SettingsDialog dialog(settings::current(), this);
-    if (dialog.exec() != QDialog::Accepted)
+    const int answer = dialog.exec();
+    // Plugins are installed, removed and turned on at once (Settings → Plugins), OK or Cancel.
+    PluginHost::instance().sync();
+    m_chat->refreshPlugins();
+    m_launch->pluginsChanged();
+    if (answer != QDialog::Accepted)
         return;
     QString error;
     if (!settings::save(dialog.settings(), &error)) {
@@ -435,6 +473,7 @@ void MainWindow::shutdown() {
     m_shutDown = true;
 
     m_chat->stopAgent();
+    PluginHost::instance().stopAll();      // app.quitting, then each plugin's program is stopped
     m_scriptGen->stop();
     m_scriptRun->stop();
 
@@ -541,6 +580,8 @@ void MainWindow::startSession(const LaunchConfig &config) {
             return;
         m_chatRecord = history::create(true, config);
         startChat();
+        if (const QJsonObject preset = LaunchPage::presetJson(config.preset); !preset.isEmpty())
+            m_chat->applyPreset(preset);         // a plugin's chat preset: its system, instructions, message
     } else if (config.scriptSource == LaunchConfig::ScriptSource::Generate) {
         m_pending = config;
         const QString configPath = commands::writeSessionConfig(config);
@@ -662,6 +703,7 @@ void MainWindow::startChat(bool waitForServer) {
                         : config.backend == LaunchConfig::Backend::Codex      ? commands::codexChatCommand(configPath, config)
                                                                               : commands::agentChatCommand(configPath);
     m_chat->begin(config, agent, commands::sessionEnvironment(configPath, config), messages);
+    PluginHost::instance().event("chat.opened", m_chatRecord.id, QJsonObject{{"title", m_chatRecord.title}});
     m_launch->setOpenConversation(true, m_chatRecord.title);
     showChat();
 }

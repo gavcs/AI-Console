@@ -1,0 +1,20 @@
+{
+  "manifest": 1,
+  "id": "example.seatbelt-box",
+  "name": "Seatbelt box",
+  "version": "0.1.0",
+  "description": "The reference sandbox backend: runs code on this Mac under macOS's sandbox-exec, denied everything it doesn't need.",
+  "author": "AI Console examples",
+  "license": "MIT",
+  "source": "https://example.com/aiconsole-plugins/seatbelt-box",
+  "api": "0.2",
+
+  "program": {"command": "python3", "args": ["${PLUGIN_DIR}/main.py"]},
+
+  "contributes": [
+    {"kind": "sandbox-backend", "version": 1, "id": "seatbelt-box",
+     "title": "Seatbelt box", "name": "a Seatbelt box", "isolation": "process",
+     "linux": false, "intel": false, "languages": ["python", "bash", "sh"],
+     "root_warning": ""}
+  ]
+}

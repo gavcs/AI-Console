@@ -70,7 +70,8 @@ struct AppSettings {
     int         recentHours = 24;   // the folded sidebar lists the chats used in this many hours (0 = none)
     QString     sandbox = QStringLiteral("auto");   // the code runner's: "auto" (an Apple container if this
                                                     // Mac can, else Docker if running, else Seatbelt),
-                                                    // "apple", "docker" or "seatbelt"
+                                                    // "apple", "docker", "seatbelt", or a plugin's
+                                                    // backend id (once it passed the probes)
     QStringList sandboxExtras;      // switches turned on (Settings → Sandbox; Contributions.h): "intel",
                                     // "cpus", "windows" ...; none until the user turns one on
     bool        setupDone = false;   // the first-run setup window was finished (or skipped)
@@ -232,7 +233,9 @@ inline AppSettings load() {
     text("appearance", &s.appearance);
     if (o.contains("recentHours"))
         s.recentHours = qBound(0, o["recentHours"].toInt(24), 24 * 30);
-    if (const QString sb = o["sandbox"].toString(); sb == "apple" || sb == "docker" || sb == "seatbelt" || sb == "auto")
+    // The app's own sandboxes, or a plugin's (its backend's id: Contributions.h sandboxBackends()).
+    static const QRegularExpression backendId(QStringLiteral("^[a-z0-9][a-z0-9-]{0,31}$"));
+    if (const QString sb = o["sandbox"].toString(); backendId.match(sb).hasMatch())
         s.sandbox = sb;
     // (Which switches exist, and what each requires, is Contributions.h's: switchesOn().)
     static const QRegularExpression switchId(QStringLiteral("^[a-z0-9][a-z0-9-]{0,31}$"));

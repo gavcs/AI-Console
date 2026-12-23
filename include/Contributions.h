@@ -229,6 +229,32 @@ inline QStringList codeRunnerPlugins() {
     return out;
 }
 
+// ---- plugins' sandbox backends --------------------------------------------------------------
+
+struct Backend {
+    plugins::Plugin plugin;
+    plugins::Contribution c;
+    bool passed = false;                          // every probe held, for its files as they are
+};
+
+// The sandbox backends of the plugins that are on.
+inline QList<Backend> sandboxBackends() {
+    QList<Backend> out;
+    for (const plugins::Plugin &p : plugins::usable())
+        for (const plugins::Contribution &c : p.m.of("sandbox-backend"))
+            out.append({p, c, plugins::backendPassed(p, c.id)});
+    return out;
+}
+
+// For the code runner: "<backend id>=<plugin folder>", each backend that passed (--backend-plugin).
+inline QStringList codeRunnerBackends() {
+    QStringList out;
+    for (const Backend &b : sandboxBackends())
+        if (b.passed)
+            out << b.c.id + '=' + b.plugin.dir;
+    return out;
+}
+
 // Why a plugin's names would clash with the app's own or another plugin's ("" if none): the
 // names the model sees (a preset's server name, a system's id) and switch ids must be unique.
 inline QString clash(const plugins::Manifest &m) {
@@ -246,12 +272,19 @@ inline QString clash(const plugins::Manifest &m) {
     for (const QString &path : switchFiles())
         for (const QJsonValue &v : fileArray(path, "switches"))
             taken.insert(QStringLiteral("switch:") + v["id"].toString(), QStringLiteral("the app's own switches"));
+    for (const QString &b : plugins::builtInBackends())
+        taken.insert(QStringLiteral("sandbox-backend:") + b, QStringLiteral("the app's own sandboxes"));
+    // A command is known by its slash, the rest by their ids.
+    const auto key = [](const plugins::Contribution &c) {
+        return c.kind == QLatin1String("command") ? QStringLiteral("command:") + c.json.value("slash").toString(c.id)
+                                                  : c.kind + ':' + c.id.toLower();
+    };
     for (const plugins::Plugin &p : plugins::all())
         if (p.m.id != m.id)
             for (const plugins::Contribution &c : p.m.contributions)
-                taken.insert(c.kind + ':' + c.id.toLower(), QStringLiteral("the %1 plugin").arg(p.m.name));
+                taken.insert(key(c), QStringLiteral("the %1 plugin").arg(p.m.name));
     for (const plugins::Contribution &c : m.contributions)
-        if (const QString whose = taken.value(c.kind + ':' + c.id.toLower()); !whose.isEmpty())
+        if (const QString whose = taken.value(key(c)); !whose.isEmpty())
             return QStringLiteral("its %1 %2 has the same name as one of %3").arg(c.kind, c.id, whose);
     return {};
 }

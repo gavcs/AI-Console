@@ -994,13 +994,37 @@ its code is.
 - **Remove** deletes its files; its storage (`plugin-data/<id>/` in the data
   folder) is kept unless you untick that.
 
-For now plugins add MCP server presets (offered in the Add dialog, marked with
-the plugin's name), sandbox systems and sandbox switches; none runs anything on
-this Mac by itself. A name the model sees can't clash with the app's or
-another plugin's. [docs/plugins.md](docs/plugins.md) has the foundations: the
-manifest, the kinds to come (panels, commands, file actions, sandbox
-backends …), programs, events, links to other applications such as Ghidra or
-VS Code, and permissions.
+What a plugin can add:
+
+| Kind | What it is | Where it shows |
+|---|---|---|
+| MCP server presets | Servers to add, with the plugin's files | The Add dialog, marked with the plugin's name |
+| Sandbox systems and switches | Linux systems for the code runner, opt-in switches | The chat's System picker, Settings → Sandbox |
+| Commands | `/name …`: a message template, or something its program answers | Type `/` in the message box (a hint lists them), or the **/** button |
+| File actions | Offered for files they match (by extension or first bytes) | ◆ on an attached file's chip |
+| Chat presets | Servers, Run code, a sandbox system, instructions for the model, a first message | **Start from** on the start page |
+| Panels | Views its program fills and updates, drawn with the app's own widgets | A chat's **Plugins** tab |
+| Cards | How a tool's results are shown (a code card, Markdown) | In the chat, for that tool |
+| Settings | A form of its own | Under the plugin in Settings → Plugins |
+| Sandboxes | Another place for the code runner's runs (a VM, another machine) | Settings → Sandbox, once it passes the checks |
+
+**A plugin's program.** Plugins written for plugin API 0.2 can have a program:
+it runs as you, separate from the app, started when the app starts (or the
+plugin is turned on) and stopped when it quits (or the plugin is turned off).
+It talks to the app over its stdin and stdout, and the app checks every
+request it makes against what you allowed it: reading chats, writing in the
+input box or leaving the model a note, sending messages, a chat's workspace,
+attached files, and links to outside applications (checking that Ghidra is
+up, starting it once you say yes). Everything a plugin adds or does to a chat
+is marked ◆ with its name. If its program crashes it is started again, and
+after 5 crashes in 10 minutes it is left stopped; **Show log** opens what it
+printed. The app gives Python programs a library, `aiconsole_plugin`
+([sdk/python](sdk/python/README.md)), with a test harness.
+
+[docs/plugins.md](docs/plugins.md) explains the ideas and the trust model;
+[docs/plugin-protocol.md](docs/plugin-protocol.md) is the exact contract: the
+manifest's kinds, the messages, the widgets, the events and the sandbox
+probes.
 
 ## How it fits together
 

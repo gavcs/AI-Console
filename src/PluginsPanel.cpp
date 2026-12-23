@@ -10,7 +10,16 @@
 #include <QSignalBlocker>
 #include <QVBoxLayout>
 
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDesktopServices>
+#include <QDoubleSpinBox>
+#include <QFormLayout>
+#include <QLineEdit>
+#include <QUrl>
+
 #include "Contributions.h"
+#include "PluginHost.h"
 
 namespace {
 QString esc(const QString &s) { return s.toHtmlEscaped(); }
@@ -53,9 +62,9 @@ QString about(const plugins::Manifest &m) {
     if (!m.warnings.isEmpty())
         html += QStringLiteral("<b>⚠ Warnings</b>%1").arg(list(m.warnings));
     html += m.hasProgram()
-                ? QStringLiteral("<b>Its program</b><br>It has a program of its own, which runs as you, with your files "
-                                 "and the network, whatever it asks for here: installing it means trusting its "
-                                 "author. (This version of AI Console doesn't start it yet.)")
+                ? QStringLiteral("<b>Its program</b><br>It has a program of its own, which runs as you while the "
+                                 "plugin is on. The app gives it only what it asks for here, but a program can open "
+                                 "your files or the network by itself: installing it means trusting its author.")
                 : QStringLiteral("<b>Its program</b><br>None: it is only data, and runs nothing on this Mac by itself. "
                                  "A server you add from one of its presets runs what you see when you add it.");
     return html + QStringLiteral("</p>");
@@ -121,6 +130,23 @@ PluginsPanel::PluginsPanel(QWidget *parent) : QWidget(parent) {
     m_goBack->setObjectName("goBackPlugin");
     m_remove = new QPushButton("Remove");
     m_remove->setObjectName("removePlugin");
+    m_showLog = new QPushButton("Show log");
+    m_showLog->setObjectName("pluginLog");
+    m_showLog->setToolTip("What its program printed (its stderr) and what the app did with it");
+    connect(m_showLog, &QPushButton::clicked, this, [this] {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(PluginHost::instance().logPath(selectedId())));
+    });
+    m_program = new QLabel;
+    m_program->setObjectName("pluginProgram");
+    m_program->setWordWrap(true);
+    m_settings = new QWidget;
+    m_settings->setObjectName("pluginSettings");
+    new QVBoxLayout(m_settings);
+    m_settings->layout()->setContentsMargins(0, 0, 0, 0);
+    connect(&PluginHost::instance(), &PluginHost::statusChanged, this, [this](const QString &id) {
+        if (id == selectedId())
+            showDetails();
+    });
 
     connect(fromArchive, &QPushButton::clicked, this, [this] {
         const QString file = QFileDialog::getOpenFileName(this, "Install a plugin", QDir::homePath() + "/Downloads",
@@ -157,13 +183,13 @@ PluginsPanel::PluginsPanel(QWidget *parent) : QWidget(parent) {
         QString why;
         if (!plugins::remove(id, keep->isChecked(), &why))
             QMessageBox::warning(this, "Remove plugin", why);
-        refresh();
+        changed();
     });
     connect(m_goBack, &QPushButton::clicked, this, [this] {
         QString why;
         if (!plugins::goBack(selectedId(), &why))
             QMessageBox::warning(this, "Go back a version", why);
-        refresh();
+        changed();
     });
     connect(m_list, &QListWidget::currentRowChanged, this, [this] { showDetails(); });
     connect(m_list, &QListWidget::itemChanged, this, [this](QListWidgetItem *item) {
@@ -172,13 +198,14 @@ PluginsPanel::PluginsPanel(QWidget *parent) : QWidget(parent) {
         QString why;
         if (!plugins::setOn(id, on, &why))
             QMessageBox::warning(this, "Plugins", why);
-        refresh();
+        changed();
     });
 
     auto *buttons = new QHBoxLayout;
     buttons->addWidget(fromArchive);
     buttons->addWidget(fromFolder);
     buttons->addStretch(1);
+    buttons->addWidget(m_showLog);
     buttons->addWidget(m_goBack);
     buttons->addWidget(m_remove);
     auto *v = new QVBoxLayout(this);
@@ -186,7 +213,9 @@ PluginsPanel::PluginsPanel(QWidget *parent) : QWidget(parent) {
     v->addWidget(intro);
     v->addWidget(m_list);
     v->addLayout(buttons);
-    v->addWidget(m_details, 1);
+    v->addWidget(m_program);
+    v->addWidget(m_details);
+    v->addWidget(m_settings, 1, Qt::AlignTop);
     refresh();
 }
 
@@ -225,6 +254,11 @@ void PluginsPanel::showDetails() {
     const bool found = !id.isEmpty() && plugins::find(id, &p);
     m_remove->setEnabled(found && p.origin != QLatin1String("app"));
     m_goBack->setEnabled(found && plugins::hasPrevious(id));
+    m_showLog->setVisible(found && QFileInfo::exists(PluginHost::instance().logPath(id)));
+    m_program->setVisible(found && p.m.hasProgram());
+    if (found && p.m.hasProgram())
+        m_program->setText(QStringLiteral("Its program: %1").arg(PluginHost::instance().status(id)));
+    showSettings(p);
     if (!found)
         return;
     QString html = about(p.m);
@@ -236,6 +270,88 @@ void PluginsPanel::showDetails() {
     if (!p.problem.isEmpty())
         html = QStringLiteral("<p><b>⚠ %1</b></p>").arg(esc(p.problem)) + html;
     m_details->setText(html);
+}
+
+void PluginsPanel::changed() {
+    PluginHost::instance().sync();
+    refresh();
+}
+
+// The plugin's own settings (its "settings" contribution): a form, saved to its storage, and
+// given to its program at once (settings/changed).
+void PluginsPanel::showSettings(const plugins::Plugin &p) {
+    while (QLayoutItem *item = m_settings->layout()->takeAt(0)) {
+        if (QWidget *w = item->widget())
+            w->deleteLater();
+        delete item;
+    }
+    const QList<plugins::Contribution> forms = p.m.of("settings");
+    m_settings->setVisible(!forms.isEmpty());
+    if (forms.isEmpty())
+        return;
+    auto *box = new QWidget;
+    auto *form = new QFormLayout(box);
+    form->setContentsMargins(0, 6, 0, 0);
+    form->addRow(new QLabel(QStringLiteral("<b>Its settings</b>")));
+    const QJsonObject values = plugins::settingsOf(p);
+    QList<std::pair<QString, QWidget *>> fields;
+    for (const QJsonValue &f : forms.first().json.value("fields").toArray()) {
+        const QString type = f["type"].toString(), id = f["id"].toString();
+        const QJsonValue value = values.value(id);
+        QWidget *input = nullptr;
+        if (type == QLatin1String("checkbox")) {
+            auto *c = new QCheckBox;
+            c->setChecked(value.toBool());
+            input = c;
+        } else if (type == QLatin1String("number")) {
+            auto *n = new QDoubleSpinBox;
+            n->setDecimals(f["decimals"].toInt(0));
+            n->setRange(f.toObject().contains("min") ? f["min"].toDouble() : -1e12,
+                        f.toObject().contains("max") ? f["max"].toDouble() : 1e12);
+            n->setValue(value.toDouble());
+            input = n;
+        } else if (type == QLatin1String("choice")) {
+            auto *c = new QComboBox;
+            for (const QJsonValue &ch : f["choices"].toArray())
+                c->addItem(ch.toString());
+            c->setCurrentText(value.toString());
+            input = c;
+        } else {
+            auto *e = new QLineEdit(value.toString());
+            if (type == QLatin1String("secret"))
+                e->setEchoMode(QLineEdit::Password);
+            input = e;
+        }
+        input->setObjectName(QStringLiteral("setting-") + id);
+        form->addRow(f["label"].toString().left(80) + ':', input);
+        fields.append({id, input});
+    }
+    auto *save = new QPushButton("Save its settings");
+    save->setObjectName("savePluginSettings");
+    const QString pluginId = p.m.id;
+    connect(save, &QPushButton::clicked, this, [this, fields, pluginId] {
+        QJsonObject out;
+        for (const auto &[id, input] : fields) {
+            if (auto *c = qobject_cast<QCheckBox *>(input))
+                out[id] = c->isChecked();
+            else if (auto *n = qobject_cast<QDoubleSpinBox *>(input))
+                out[id] = n->value();
+            else if (auto *b = qobject_cast<QComboBox *>(input))
+                out[id] = b->currentText();
+            else if (auto *e = qobject_cast<QLineEdit *>(input))
+                out[id] = e->text();
+        }
+        QString why;
+        if (!plugins::saveSettings(pluginId, out, &why)) {
+            QMessageBox::warning(this, "Plugin settings", why);
+            return;
+        }
+        plugins::Plugin now;
+        if (plugins::find(pluginId, &now))
+            PluginHost::instance().notify(pluginId, "settings/changed", QJsonObject{{"settings", plugins::settingsOf(now)}});
+    });
+    form->addRow(QString(), save);
+    m_settings->layout()->addWidget(box);
 }
 
 bool PluginsPanel::offer(const plugins::Candidate &c) {
@@ -262,7 +378,7 @@ bool PluginsPanel::offer(const plugins::Candidate &c) {
     }
     if (!done)
         plugins::discard(c);
-    refresh();
+    changed();
     for (int i = 0; done && i < m_list->count(); ++i)
         if (m_list->item(i)->data(Qt::UserRole).toString() == c.m.id)
             m_list->setCurrentRow(i);

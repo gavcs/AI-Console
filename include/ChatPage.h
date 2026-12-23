@@ -2,6 +2,7 @@
 #include <QJsonValue>
 #include <QByteArray>
 #include <QElapsedTimer>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QProcess>
@@ -27,6 +28,7 @@ class QStackedWidget;
 class QToolButton;
 class QVBoxLayout;
 class ChatInput;
+class PanelView;
 class ChatMessageView;
 class ChatThinkingBlock;
 class EffortScale;
@@ -104,6 +106,17 @@ public:
     void setPanelVisible(bool visible);
     bool panelVisible() const;
 
+    // Plugins (PluginHost.h, src/ChatPagePlugins.cpp): the chat's id (its saved session's folder),
+    // and what a plugin may do to this chat. Each is shown as the plugin's.
+    QString chatId() const;
+    void pluginDraft(const QString &text);                           // into the input box
+    void pluginNote(const QString &plugin, const QString &text);     // for the model, with your next message
+    void pluginSend(const QString &plugin, const QString &text);     // sent as your message (once not busy)
+    void pluginShow(const QString &plugin, const QString &text);     // a line in the chat, not sent
+    void refreshPlugins();                    // the plugins changed: their panels, commands, file actions
+    // A chat preset (a plugin's chat-preset): its system, instructions for the model, a first message.
+    void applyPreset(const QJsonObject &preset);
+
 signals:
     void backRequested();
     // The user picked another model or effort level; `config` is the session's with that change.
@@ -145,7 +158,8 @@ private:
     void showWork(int turn);                  // open the History tab on that prompt's page
 
     // the panel
-    enum PanelTab { ChatTab, ActiveTab, HistoryTab, WorkersTab, RunsTab, LogTab, JobPage /* no tab: one job */ };
+    enum PanelTab { ChatTab, ActiveTab, HistoryTab, WorkersTab, RunsTab, LogTab, PluginsTab,
+                    JobPage /* no tab: one job */ };
     void showPanel(PanelTab tab);
     void buildResources();                    // the Chat tab's MCP servers and workers, from m_config
     void resourcesChanged();                  // a box was ticked: enable Apply
@@ -279,6 +293,31 @@ private:
     QComboBox      *m_system       = nullptr; // the chat's Linux system: the model chooses, or one you set
     QLabel         *m_systemLabel  = nullptr;
     QStringList     m_pendingNotes;           // for the model, with your next message (the box was reset)
+
+    // plugins (src/ChatPagePlugins.cpp)
+    void buildPluginsPage(QStackedWidget *pages, QHBoxLayout *tabRow);
+    void openPluginPanel();                   // ask the chosen panel's program for its content
+    void pluginPanelAction(const QString &action, const QJsonValue &value, const QJsonObject &form);
+    bool runSlashCommand(QString *text);      // "/cmd args": true if a plugin's command took it
+    void updateCommandHint();
+    void showCommandsMenu();
+    void applyOutcome(const QString &plugin, const QJsonObject &outcome, const QJsonObject &error);
+    void addFileActions(QHBoxLayout *chip, const QString &path);
+    bool showToolCard(const QString &tool, const QString &text);   // a plugin's card for this tool's result
+    void watchWorkspace();
+    QToolButton    *m_pluginsTab     = nullptr;
+    QComboBox      *m_pluginPanels   = nullptr;   // the plugins' panels: itemData "plugin\npanel"
+    PanelView      *m_pluginView     = nullptr;
+    QLabel         *m_commandHint    = nullptr;   // the commands matching what you type after "/"
+    QToolButton    *m_commandsButton = nullptr;
+    QHash<QString, QString>     m_toolNames;      // a tool call's id -> its tool's name
+    QHash<QString, QJsonObject> m_toolArgs;       // ...and its arguments
+    QString         m_lastAnswer;                 // the reply as last written (chat.message)
+    int             m_turnToolCalls  = 0;
+    QList<std::pair<QString, QString>> m_queuedSends;   // (plugin, text): chat/send while a reply was written
+    QFileSystemWatcher *m_workspaceWatch = nullptr;
+    QTimer          m_workspaceTimer;             // workspace.changed, at most every 2 s
+    QStringList     m_workspaceChanged;
     QLabel         *m_sandboxLine  = nullptr; // which sandbox runs use, and Docker's state
     QPushButton    *m_startDocker  = nullptr;
     QProcess       *m_dockerProbe  = nullptr; // `docker info`, now and then

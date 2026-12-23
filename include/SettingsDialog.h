@@ -42,6 +42,9 @@ private:
     QSpinBox       *m_recentHours = nullptr;   // recent chats on the folded sidebar
     QComboBox      *m_sandbox     = nullptr;   // the code runner's sandbox
     QList<std::pair<QString, QCheckBox *>> m_switches;   // the sandbox's switches (Contributions.h), by id
+    class QVBoxLayout *m_backendRows = nullptr;          // plugins' sandboxes, each with Check
+    void fillBackends();                                 // them, and the sandbox menu's entries for them
+    void checkBackend(const QString &plugin, const QString &backend, class QPushButton *button);
     ProvidersPanel *m_providers = nullptr;
     bool            m_runSetup  = false;
     QLineEdit      *m_python   = nullptr;

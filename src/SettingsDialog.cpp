@@ -16,6 +16,9 @@
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QJsonDocument>
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QPlainTextEdit>
@@ -159,6 +162,14 @@ SettingsDialog::SettingsDialog(const AppSettings &current, QWidget *parent) : QD
         "no network unless you allow it for a run, none of your files. New chats, and chats started again, use "
         "the new choice."));
 
+    // Plugins' sandboxes: offered in the menu above once they passed the probes (Check).
+    sandboxForm->addRow(new QLabel("<b>Sandboxes from plugins</b>"));
+    auto *backendBox = new QWidget;
+    m_backendRows = new QVBoxLayout(backendBox);
+    m_backendRows->setContentsMargins(0, 0, 0, 0);
+    sandboxForm->addRow(backendBox);
+    fillBackends();
+
     // Emulation: each is off until you turn it on, as each downloads a lot and runs code another way.
     auto *emulation = new QLabel("<b>Emulation</b>");
     sandboxForm->addRow(emulation);
@@ -284,6 +295,112 @@ SettingsDialog::SettingsDialog(const AppSettings &current, QWidget *parent) : QD
     layout->addWidget(hint("Changes apply to sessions started from now on. A chat that is open keeps what it was "
                            "started with until you use Continue on the start page."));
     layout->addLayout(bottom);
+}
+
+namespace {
+QString isolationWords(const QString &isolation) {
+    return isolation == QLatin1String("vm")          ? QStringLiteral("a virtual machine")
+           : isolation == QLatin1String("container") ? QStringLiteral("a container")
+                                                     : QStringLiteral("a process on this Mac");
+}
+} // namespace
+
+// The plugins' sandboxes: a row each (its isolation, whether it passed the probes, Check), and
+// in the sandbox menu those that passed. One chosen before that can't be used now stays in the
+// menu, saying so, until you choose another.
+void SettingsDialog::fillBackends() {
+    while (QLayoutItem *item = m_backendRows->takeAt(0)) {
+        if (QWidget *w = item->widget())
+            w->deleteLater();
+        delete item;
+    }
+    const QString chosen = m_sandbox->currentData().toString();
+    for (int i = m_sandbox->count() - 1; i >= 0; --i)
+        if (m_sandbox->itemData(i, Qt::UserRole + 1).toBool())
+            m_sandbox->removeItem(i);
+    const QList<contrib::Backend> backends = contrib::sandboxBackends();
+    if (backends.isEmpty())
+        m_backendRows->addWidget(hint("None. A plugin can add one (a virtual machine, another computer …): it is "
+                                      "offered here once it passes the checks that it keeps code from your Mac."));
+    bool chosenThere = false;
+    for (const contrib::Backend &b : backends) {
+        const QString title = b.c.json.value("title").toString(b.c.id).left(40);
+        const QString isolation = isolationWords(b.c.json.value("isolation").toString());
+        const QJsonObject found = plugins::probes(b.plugin.m.id).value("backends").toObject().value(b.c.id).toObject();
+        QString state = b.passed ? QStringLiteral("passed the checks")
+                        : found.isEmpty() || plugins::probes(b.plugin.m.id).value("digest").toString() !=
+                                                 plugins::filesDigest(b.plugin)
+                            ? QStringLiteral("not checked yet")
+                            : QStringLiteral("⚠ failed the checks");
+        auto *row = new QWidget;
+        auto *h = new QHBoxLayout(row);
+        h->setContentsMargins(0, 0, 0, 0);
+        auto *label = new QLabel(QStringLiteral("%1 — the %2 plugin · runs code in %3 · %4")
+                                     .arg(title, b.plugin.m.name, isolation, state));
+        label->setWordWrap(true);
+        label->setObjectName(QStringLiteral("backendState-") + b.c.id);
+        auto *check = new QPushButton(b.passed ? "Check again" : "Check");
+        check->setObjectName(QStringLiteral("checkBackend-") + b.c.id);
+        check->setToolTip("Run code through it that tries to reach the network, read and write your files, outlast "
+                          "its time limit and see the app's environment: it is offered only if all of that fails");
+        const QString pluginId = b.plugin.m.id, backendId = b.c.id;
+        connect(check, &QPushButton::clicked, this, [this, pluginId, backendId, check] {
+            checkBackend(pluginId, backendId, check);
+        });
+        h->addWidget(label, 1);
+        h->addWidget(check);
+        m_backendRows->addWidget(row);
+        if (b.passed) {
+            m_sandbox->addItem(QStringLiteral("From a plugin: %1 (the %2 plugin; %3)").arg(title, b.plugin.m.name, isolation),
+                               b.c.id);
+            m_sandbox->setItemData(m_sandbox->count() - 1, true, Qt::UserRole + 1);
+            chosenThere = chosenThere || chosen == b.c.id;
+        }
+    }
+    static const QStringList own{"auto", "apple", "docker", "seatbelt"};
+    if (!own.contains(chosen) && !chosen.isEmpty() && !chosenThere) {
+        m_sandbox->addItem(QStringLiteral("%1 (a plugin's sandbox that can't be used now)").arg(chosen), chosen);
+        m_sandbox->setItemData(m_sandbox->count() - 1, true, Qt::UserRole + 1);
+    }
+    m_sandbox->setCurrentIndex(qMax(0, m_sandbox->findData(chosen)));
+}
+
+void SettingsDialog::checkBackend(const QString &plugin, const QString &backend, QPushButton *button) {
+    plugins::Plugin p;
+    if (!plugins::find(plugin, &p))
+        return;
+    button->setEnabled(false);
+    button->setText("Checking…");
+    auto *run = new QProcess(this);
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert("PYTHONPATH", plugins::sdkDir());
+    run->setProcessEnvironment(env);
+    connect(run, &QProcess::finished, this, [this, run, p, backend] {
+        const QJsonObject result = QJsonDocument::fromJson(run->readAllStandardOutput()).object();
+        run->deleteLater();
+        QString why;
+        QJsonObject saved{{"ok", result.value("ok").toBool()}, {"results", result.value("results")}};
+        if (result.isEmpty())
+            saved = QJsonObject{{"ok", false}, {"results", QJsonArray{QJsonObject{
+                {"name", "check"}, {"ok", false}, {"detail", "the check didn't finish: see its plugin's log"}}}}};
+        plugins::saveProbes(p, backend, saved, &why);
+        QStringList lines;
+        for (const QJsonValue &r : saved["results"].toArray())
+            lines << QStringLiteral("%1 %2%3").arg(r["ok"].toBool() ? QStringLiteral("✓") : QStringLiteral("✗"),
+                                                    r["name"].toString(),
+                                                    r["detail"].toString().isEmpty() ? QString()
+                                                                                     : QStringLiteral(": ") + r["detail"].toString());
+        if (!result.value("error").toString().isEmpty())
+            lines.prepend(result.value("error").toString());
+        QMessageBox::information(this, "Check the sandbox",
+                                 (saved["ok"].toBool() ? QStringLiteral("It passed: it is now offered in the menu.\n\n")
+                                                       : QStringLiteral("It didn't pass, so it isn't offered.\n\n")) +
+                                     lines.join('\n'));
+        fillBackends();
+    });
+    run->start(commands::pythonProgram(),
+               {commands::pythonDir() + QStringLiteral("/backend_check.py"), QStringLiteral("--plugin"), p.dir,
+                QStringLiteral("--backend"), backend, QStringLiteral("--data"), plugins::dataFolder(p.m.id)});
 }
 
 void SettingsDialog::accept() {

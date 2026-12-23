@@ -1010,9 +1010,63 @@ def plugin_checks():
           "without the plugin, neither")
 
 
+
+def plugin_backend_checks():
+    """A plugin's sandbox (docs/plugin-protocol.md section 7), registered as the app passes it
+    (--backend-plugin), driven through its own program: the SDK's reference, seatbelt-box."""
+    print("plugin sandboxes")
+    box_dir = ROOT / "sdk" / "examples" / "seatbelt-box"
+    manifest = json.loads((box_dir / "plugin.json").read_text())
+    bid = next(c["id"] for c in manifest["contributes"] if c["kind"] == "sandbox-backend")
+    sandbox.SDK_DIR = str(ROOT / "sdk" / "python")
+    data = TMP / "plugin-data"
+    try:
+        check(sandbox.register_plugin_backend(f"{bid}={box_dir}", str(data)) == ""
+              and "is taken" in sandbox.register_plugin_backend(f"{bid}={box_dir}", str(data))
+              and "can't read" in sandbox.register_plugin_backend(f"x={TMP / 'nowhere'}", str(data))
+              and isinstance(sandbox.BACKENDS[bid], sandbox.PluginBackend),
+              "a plugin's sandbox is registered once, from its folder (a missing one is refused, saying so)")
+        b = sandbox.BACKENDS[bid]
+        ws = TMP / "plugin_ws"
+        r = sandbox.run("python", "print(6*7)", str(ws), backend=bid)
+        check(r.exit_code == 0 and r.stdout.strip() == "42" and r.sandbox.endswith(f"(the {b.plugin} plugin's)")
+              and sandbox.choose(bid, "python") == (bid, ""),
+              "a run goes through the plugin's program, and says whose sandbox ran it")
+        lines = sandbox.permissions(bid, r.sandbox, network=False, folder="", root=False, powers=[], timeout=10)
+        check(any(x["label"] == "Isolation" and x["warn"] and b.plugin in x["value"] for x in lines),
+              "its card says how it isolates, as the plugin describes it (marked)")
+        kali = sandbox.find_system("kali")[0]
+        check("needs an Apple container or Docker" in sandbox.run("bash", "true", str(ws), backend=bid, system=kali).error
+              and "root and special powers need" in sandbox.run("bash", "true", str(ws), backend=bid, root=True).error
+              and "can't run 'ruby'" in sandbox.choose(bid, "ruby")[1]
+              and "installing tools needs" in sandbox.install("apt", ["jq"], str(ws), str(TMP / "pbox"), backend=bid).error,
+              "what it can't do is refused by what it says it can (not Linux: no systems, root or installs)")
+        job, why = sandbox.start_job("pj1", "for i in 1 2 3; do echo line$i; done", str(ws), str(TMP / "pjobs"),
+                                     backend=bid, box="", timeout=30)
+        ended = None
+        if job:
+            job.proc.wait(timeout=60)
+            ended = sandbox.finish_job(job)
+        out = sandbox.job_output(job) if job else why
+        check(job is not None and ended and ended["state"] == "done" and "line3" in out
+              and not (TMP / "pjobs" / "pj1.plugin.json").exists(),
+              "a background job runs in it too, its output written as it comes, cleaned up after")
+        check("can't be used now" in sandbox.choose("gone-plugin-box", "python")[1]
+              and sandbox.run("python", "print(1)", str(ws), backend="gone-plugin-box").error,
+              "a plugin's sandbox chosen in Settings that isn't there now is refused, not swapped for another")
+        b.close()
+        check(not (b._client and b._client.alive), "its program stops with the code runner")
+    finally:
+        for k in [k for k, v in sandbox.BACKENDS.items() if isinstance(v, sandbox.PluginBackend)]:
+            sandbox.BACKENDS[k].close()
+            del sandbox.BACKENDS[k]
+        sandbox.SDK_DIR = ""
+
+
 sandbox_checks()
 backend_checks()
 plugin_checks()
+plugin_backend_checks()
 docker_checks()
 apple_checks()
 asyncio.run(server_checks())

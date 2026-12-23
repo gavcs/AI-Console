@@ -229,6 +229,9 @@ def _cleanup():
         with contextlib.suppress(Exception):
             sandbox.stop_job(job, "the chat's agent stopped")
             sandbox.finish_job(job)
+    for b in list(sandbox.BACKENDS.values()):  # plugins' sandboxes: their programs go too
+        if isinstance(b, sandbox.PluginBackend):
+            b.close()
     for p in list(_pending):
         for f in (p, p.with_name(p.stem + ".answer.json")):
             try:
@@ -439,8 +442,8 @@ def start_job(command: str, purpose: str = "", timeout_minutes: int = 30, networ
         return f"NOT STARTED: {why}"
     shell = sandbox.shell_language(chosen)
     use, why = sandbox.choose(BACKEND, shell)
-    if not use or not sandbox.BACKENDS[use].linux:
-        return (f"NOT STARTED: long jobs need {sandbox.linux_names()}; this chat's runs use "
+    if not use or not sandbox.BACKENDS[use].jobs:
+        return (f"NOT STARTED: long jobs need {sandbox.job_names()}; this chat's runs use "
                 f"{sandbox.BACKENDS[use].title}" if use else f"NOT STARTED: {why}")
     if isinstance(powers, str):
         powers = powers.replace(",", " ").split()
@@ -738,12 +741,16 @@ def main(argv=None):
     ap.add_argument("--http", type=int, default=0, metavar="PORT",
                     help="serve MCP over HTTP on 127.0.0.1:PORT instead of stdio")
     ap.add_argument("--path", default="/mcp", help="with --http: the URL path to serve it at")
-    ap.add_argument("--sandbox", choices=["auto", *sandbox.BACKENDS], default="auto",
+    ap.add_argument("--sandbox", default="auto",
                     help="auto: an Apple container if this Mac can, else Docker if it is running, else Seatbelt")
     ap.add_argument("--extras", default="", help="emulation the user turned on: intel, cpus, windows "
                     "(comma-separated; Settings › Sandbox)")
     ap.add_argument("--plugin", action="append", default=[], metavar="DIR",
                     help="a plugin that is on whose systems and switches runs can use (the app checked it)")
+    ap.add_argument("--backend-plugin", action="append", default=[], metavar="ID=DIR",
+                    help="a plugin's sandbox that passed the probes (the app checked it): its id and folder")
+    ap.add_argument("--plugin-data", default="", help="the plugins' storage (<data>/plugin-data)")
+    ap.add_argument("--sdk", default="", help="aiconsole_plugin, to drive plugins' sandboxes")
     ap.add_argument("--vm-helper", default="", help="the aiconsole-vm helper (Apple containers)")
     ap.add_argument("--vm-dir", default="", help="where its kernel and images are kept")
     a = ap.parse_args(argv)
@@ -759,6 +766,11 @@ def main(argv=None):
     JOBS_DIR = str(WORKSPACE.parent / "sandbox_jobs")
     BACKEND = a.sandbox
     sandbox.PLUGIN_DIRS = [str(Path(d).expanduser()) for d in a.plugin]
+    if a.sdk:
+        sandbox.SDK_DIR = a.sdk
+    for entry in a.backend_plugin:
+        if why := sandbox.register_plugin_backend(entry, a.plugin_data):
+            print(f"mcp_sandbox: {why}", file=sys.stderr)
     sandbox.EXTRAS_ON = sandbox.parse_extras(a.extras)
     if a.vm_helper:
         sandbox.VM_HELPER = a.vm_helper

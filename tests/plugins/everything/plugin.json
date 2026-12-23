@@ -1,0 +1,56 @@
+{
+  "manifest": 1,
+  "id": "test.everything",
+  "name": "Everything (for tests)",
+  "version": "0.1.0",
+  "description": "Uses every part of the Python library, for tests/sdk_checks.py.",
+  "author": "AI Console tests",
+  "license": "MIT",
+  "source": "https://example.com/aiconsole-plugins/everything",
+  "api": "0.2",
+
+  "program": {"command": "python3", "args": ["${PLUGIN_DIR}/main.py", "--data=${PLUGIN_DATA}", "--home=${HOME}"]},
+
+  "permissions": [
+    {"kind": "chat.read"},
+    {"kind": "chat.write"},
+    {"kind": "workspace"},
+    {"kind": "app", "id": "tool", "name": "A tool", "how": "http://127.0.0.1:1"}
+  ],
+
+  "contributes": [
+    {"kind": "command", "version": 1, "id": "hello", "title": "Hello", "prompt": "Say hello to {args}."},
+    {"kind": "command", "version": 1, "id": "fast", "title": "Fast", "run": true},
+    {"kind": "command", "version": 1, "id": "slow", "title": "Slow", "run": true},
+    {"kind": "command", "version": 1, "id": "boom", "title": "Raises", "run": true},
+    {"kind": "command", "version": 1, "id": "refuse", "title": "Raises an RpcError", "run": true},
+    {"kind": "command", "version": 1, "id": "outcome", "title": "Gives an outcome", "run": true},
+    {"kind": "command", "version": 1, "id": "bad-outcome", "title": "Gives a bad outcome", "run": true},
+    {"kind": "command", "version": 1, "id": "ask", "title": "Calls the app", "run": true},
+    {"kind": "command", "version": 1, "id": "timeout", "title": "Calls the app, briefly", "run": true},
+    {"kind": "command", "version": 1, "id": "die", "title": "Exits", "run": true},
+    {"kind": "command", "version": 1, "id": "env", "title": "Its environment", "run": true},
+    {"kind": "command", "version": 1, "id": "settings", "title": "Its settings", "run": true},
+    {"kind": "command", "version": 1, "id": "panels", "title": "Its open panels", "run": true},
+    {"kind": "command", "version": 1, "id": "print", "title": "Prints", "run": true},
+    {"kind": "command", "version": 1, "id": "spam", "title": "Fills its log", "run": true},
+    {"kind": "command", "version": 1, "id": "big-panel", "title": "A panel too large", "run": true},
+    {"kind": "command", "version": 1, "id": "hang-on-shutdown", "title": "Hangs when stopped", "run": true},
+    {"kind": "command", "version": 1, "id": "unhandled", "title": "Has no handler", "run": true},
+
+    {"kind": "file-action", "version": 1, "id": "inspect", "title": "Inspect",
+     "match": {"extensions": ["bin"], "magic": ["7f454c46"]}, "run": true},
+
+    {"kind": "panel", "version": 1, "id": "main", "title": "Main"},
+    {"kind": "panel", "version": 1, "id": "other", "title": "Other"},
+
+    {"kind": "settings", "version": 1, "id": "main",
+     "fields": [
+       {"id": "color", "label": "Color", "type": "choice", "choices": ["red", "blue"], "default": "red"},
+       {"id": "limit", "label": "Limit", "type": "number", "default": 5, "min": 1, "max": 10}
+     ]},
+
+    {"kind": "sandbox-backend", "version": 1, "id": "echo-box", "title": "Echo box",
+     "isolation": "process", "languages": ["python"]}
+  ]
+}

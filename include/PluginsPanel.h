@@ -30,4 +30,9 @@ private:
     QLabel      *m_details = nullptr;
     QPushButton *m_remove  = nullptr;
     QPushButton *m_goBack  = nullptr;
+    QPushButton *m_showLog = nullptr;     // its program's log
+    QLabel      *m_program = nullptr;     // its program: running, starting, why it stopped
+    QWidget     *m_settings = nullptr;    // its settings form, if it has one
+    void showSettings(const plugins::Plugin &p);
+    void changed();                       // after a change: start or stop programs, redraw
 };

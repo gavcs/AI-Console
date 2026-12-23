@@ -631,6 +631,15 @@ inline QJsonObject codeRunnerServer(const QString &messagesPath) {
     for (const QString &dir : contrib::codeRunnerPlugins())
         for (const QString &a : {QStringLiteral("--plugin"), dir})
             args.append(a);
+    // Plugins' sandboxes that passed the probes; the code runner starts their programs itself.
+    const QStringList backends = contrib::codeRunnerBackends();
+    for (const QString &b : backends)
+        for (const QString &a : {QStringLiteral("--backend-plugin"), b})
+            args.append(a);
+    if (!backends.isEmpty())
+        for (const QString &a : {QStringLiteral("--plugin-data"), paths::dataDir() + QStringLiteral("/plugin-data"),
+                                 QStringLiteral("--sdk"), plugins::sdkDir()})
+            args.append(a);
     if (!vmHelper().isEmpty())
         for (const QString &a : {QStringLiteral("--vm-helper"), vmHelper(), QStringLiteral("--vm-dir"), vmDir()})
             args.append(a);

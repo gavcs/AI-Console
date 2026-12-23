@@ -1,0 +1,19 @@
+{
+  "manifest": 1,
+  "id": "test.leaky-box",
+  "name": "Leaky box (for tests)",
+  "version": "0.1.0",
+  "description": "A deliberately bad sandbox backend: it runs code directly on this Mac. The probes must fail it.",
+  "author": "AI Console tests",
+  "license": "MIT",
+  "source": "https://example.com/aiconsole-plugins/leaky-box",
+  "api": "0.2",
+
+  "program": {"command": "python3", "args": ["${PLUGIN_DIR}/main.py"]},
+
+  "contributes": [
+    {"kind": "sandbox-backend", "version": 1, "id": "leaky-box",
+     "title": "Leaky box", "isolation": "process",
+     "linux": false, "languages": ["python", "sh"]}
+  ]
+}

@@ -34,12 +34,16 @@
 #include "SettingsDialog.h"
 #include "Contributions.h"
 #include "PluginsPanel.h"
+#include "MessageView.h"
+#include "PanelView.h"
+#include "PluginHost.h"
 #include "Style.h"
 #include "ProvidersPanel.h"
 #include "SetupDialog.h"
 
 #include <QApplication>
 #include <QComboBox>
+#include <QHostAddress>
 #include <QStandardItemModel>
 #include <QTabWidget>
 #include <QElapsedTimer>
@@ -490,6 +494,394 @@ for line in sys.stdin:
           "content": "sandbox: macOS Seatbelt (no network, writes only to its workspace) · allowed once\nexit code 0 · 0.11 s\n--- stdout ---\nhi"})
     emit({"type": "done", "content": "It printed hi."})
 )PY";
+
+// Whether the chat shows a note (a dimmed line) starting with `text`.
+static bool hasNote(ChatPage *chat, const QString &text) {
+    for (QTextBrowser *b : chat->findChildren<QTextBrowser *>("note"))
+        if (b->toPlainText().startsWith(text))
+            return true;
+    return false;
+}
+
+// A stand-in agent for the plugin checks: each message gets a tool call whose result a plugin's
+// card shows, and a short answer. What it was sent is logged (PLUGIN_AGENT_LOG).
+static const char *kPluginAgent = R"PY(
+import json, os, sys
+def emit(o): print(json.dumps(o), flush=True)
+emit({"type": "ready", "model": "test-model", "tools": ["ghidra__decompile_function"]})
+for line in sys.stdin:
+    open(os.environ["PLUGIN_AGENT_LOG"], "a").write(line)
+    if json.loads(line).get("type") != "user":
+        continue
+    emit({"type": "tool_call", "id": "c1", "name": "ghidra__decompile_function", "arguments": {"name": "main"}})
+    emit({"type": "tool_result", "id": "c1", "name": "ghidra__decompile_function",
+          "content": "int main(void) { return 0; }"})
+    emit({"type": "delta", "content": "Done."})
+    emit({"type": "done"})
+)PY";
+
+// Plugins' programs (PluginHost) and what they add to a chat (ChatPagePlugins.cpp).
+static void checkPluginHost() {
+    fprintf(stderr, "plugin host\n");
+    const auto write = [](const QString &path, const QByteArray &text) {
+        QDir().mkpath(QFileInfo(path).absolutePath());
+        QFile f(path);
+        if (f.open(QIODevice::WriteOnly))
+            f.write(text);
+    };
+    const auto readLines = [](const QString &path) {
+        QList<QJsonObject> out;
+        QFile f(path);
+        if (f.open(QIODevice::ReadOnly))
+            for (const QByteArray &l : f.readAll().split('\n'))
+                if (!l.trimmed().isEmpty())
+                    out << QJsonDocument::fromJson(l).object();
+        return out;
+    };
+    QString why;
+    PluginHost &host = PluginHost::instance();
+    QTcpServer service;                                  // the "outside app" it may check
+    service.listen(QHostAddress::LocalHost);
+    const QString touched = QDir::cleanPath(paths::dataDir() + "/../started-by-plugin");
+    QFile::remove(touched);
+
+    // A test plugin, in development from a folder: its program, and what it may do.
+    const QString src = QDir::cleanPath(paths::dataDir() + "/../plugin-src/tester");
+    QDir(src).removeRecursively();
+    QDir().mkpath(src);
+    QFile::copy(QString::fromLocal8Bit(qgetenv("AI_CONSOLE_PYTHON_DIR")) + "/../tests/plugins/host-tester/main.py",
+                src + "/main.py");
+    const auto manifest = [&](const QJsonArray &permissions) {
+        return QJsonDocument(QJsonObject{
+            {"manifest", 1}, {"id", "tester.host"}, {"name", "Host tester"}, {"version", "1.0.0"},
+            {"description", "Checks the plugin host."}, {"author", "tester"}, {"license", "MIT"},
+            {"source", "https://example.com/tester"}, {"api", "0.2"},
+            {"program", QJsonObject{{"command", "python3"}, {"args", QJsonArray{"${PLUGIN_DIR}/main.py"}}}},
+            {"permissions", permissions},
+            {"contributes", QJsonArray{
+                QJsonObject{{"kind", "panel"}, {"version", 1}, {"id", "main"}, {"title", "Main"}},
+                QJsonObject{{"kind", "command"}, {"version", 1}, {"id", "t"}, {"title", "Test"}, {"run", true}},
+                QJsonObject{{"kind", "command"}, {"version", 1}, {"id", "greet"}, {"title", "Greet"},
+                            {"prompt", "Say hello to {args} in {chat}."}},
+                QJsonObject{{"kind", "file-action"}, {"version", 1}, {"id", "elf"}, {"title", "Look at this ELF"},
+                            {"match", QJsonObject{{"magic", QJsonArray{"7f454c46"}}}}, {"run", true}},
+                QJsonObject{{"kind", "card"}, {"version", 1}, {"id", "decompiled"}, {"tool", "ghidra__decompile*"},
+                            {"show", "code"}, {"language", "c"}},
+                QJsonObject{{"kind", "chat-preset"}, {"version", 1}, {"id", "re"}, {"title", "Reverse engineer"},
+                            {"instructions", "Record findings."}, {"message", "Start with a triage."}},
+                QJsonObject{{"kind", "settings"}, {"version", 1}, {"id", "main"},
+                            {"fields", QJsonArray{QJsonObject{{"id", "bad_events"}, {"label", "Ask for too much"},
+                                                              {"type", "checkbox"}, {"default", false}}}}}}}})
+            .toJson();
+    };
+    const QJsonArray allowed{QJsonObject{{"kind", "chat.read"}}, QJsonObject{{"kind", "chat.write"}},
+                             QJsonObject{{"kind", "workspace"}}, QJsonObject{{"kind", "files"}},
+                             QJsonObject{{"kind", "app"}, {"id", "svc"}, {"name", "Test service"},
+                                         {"how", QStringLiteral("http://127.0.0.1:%1").arg(service.serverPort())},
+                                         {"start", "touch '" + touched + "'"}}};
+    write(src + "/plugin.json", manifest(allowed));
+    const plugins::Candidate cand = plugins::stageFolder(src);
+    check(cand.error.isEmpty() && cand.m.api == "0.2" && cand.m.contributions.size() == 7 && cand.m.skipped.isEmpty(),
+          "plugin API 0.2: a program, and panels, commands, file actions, cards, chat presets and settings");
+    check(plugins::install(cand, &why) && plugins::setOn("tester.host", true, &why), "...installed and turned on");
+    host.sync();
+    check(waitFor([&] { return host.running("tester.host"); }, 15000) && host.status("tester.host") == "running",
+          "its program starts and answers the handshake");
+    const QJsonObject init = readJson(plugins::dataFolder("tester.host") + "/init.json");
+    check(init["api"].toArray().contains("0.2") && init["kinds"].toObject().contains("panel") &&
+              init["permissions"].toArray().size() == 5 && init["plugin"].toObject()["id"] == "tester.host" &&
+              init["settings"].toObject()["bad_events"] == false,
+          "...which gives it the APIs, kinds, what you allowed it and its settings");
+
+    // Calls, and what a program may ask of the app.
+    const auto call = [&](const QString &method, const QJsonObject &params, int timeoutMs = 0) {
+        QJsonValue result;
+        QJsonObject error;
+        bool done = false;
+        host.call("tester.host", method, params, [&](const QJsonValue &r, const QJsonObject &e) {
+            result = r;
+            error = e;
+            done = true;
+        }, timeoutMs);
+        waitFor([&] { return done; }, 20000);
+        return std::pair{result.toObject(), error};
+    };
+    const auto ask = [&](const QString &method, const QJsonObject &params) -> const QJsonObject {
+        const auto [r, e] = call("command/run", QJsonObject{{"command", "t"}, {"args", "ask " + method + " " +
+                                                                                        QJsonDocument(params).toJson(QJsonDocument::Compact)}});
+        return QJsonDocument::fromJson(r["show"].toString().toUtf8()).object();
+    };
+    check(call("panel/open", {{"panel", "main"}, {"chat", "x"}}).first["content"].toObject()["type"] == "column",
+          "the host calls its program and gets the answer");
+    check(call("nothing/here", {}).second["code"] == -32601, "...and its error for a method it doesn't know");
+    check(call("command/run", {{"command", "t"}, {"args", "sleep 3"}}, 500).second["message"].toString().contains("in time"),
+          "a call it doesn't answer in time gets an error");
+    check(call("command/run", {{"command", "t"}, {"args", "junk"}}).first["show"] == "junk sent",
+          "a line that isn't JSON-RPC is ignored (and logged)");
+
+    // A chat for it to work in.
+    LaunchConfig c;
+    c.provider = "local";
+    c.model = "test-model";
+    c.runCode = true;
+    const SessionRecord rec = history::create(true, c, "plugin chat");
+    const QString messages = history::messagesPath(rec);
+    write(messages, QJsonDocument(QJsonObject{{"version", 1}, {"messages", QJsonArray{
+        QJsonObject{{"role", "user"}, {"content", "earlier question"}},
+        QJsonObject{{"role", "assistant"}, {"content", "earlier answer"}}}}}).toJson());
+    const QString ws = commands::codeRunnerPaths(messages).workspace;
+    QDir().mkpath(ws);
+    const QJsonObject listed = ask("chat/list", {});
+    bool found = false;
+    for (const QJsonValue &v : listed["chats"].toArray())
+        found = found || v["id"] == rec.id;
+    const QJsonObject said = ask("chat/messages", {{"chat", rec.id}});
+    check(found && said["messages"].toArray().size() == 2 && said["messages"][1]["text"] == "earlier answer",
+          "with chat.read, it lists chats and reads one's messages");
+    const QJsonObject wrote = ask("workspace/write", {{"chat", rec.id}, {"path", "notes/a.txt"}, {"text", "hello"}});
+    const QJsonObject read = ask("workspace/read", {{"chat", rec.id}, {"path", "notes/a.txt"}});
+    const QJsonObject ls = ask("workspace/list", {{"chat", rec.id}, {"path", "notes"}});
+    QFile::link("/etc/hosts", ws + "/out");
+    check(wrote["size"] == 5 && read["text"] == "hello" && ls["entries"][0]["name"] == "a.txt" &&
+              ask("workspace/read", {{"chat", rec.id}, {"path", "../messages.json"}})["error"]["code"] == -32003 &&
+              ask("workspace/read", {{"chat", rec.id}, {"path", "out"}})["error"]["code"] == -32003 &&
+              ask("workspace/write", {{"chat", rec.id}, {"path", "/tmp/x"}, {"text", "x"}})["error"]["code"] == -32003,
+          "with workspace, it reads and writes the chat's workspace, and nothing outside it (.., a link, a path)");
+    check(ask("chat/send", {{"chat", rec.id}, {"text", "x"}})["error"]["code"] == -32001 &&
+              ask("chat/send", {{"chat", rec.id}, {"text", "x"}})["error"]["data"].toObject()["permission"] == "chat.send" &&
+              ask("chat/messages", {{"chat", "../../etc"}})["error"]["code"] == -32003,
+          "what it wasn't allowed is refused, naming the permission; a chat that isn't one is not found");
+    check(ask("app/check", {{"app", "svc"}})["up"] == true && ask("app/check", {{"app", "other"}})["error"]["code"] == -32001,
+          "app/check reaches an outside app it declared, and no other");
+    host.setAsker([](const QString &, const QString &) { return false; });
+    const bool refusedStart = ask("app/start", {{"app", "svc"}})["error"]["code"] == -32002;
+    host.setAsker([](const QString &, const QString &text) { return text.contains("touch"); });
+    const bool started = ask("app/start", {{"app", "svc"}})["started"] == true;
+    host.setAsker({});
+    check(refusedStart && started && waitFor([&] { return QFileInfo::exists(touched); }, 5000),
+          "app/start asks you first, says so if you say no, and starts it if you say yes");
+
+    // The chat: its Plugins tab, commands, file actions, cards, events, what a plugin may do.
+    ChatPage chat;
+    chat.resize(1200, 760);
+    chat.show();
+    const QString agentLog = paths::dataDir() + "/plugin_agent.jsonl";
+    QFile::remove(agentLog);
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert("PLUGIN_AGENT_LOG", agentLog);
+    chat.begin(c, Command{"python3", {"-c", kPluginAgent}, {}, {}}, env, messages);
+    auto *tab = byText<QToolButton>(&chat, "Plugins");
+    auto *panels = chat.findChild<QComboBox *>("pluginPanels");
+    auto *view = static_cast<PanelView *>(chat.findChild<QWidget *>("pluginView"));
+    check(chat.chatId() == rec.id && tab && !tab->isHidden() && panels && panels->count() == 1 &&
+              panels->itemText(0) == "Host tester · Main",
+          "a chat's Plugins tab lists the plugins' panels");
+    tab->click();
+    check(view && waitFor([&] { return byText<QLabel>(view, "Hello " + rec.id) != nullptr; }, 10000),
+          "...and shows one, drawn from what its program sends");
+    auto *list = view->findChild<QListWidget *>("panelList");
+    if (list && list->count() == 2)
+        emit list->itemClicked(list->item(1));
+    check(waitFor([&] { return byText<QLabel>(view, "picked b") != nullptr; }, 10000),
+          "clicking an item sends its action; the answer redraws the panel");
+    host.call("tester.host", "command/run", {{"command", "t"}, {"args", "ask panel/update " + QString::fromUtf8(
+        QJsonDocument(QJsonObject{{"panel", "main"}, {"chat", rec.id}, {"content", QJsonObject{{"type", "text"}, {"text", "pushed"}}}})
+            .toJson(QJsonDocument::Compact))}}, {});
+    check(waitFor([&] { return byText<QLabel>(view, "pushed") != nullptr; }, 10000),
+          "a program can update its panel whenever it likes");
+    shot(chat, "plugin-panel");
+
+    auto *input = chat.findChild<QPlainTextEdit *>("chatInput");
+    auto *hint = chat.findChild<QLabel *>("commandHint");
+    waitFor([&] { return input->isEnabled(); }, 10000);
+    input->setPlainText("/gr");
+    check(hint && !hint->isHidden() && hint->text().contains("/greet — Greet (Host tester)"),
+          "typing / shows the plugins' commands that match");
+    check(type(&chat, "/greet the team"), "a prompt command typed");
+    const auto sent = [&] {
+        QStringList texts;
+        for (const QJsonObject &m : readLines(agentLog))
+            if (m["type"] == "user")
+                texts << m["content"].toString();
+        return texts;
+    };
+    check(waitFor([&] { return sent().contains("Say hello to the team in " + rec.id + "."); }, 10000),
+          "...is sent as your message, its {args} and {chat} filled in");
+    check(waitFor([&] { return !chat.isBusy(); }, 10000), "...and answered");
+    bool card = false;
+    for (QTextBrowser *v : chat.findChildren<QTextBrowser *>("pluginCard"))
+        card = card || v->toPlainText().contains("int main(void)");
+    check(card, "a tool result a plugin has a card for is shown its way (a code card)");
+    const auto events = [&] { return readLines(plugins::dataFolder("tester.host") + "/events.jsonl"); };
+    const auto sawEvent = [&](const QString &name, const std::function<bool(const QJsonObject &)> &ok) {
+        for (const QJsonObject &e : events())
+            if (e["name"] == name && e["chat"] == rec.id && ok(e["data"].toObject()))
+                return true;
+        return false;
+    };
+    check(waitFor([&] {
+              return sawEvent("chat.message", [](const QJsonObject &d) { return d["role"] == "user"; }) &&
+                     sawEvent("chat.message", [](const QJsonObject &d) { return d["text"] == "Done."; }) &&
+                     sawEvent("chat.tool_call", [](const QJsonObject &d) {
+                         return d["tool"] == "ghidra__decompile_function" && d["result"].toString().contains("main");
+                     }) &&
+                     sawEvent("chat.turn_done", [](const QJsonObject &d) { return d["tool_calls"] == 1; });
+          }, 10000),
+          "its program gets the events it asked for: messages, tool calls, the reply done");
+
+    // A run command's outcomes, each as the plugin's (and only with its permission).
+    check(type(&chat, "/t show hi there") && waitFor([&] { return hasNote(&chat, "◆ Host tester: hi there"); }, 10000),
+          "a run command's program answers; show is a line in the chat, as the plugin's");
+    check(type(&chat, "/t draft some text") && waitFor([&] { return input->toPlainText() == "some text"; }, 10000),
+          "...draft puts text in the input box");
+    input->clear();
+    check(type(&chat, "/t note remember this") &&
+              waitFor([&] { return hasNote(&chat, "◆ The Host tester plugin left a note"); }, 10000),
+          "...note is for the model, with your next message");
+    check(type(&chat, "/t send please") &&
+              waitFor([&] { return hasNote(&chat, "◆ Host tester: it wanted to send a message"); }, 10000) &&
+              !sent().contains("please"),
+          "...and send without chat.send is refused, saying so");
+    check(type(&chat, "next") && waitFor([&] {
+              for (const QJsonObject &m : readLines(agentLog))
+                  if (m["type"] == "user" && m["content"] == "next" &&
+                      m["notes"].toArray().contains("From the Host tester plugin: remember this"))
+                      return true;
+              return false;
+          }, 10000),
+          "the plugin's note goes to the model with that message");
+    waitFor([&] { return !chat.isBusy(); }, 10000);
+
+    // A file action on an attachment that matches.
+    const QString elf = paths::dataDir() + "/sample.bin";
+    write(elf, QByteArray::fromHex("7f454c46020101") + QByteArray(64, '\0'));
+    chat.addFiles({elf});
+    auto *actions = chat.findChild<QToolButton *>("fileActions");
+    check(actions && actions->menu() && actions->menu()->actions().size() == 1 &&
+              actions->menu()->actions().first()->text() == "Look at this ELF (Host tester)",
+          "an attached file a plugin's file action matches (its first bytes) offers it");
+    if (actions)
+        actions->menu()->actions().first()->trigger();
+    check(waitFor([&] { return hasNote(&chat, "◆ Host tester: file sample.bin"); }, 10000) &&
+              waitFor([&] { return sawEvent("file.attached", [](const QJsonObject &d) { return d["name"] == "sample.bin"; }); }, 10000),
+          "...which its program runs; attaching it was an event too");
+
+    // A chat preset: its instructions go to the model, its message into the box.
+    chat.applyPreset(QJsonObject{{"plugin", "Host tester"}, {"title", "Reverse engineer"},
+                                 {"instructions", "Record findings."}, {"message", "Start with a triage."}});
+    check(input->toPlainText() == "Start with a triage." && hasNote(&chat, "◆ Started from the Host tester"),
+          "a chat preset puts its message in the box and says where the chat started from");
+    input->clear();
+
+    // Its own settings, given to the program; asking for more than it may at the handshake stops it.
+    plugins::Plugin hp;
+    plugins::find("tester.host", &hp);
+    plugins::saveSettings("tester.host", QJsonObject{{"bad_events", true}}, &why);
+    host.notify("tester.host", "settings/changed", QJsonObject{{"settings", plugins::settingsOf(hp)}});
+    check(waitFor([&] { return !readLines(plugins::dataFolder("tester.host") + "/settings.jsonl").isEmpty(); }, 10000),
+          "its settings are saved and sent to its program when they change");
+    check(call("command/run", {{"command", "t"}, {"args", "crash"}}).second["message"].toString().contains("stopped") &&
+              waitFor([&] { return host.running("tester.host"); }, 1000) == false,
+          "a program that crashes: what waited gets an error");
+    check(waitFor([&] { return host.status("tester.host").contains("asked for the event made.up"); }, 15000),
+          "...it is started again; asking for an event it may not see stops it, saying why");
+    plugins::saveSettings("tester.host", QJsonObject{{"bad_events", false}}, &why);
+
+    // Turned off, its program stops, its panel goes.
+    plugins::setOn("tester.host", false, &why);
+    host.sync();
+    chat.refreshPlugins();
+    check(!host.running("tester.host") && tab->isHidden(), "turned off: its program stops and the Plugins tab goes");
+    chat.stopAgent();
+    plugins::remove("tester.host", false, &why);
+    QFile::remove(plugins::recordPath());
+    history::remove(rec);
+}
+
+// A plugin's sandbox: offered in Settings → Sandbox only once it passed the probes (Check), and
+// then given to the code runner (--backend-plugin).
+static void checkPluginSandbox() {
+    fprintf(stderr, "plugin sandbox\n");
+    QString why;
+    const QString box = QString::fromLocal8Bit(qgetenv("AI_CONSOLE_PYTHON_DIR")) + "/../sdk/examples/seatbelt-box";
+    const plugins::Candidate cand = plugins::stageFolder(QDir::cleanPath(box));
+    check(cand.error.isEmpty() && !cand.m.of("sandbox-backend").isEmpty() && plugins::install(cand, &why) &&
+              plugins::setOn(cand.m.id, true, &why),
+          "the SDK's reference sandbox plugin installs (for development) and turns on");
+    const QString bid = cand.m.of("sandbox-backend").value(0).id;
+    const auto runnerArgs = [] {
+        return QVariant(commands::codeRunnerServer(paths::dataDir() + "/x/messages.json")["args"].toArray().toVariantList())
+            .toStringList();
+    };
+    QList<contrib::Backend> backends = contrib::sandboxBackends();
+    check(backends.size() == 1 && !backends.first().passed && !runnerArgs().contains("--backend-plugin"),
+          "until it passes the checks it isn't offered, and the code runner isn't given it");
+    {
+        SettingsDialog dialog(settings::defaults());
+        auto *checkButton = dialog.findChild<QPushButton *>("checkBackend-" + bid);
+        auto *menu = dialog.findChild<QComboBox *>("sandboxChoice");
+        check(checkButton && menu && menu->findData(bid) < 0, "Settings → Sandbox lists it with Check, not in the menu");
+        bool told = false;
+        QTimer closer;
+        QObject::connect(&closer, &QTimer::timeout, [&] {
+            if (auto *b = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+                told = b->text().startsWith("It passed");
+                b->accept();
+            }
+        });
+        closer.start(200);
+        if (checkButton)
+            checkButton->click();
+        check(waitFor([&] { return told; }, 120000) && waitFor([&] { return menu->findData(bid) >= 0; }, 5000),
+              "Check runs the probes through it: it passed, and is in the menu now");
+    }
+    backends = contrib::sandboxBackends();
+    const QStringList args = runnerArgs();
+    check(backends.first().passed && args.contains(bid + '=' + backends.first().plugin.dir) &&
+              args.contains("--plugin-data") && args.contains("--sdk"),
+          "...and the code runner is given it, with where plugins keep their data and the library");
+    const QJsonArray results = plugins::probes(cand.m.id)["backends"].toObject()[bid].toObject()["results"].toArray();
+    check(results.size() == 7, "what each probe found is kept with the plugin");
+    {
+        // A change to its files: it must pass again.
+        QFile f(backends.first().plugin.dir + "/plugin.json");
+        const QByteArray was = f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+        f.close();
+        QFile w(backends.first().plugin.dir + "/plugin.json");
+        if (w.open(QIODevice::WriteOnly))
+            w.write(was + "\n");
+        w.close();
+        const bool stale = !contrib::sandboxBackends().first().passed;
+        if (w.open(QIODevice::WriteOnly))
+            w.write(was);
+        w.close();
+        check(stale && contrib::sandboxBackends().first().passed, "a change to its files means it must pass again");
+    }
+    {
+        ChatPage chat;
+        const QString saved = settings::current().sandbox;
+        settings::current().sandbox = bid;
+        LaunchConfig c;
+        c.provider = "local";
+        c.runCode = true;
+        const SessionRecord rec = history::create(true, c, "sandbox chat");
+        chat.begin(c, Command{"python3", {"-c", "import time; time.sleep(30)"}, {}, {}}, QProcessEnvironment::systemEnvironment(),
+                   history::messagesPath(rec));
+        auto *line = chat.findChild<QLabel *>("sandboxLine");
+        check(line && waitFor([&] { return line->text().contains("from the"); }, 5000) &&
+                  line->text().contains("process isolation"),
+              "a chat's sandbox line names the plugin's sandbox when it is the one chosen");
+        settings::current().sandbox = "gone-box";
+        chat.refreshPlugins();
+        check(waitFor([&] { return line->text().contains("can't be used now"); }, 5000),
+              "...and says runs are refused when the one chosen can't be used");
+        settings::current().sandbox = saved;
+        chat.stopAgent();
+        history::remove(rec);
+    }
+    plugins::remove(cand.m.id, false, &why);
+    QFile::remove(plugins::recordPath());
+}
 
 static void checkCodeRunner() {
     fprintf(stderr, "code runner\n");
@@ -1311,7 +1703,7 @@ static void checkSettings() {
         const plugins::Candidate dev = plugins::stageFolder(src);
         const QString devPage = PluginsPanel::installPage(dev, nullptr, contrib::clash(dev.m));
         check(dev.error.isEmpty() && dev.m.contributions.size() == 3 && dev.m.skipped.size() == 1 &&
-                  dev.m.skipped.first().startsWith("panel functions: panel isn't supported by this version") &&
+                  dev.m.skipped.first().startsWith("panel functions: panel needs plugin API 0.2 (this plugin says 0.1)") &&
                   devPage.contains("a sandbox system, RE tools (re-tools)") && devPage.contains("Not used by this version") &&
                   devPage.contains("reads your chats") &&
                   devPage.contains("for development") && devPage.contains("runs nothing on this Mac by itself"),
@@ -1608,6 +2000,8 @@ int main(int argc, char **argv) {
     checkSettings();
     checkPersistent();
     checkCodeRunner();
+    checkPluginHost();
+    checkPluginSandbox();
     checkShutdown();
 
     QString chatId;

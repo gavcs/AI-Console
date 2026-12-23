@@ -186,6 +186,7 @@ struct LaunchConfig {
     QList<ToolChoice> tools;
     QList<WorkerChoice> workers;        // models it may delegate tasks to (none = no delegate tool)
     bool              runCode = false;  // chat: the code runner (python/mcp_sandbox.py), each run approved in the chat
+    QString           preset;           // a new chat: a plugin's chat-preset, "<plugin id>\n<preset id>" (not saved)
 
     ScriptSource scriptSource = ScriptSource::ExistingFile;
     QString      scriptPath;      // ExistingFile: the script to run. Generate: where to write it.

@@ -1,0 +1,36 @@
+{
+  "manifest": 1,
+  "id": "example.hello",
+  "name": "Hello",
+  "version": "0.1.0",
+  "description": "An example plugin: two commands, a panel with a list, a button and a form, settings, and an event.",
+  "author": "AI Console examples",
+  "license": "MIT",
+  "source": "https://example.com/aiconsole-plugins/hello",
+  "api": "0.2",
+
+  "program": {"command": "python3", "args": ["${PLUGIN_DIR}/main.py"]},
+
+  "permissions": [
+    {"kind": "chat.read"},
+    {"kind": "chat.write"}
+  ],
+
+  "contributes": [
+    {"kind": "command", "version": 1, "id": "hello",
+     "title": "Say hello", "description": "Asks the model to greet someone",
+     "prompt": "Say hello to {args} in one friendly line."},
+
+    {"kind": "command", "version": 1, "id": "count",
+     "title": "Count this chat's messages", "description": "Answered by the plugin, not the model",
+     "run": true},
+
+    {"kind": "panel", "version": 1, "id": "greetings", "title": "Greetings"},
+
+    {"kind": "settings", "version": 1, "id": "main",
+     "fields": [
+       {"id": "greeting", "label": "Greeting", "type": "text", "default": "Hello"},
+       {"id": "shout", "label": "Shout it", "type": "checkbox", "default": false}
+     ]}
+  ]
+}

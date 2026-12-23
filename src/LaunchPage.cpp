@@ -187,6 +187,25 @@ LaunchPage::LaunchPage(QWidget *parent)
     m_runCode->setChecked(QSettings().value("runCode", false).toBool());
     connect(m_runCode, &QCheckBox::toggled, this, [](bool on) { QSettings().setValue("runCode", on); });
     m_toolBoxLayout->addWidget(m_runCode);
+    // A plugin's chat preset: its servers and Run code, here; its system, instructions and first
+    // message once the chat starts (ChatPage::applyPreset).
+    m_preset = new QComboBox;
+    m_preset->setObjectName("chatPreset");
+    m_preset->setToolTip("Start from one of your plugins' chat presets: it picks the servers, Run code and the "
+                         "sandbox system, and tells the model what the chat is for");
+    m_presetNote = new QLabel;
+    m_presetNote->setObjectName("subtle");
+    m_presetNote->setWordWrap(true);
+    m_presetNote->hide();
+    auto *presetRow = new QHBoxLayout;
+    auto *presetLabel = new QLabel("Start from:");
+    presetLabel->setObjectName("presetLabel");
+    presetRow->addWidget(presetLabel);
+    presetRow->addWidget(m_preset, 1);
+    m_toolBoxLayout->insertLayout(0, presetRow);
+    m_toolBoxLayout->insertWidget(1, m_presetNote);
+    connect(m_preset, &QComboBox::activated, this, [this] { presetChosen(); });
+    fillPresets();
     rebuildToolRows();
 
     // ---- prompt mode ------------------------------------------------------
@@ -429,6 +448,71 @@ void LaunchPage::settingsChanged() {
     providerChanged();
     setWorkers(workers);
     checkSetup();
+    fillPresets();
+}
+
+void LaunchPage::pluginsChanged() {
+    fillPresets();
+    rebuildToolRows();
+}
+
+QJsonObject LaunchPage::presetJson(const QString &key) {
+    const QStringList which = key.split('\n');
+    if (which.size() != 2)
+        return {};
+    for (const plugins::Plugin &p : plugins::usable())
+        if (p.m.id == which[0])
+            for (const plugins::Contribution &c : p.m.of("chat-preset"))
+                if (c.id == which[1]) {
+                    QJsonObject o = c.json;
+                    o["plugin"] = p.m.name;
+                    return o;
+                }
+    return {};
+}
+
+void LaunchPage::fillPresets() {
+    const QString kept = m_preset->currentData().toString();
+    const QSignalBlocker block(m_preset);
+    m_preset->clear();
+    m_preset->addItem("Nothing: choose the servers yourself", QString());
+    for (const plugins::Plugin &p : plugins::usable())
+        for (const plugins::Contribution &c : p.m.of("chat-preset")) {
+            m_preset->addItem(QStringLiteral("%1 (%2)").arg(c.json.value("title").toString().left(60), p.m.name),
+                              p.m.id + '\n' + c.id);
+            m_preset->setItemData(m_preset->count() - 1, c.json.value("description").toString(), Qt::ToolTipRole);
+        }
+    m_preset->setCurrentIndex(qMax(0, m_preset->findData(kept)));
+    const bool any = m_preset->count() > 1;
+    m_preset->parentWidget()->findChild<QLabel *>("presetLabel")->setVisible(any);
+    m_preset->setVisible(any);
+    if (!any)
+        m_presetNote->hide();
+}
+
+void LaunchPage::presetChosen() {
+    const QJsonObject preset = presetJson(m_preset->currentData().toString());
+    if (preset.isEmpty()) {
+        m_presetNote->hide();
+        return;
+    }
+    QStringList missing;
+    for (const QJsonValue &v : preset.value("servers").toArray()) {
+        const QString name = v.toString();
+        if (m_tools.contains(name))
+            setToolChosen(name, true);
+        else
+            missing << name;
+    }
+    if (preset.contains("run_code"))
+        m_runCode->setChecked(preset.value("run_code").toBool());
+    QStringList note;
+    if (const QString d = preset.value("description").toString(); !d.isEmpty())
+        note << d;
+    if (!missing.isEmpty())
+        note << QStringLiteral("Not set up here, so left out: %1 (Add… sets a server up).").arg(missing.join(", "));
+    m_presetNote->setText(note.join(' '));
+    m_presetNote->setVisible(!note.isEmpty());
 }
 
 // ---- workers ---------------------------------------------------------------------------
@@ -965,6 +1049,8 @@ LaunchConfig LaunchPage::config() const {
     c.workers = workerChoices();
     c.mode  = m_scriptMode->isChecked() ? LaunchConfig::PromptMode::Script : LaunchConfig::PromptMode::Chat;
     c.runCode = c.mode == LaunchConfig::PromptMode::Chat && m_runCode->isChecked();
+    if (c.mode == LaunchConfig::PromptMode::Chat && m_preset && !m_preset->isHidden())
+        c.preset = m_preset->currentData().toString();
     for (auto it = m_tools.cbegin(); it != m_tools.cend(); ++it)
         if (it->chosen)
             c.tools.append({it.key(), it->location});

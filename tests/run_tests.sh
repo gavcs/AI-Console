@@ -255,6 +255,12 @@ if "$PYTHON" "$TESTS/sandbox_checks.py" "$ROOT" "$TMP/sandbox" > "$TMP/sandbox_c
 then ok "$(grep -c '^  ok' "$TMP/sandbox_checks.log") code runner checks (nothing outside its workspace, no network, limits; every run approved)"
 else bad "code runner checks"; grep -E "FAILED|Error|error" "$TMP/sandbox_checks.log" | head -10; fi
 
+echo "== plugins: the Python library (sdk/python) =="
+mkdir -p "$TMP/sdk"
+if "$PYTHON" "$TESTS/sdk_checks.py" "$ROOT" "$TMP/sdk" > "$TMP/sdk_checks.log" 2>&1
+then ok "$(grep -c '^  ok' "$TMP/sdk_checks.log") plugin library checks (protocol, handshake, calls to the app, widgets, manifests; seatbelt-box passes the probes, leaky-box fails them)"
+else bad "plugin library checks"; grep -E "FAILED|Error|error" "$TMP/sdk_checks.log" | head -10; fi
+
 # ---- the Python the app downloads on first run (Runtime.h) ------------------------
 echo "== first run: fetching the Python runtime =="
 RUNTIME_DRIVER="$(dirname "$DRIVER")/runtime_driver"

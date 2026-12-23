@@ -43,6 +43,9 @@ public:
     void setOpenConversation(bool open, const QString &title = QString());
     // The app's settings were edited: show the new providers and their models.
     void settingsChanged();
+    void pluginsChanged();            // plugins turned on or off: their presets, the servers' ◆ marks
+    // A plugin's chat preset, as ChatPage::applyPreset takes it ({} if none or gone).
+    static QJsonObject presetJson(const QString &key);
     // The models on offer for each API provider: the ones in the settings, what
     // a running local server reports, and whatever was typed.
     QHash<QString, QStringList> providerModels() const;
@@ -120,6 +123,10 @@ private:
     EffortScale  *m_effort         = nullptr;   // how hard the model thinks (levels follow the provider's kind)
     QCheckBox    *m_persistent     = nullptr;   // Codex's Persistent mode: off for every new session
     QCheckBox *m_runCode = nullptr;   // the code runner, for a chat
+    QComboBox *m_preset  = nullptr;   // a plugin's chat preset to start from (itemData "<plugin>\n<preset>")
+    QLabel    *m_presetNote = nullptr;
+    void fillPresets();               // the plugins' chat presets that are on
+    void presetChosen();
     QHash<QString, bool>        m_up;           // provider id -> answered the last check
     QHash<QString, QStringList> m_served;       // provider id -> the models it reported
     QHash<QString, QString>     m_problem;      // provider id -> why it did not answer

@@ -51,9 +51,12 @@
 #include <functional>
 
 #include "EffortScale.h"
+#include "ChatInput.h"
 #include "MarkdownInput.h"
 #include "History.h"
+#include "Contributions.h"
 #include "McpServers.h"
+#include "PluginHost.h"
 #include "MessageView.h"
 #include "Style.h"
 #include "ProcessUtil.h"
@@ -233,67 +236,6 @@ private:
     QElapsedTimer    m_clock;
 };
 
-// The message box: grows from one line to eight as text is typed, Enter sends,
-// Shift+Enter starts a new line.
-class ChatInput : public QPlainTextEdit {
-public:
-    std::function<void()> onSubmit;
-
-    ChatInput() {
-        setObjectName("chatInput");
-        setTabChangesFocus(true);
-        setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-        connect(this, &QPlainTextEdit::textChanged, this, [this] { fit(); });
-        fit();
-    }
-
-protected:
-    // Tab is taken before keyPressEvent (it moves to the next control): a list item's comes here first.
-    bool event(QEvent *e) override {
-        if (e->type() == QEvent::KeyPress) {
-            auto *k = static_cast<QKeyEvent *>(e);
-            if ((k->key() == Qt::Key_Tab || k->key() == Qt::Key_Backtab) && mdinput::key(this, k)) {
-                k->accept();
-                return true;
-            }
-        }
-        return QPlainTextEdit::event(e);
-    }
-
-    void keyPressEvent(QKeyEvent *e) override {
-        const bool enter = e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter;
-        if (enter && !(e->modifiers() & Qt::ShiftModifier)) {
-            if (onSubmit)
-                onSubmit();
-            return;
-        }
-        if (mdinput::key(this, e))                // lists, ⌘B / ⌘I (see MarkdownInput.h)
-            return;
-        QPlainTextEdit::keyPressEvent(e);
-    }
-
-    void insertFromMimeData(const QMimeData *source) override {
-        const QString md = mdinput::pastedMarkdown(source);
-        if (md.isEmpty())
-            QPlainTextEdit::insertFromMimeData(source);
-        else
-            insertPlainText(md);
-    }
-
-    void resizeEvent(QResizeEvent *e) override {
-        QPlainTextEdit::resizeEvent(e);
-        fit();                                    // a narrower box wraps into more lines
-    }
-
-private:
-    void fit() {
-        // For a plain-text document the layout's height is its number of lines.
-        const int lines = qBound(1, int(document()->size().height()), 8);
-        const int h = lines * fontMetrics().lineSpacing() + 2 * int(document()->documentMargin()) + 22;
-        if (h != minimumHeight() || h != maximumHeight())
-            setFixedHeight(h);
-    }
-};
 
 ChatPage::ChatPage(QWidget *parent) : QWidget(parent) {
     auto *back = new QPushButton("← Back");
@@ -438,6 +380,13 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent) {
     auto *inputRow = new QHBoxLayout;
     inputRow->setAlignment(Qt::AlignBottom);
     inputRow->addWidget(m_attach, 0, Qt::AlignBottom);
+    m_commandsButton = new QToolButton;
+    m_commandsButton->setObjectName("pluginCommands");
+    m_commandsButton->setText("/");
+    m_commandsButton->setToolTip("Your plugins' commands (or type / in the message box)");
+    connect(m_commandsButton, &QToolButton::clicked, this, [this] { showCommandsMenu(); });
+    m_commandsButton->hide();
+    inputRow->addWidget(m_commandsButton, 0, Qt::AlignBottom);
     inputRow->addWidget(m_input, 1);
     inputRow->addWidget(m_send, 0, Qt::AlignBottom);
 
@@ -776,6 +725,7 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent) {
     m_runsList->addStretch(1);
     m_panelPages->addWidget(scrolling(runsTab));
     m_panelPages->addWidget(m_log);           // Log tab
+    buildPluginsPage(m_panelPages, tabRow);   // Plugins tab (its button shows when a plugin has a panel)
     // The job page (no tab of its own): one worker job in full, opened from its card.
     auto *jobPage = new QWidget;
     jobPage->setObjectName("jobPage");
@@ -809,6 +759,11 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent) {
     layout->addLayout(headerRow);
     layout->addWidget(m_scroll, 1);
     layout->addWidget(m_attachStrip);
+    m_commandHint = new QLabel;
+    m_commandHint->setObjectName("commandHint");
+    m_commandHint->setStyleSheet(QStringLiteral("color: %1; padding: 0 4px;").arg(style::subtleColor()));
+    m_commandHint->hide();
+    layout->addWidget(m_commandHint);
     layout->addLayout(inputRow);
 
     auto *page = new QSplitter(Qt::Horizontal);
@@ -908,6 +863,7 @@ void ChatPage::begin(const LaunchConfig &config, const Command &agentCommand, co
     }
     drawRunCode();
     replay(messagesPath);
+    refreshPlugins();
     m_log->clear();
     m_stdoutBuf.clear();
     m_input->clear();
@@ -923,10 +879,14 @@ void ChatPage::begin(const LaunchConfig &config, const Command &agentCommand, co
 }
 
 void ChatPage::submit() {
-    const QString text = m_input->toPlainText().trimmed();
+    QString text = m_input->toPlainText().trimmed();
     if ((text.isEmpty() && m_pendingAttachments.isEmpty()) || !m_ready || m_turnActive || m_configuring)
         return;
+    if (text.startsWith('/') && runSlashCommand(&text))
+        return;                               // a plugin's command that its program answers
     m_input->clear();
+    m_turnToolCalls = 0;
+    m_lastAnswer.clear();
     m_stickToBottom = true;
     addSpeaker("You");
     if (!m_pendingPaths.isEmpty())
@@ -949,6 +909,7 @@ void ChatPage::submit() {
         m_pendingNotes.clear();
     }
     m_agent.write(QJsonDocument(msg).toJson(QJsonDocument::Compact) + '\n');
+    PluginHost::instance().event("chat.message", chatId(), QJsonObject{{"role", "user"}, {"text", text}});
 
     m_pendingPaths.clear();
     m_pendingAttachments = QJsonArray();
@@ -1227,8 +1188,16 @@ void ChatPage::handleEvent(const QJsonObject &ev) {
         closeAnswer();
         moveTextsToWork();
         addToolCall(ev["name"].toString(), ev["arguments"], ev["id"].toString());
+        ++m_turnToolCalls;
     } else if (type == "tool_result") {
         addToolResult(ev["content"], ev["id"].toString());
+        if (const QString id = ev["id"].toString(); m_toolNames.contains(id)) {
+            const QJsonValue c = ev["content"];
+            QString result = c.isString() ? c.toString() : QString::fromUtf8(QJsonDocument(c.toObject()).toJson());
+            PluginHost::instance().event("chat.tool_call", chatId(),
+                                         QJsonObject{{"tool", m_toolNames.value(id)}, {"arguments", m_toolArgs.value(id)},
+                                                     {"result", result.left(64 * 1024)}});
+        }
     } else if (type == "error") {
         closeThinking();
         closeAnswer();
@@ -1245,6 +1214,14 @@ void ChatPage::handleEvent(const QJsonObject &ev) {
         m_status->setText(m_readyStatus);
         setBusy(false);
         emit turnFinished();
+        PluginHost &host = PluginHost::instance();
+        if (!m_lastAnswer.isEmpty())
+            host.event("chat.message", chatId(), QJsonObject{{"role", "assistant"}, {"text", m_lastAnswer}});
+        host.event("chat.turn_done", chatId(), QJsonObject{{"tool_calls", m_turnToolCalls}});
+        if (!m_queuedSends.isEmpty()) {           // a plugin's message that waited for this reply
+            const auto next = m_queuedSends.takeFirst();
+            QTimer::singleShot(0, this, [this, next] { pluginSend(next.first, next.second); });
+        }
     }
 }
 
@@ -1282,6 +1259,9 @@ void ChatPage::addFiles(const QStringList &paths) {
                     .arg(QFileInfo(path).fileName(), a["downscaled"].toString()));
         m_pendingPaths << path;
         m_pendingAttachments.append(a);
+        PluginHost::instance().event("file.attached", chatId(),
+                                     QJsonObject{{"name", QFileInfo(path).fileName()}, {"path", path},
+                                                 {"size", QFileInfo(path).size()}});
     }
     refreshAttachStrip();
     if (m_ready)
@@ -1322,6 +1302,7 @@ void ChatPage::refreshAttachStrip() {
             }
         });
         row->addWidget(thumb);
+        addFileActions(row, path);            // what plugins can do with it
         row->addWidget(rm);
         m_attachLayout->insertWidget(i, chip);
     }
@@ -1510,6 +1491,10 @@ void ChatPage::addToolCall(const QString &name, const QJsonValue &arguments, con
     QJsonObject args = arguments.toObject();
     if (arguments.isString())                       // a saved conversation keeps them as JSON text
         args = QJsonDocument::fromJson(arguments.toString().toUtf8()).object();
+    if (!id.isEmpty()) {                            // for its result: a plugin's card, chat.tool_call
+        m_toolNames.insert(id, name);
+        m_toolArgs.insert(id, args);
+    }
     QString shown = name;
     shown.replace(QLatin1String("__"), QStringLiteral(" · "));   // an MCP server's tool: "files · read_file"
     QString what;
@@ -1587,6 +1572,8 @@ void ChatPage::addToolResult(const QJsonValue &content, const QString &id) {
         addNote(QStringLiteral("↳ %1 (output on the Runs tab)").arg(run->status->text()), true);
         return;
     }
+    if (showToolCard(m_toolNames.value(id), text))   // a plugin shows this tool's results its own way
+        return;
     if (text.isEmpty()) {
         addNote(QStringLiteral("↳ (no output)"), true);
         return;
@@ -2356,6 +2343,8 @@ void ChatPage::appendThinking(const QString &text) {
 void ChatPage::closeAnswer() {
     if (!m_answer)
         return;
+    if (!m_answerText.trimmed().isEmpty())
+        m_lastAnswer = m_answerText;
     render();
     m_answer = nullptr;
     m_answerText.clear();
@@ -2534,7 +2523,9 @@ void ChatPage::drawRunCode() {
     const QString pref = settings::current().sandbox;
     const QString vm = commands::vmState();
     const bool vmFirst = vm == QLatin1String("ready") && (pref == QLatin1String("auto") || pref == QLatin1String("apple"));
-    if (on && !vmFirst && pref != QLatin1String("seatbelt") && pref != QLatin1String("apple"))
+    static const QStringList ownSandboxes{"auto", "apple", "docker", "seatbelt"};
+    const bool pluginSandbox = !ownSandboxes.contains(pref);    // a plugin's (Settings → Sandbox)
+    if (on && !vmFirst && !pluginSandbox && pref != QLatin1String("seatbelt") && pref != QLatin1String("apple"))
         probeDocker();
     const QString sub = style::subtleColor();
     QString line;
@@ -2557,6 +2548,19 @@ void ChatPage::drawRunCode() {
     }
     if (!on) {
         line.clear();
+    } else if (pluginSandbox) {
+        const QList<contrib::Backend> backends = contrib::sandboxBackends();
+        const auto b = std::find_if(backends.cbegin(), backends.cend(),
+                                    [&](const contrib::Backend &x) { return x.c.id == pref; });
+        if (b != backends.cend() && b->passed)
+            line = QStringLiteral("Sandbox: <b>%1</b> <span style='color:%2'>(from the %3 plugin; %4 isolation)</span>")
+                       .arg(b->c.json.value("title").toString(pref).toHtmlEscaped(), sub, b->plugin.m.name.toHtmlEscaped(),
+                            b->c.json.value("isolation").toString());
+        else
+            line = QStringLiteral("Sandbox: <b>%1</b>, a plugin's, can't be used now (%2): runs are refused. Choose "
+                                  "another in Settings → Sandbox.")
+                       .arg(pref.toHtmlEscaped(), b == backends.cend() ? QStringLiteral("its plugin is off or gone")
+                                                                       : QStringLiteral("it hasn't passed the checks"));
     } else if (vmFirst) {
         line = QStringLiteral("Sandbox: <b>Apple container</b> <span style='color:%1'>(a small Linux VM of its "
                               "own for each run; zsh in Seatbelt)</span>").arg(sub);
@@ -3004,6 +3008,15 @@ void ChatPage::addRunApproval(Run &run, const QJsonObject &req) {
 // a status line, then the output. Or "NOT RUN: why".
 void ChatPage::addRunResult(Run &run, const QString &result) {
     run.done = true;
+    {
+        static const QRegularExpression exitRe(QStringLiteral("exit code (-?\\d+)"));
+        const QRegularExpressionMatch m = exitRe.match(result);
+        PluginHost::instance().event("run.finished", chatId(),
+                                     QJsonObject{{"language", run.request["language"].toString()},
+                                                 {"purpose", run.request["purpose"].toString()},
+                                                 {"exit_code", m.hasMatch() ? QJsonValue(m.captured(1).toInt()) : QJsonValue()},
+                                                 {"report", result.left(64 * 1024)}});
+    }
     QStringList lines = result.split(QLatin1Char('\n'));
     // The runner's notes for the model (the box was reset): on the card too, above the rest.
     while (!lines.isEmpty() && lines.first().startsWith(QLatin1String("NOTE: "))) {

@@ -1,0 +1,17 @@
+{
+  "about": "The code runner's opt-in switches (Settings → Sandbox), read by python/sandbox.py and the app. Each is off until the user turns it on. id: lowercase; name: what it allows, in messages to the model ('... are turned off'); title: the switch's label; about: what it does and downloads; warn: shown with ⚠; requires: switches it needs on (turning it on turns them on); arch: runs and systems for this CPU need it; packages: installs of these packages (a system's own package manager: shell patterns, * for any) need it, except those in except, and so do systems that need one of them.",
+  "switches": [
+    {"id": "intel", "name": "Intel (x86_64) programs", "title": "Intel (x86_64) programs, through Rosetta",
+     "about": "Runs an Intel build of a system (and Arch Linux, which is Intel only) through Apple's Rosetta for Linux. Each system's Intel image is a separate download the first time it is used (a few hundred MB each), and each chat gets a separate Intel box. Slower than this Mac's own programs.",
+     "arch": "x86_64"},
+    {"id": "cpus", "name": "other CPUs' programs (emulators)",
+     "title": "Other CPUs' programs (ARM 32-bit, MIPS, RISC-V, PowerPC …), through emulators",
+     "about": "Lets the model install an emulator (QEMU's user mode, box64, FEX) in a chat's box, which you approve like any install: up to about 500 MB in that box. Much slower than this Mac's own programs.",
+     "packages": ["qemu*", "box64*", "box86*", "fex*"],
+     "except": ["qemu-utils", "qemu-img", "qemu-tools", "qemu-guest-agent"]},
+    {"id": "windows", "name": "Windows programs (Wine)", "title": "Windows programs, through Wine",
+     "about": "Lets the model install Wine in the windows system (Arch Linux, Intel, so it needs Intel programs on): about 900 MB in each chat that uses it, besides Arch's Intel image. 64-bit console programs only: not 32-bit, .NET or programs with windows. Wine is not a sandbox: the virtual machine is.",
+     "warn": true, "requires": ["intel"],
+     "packages": ["wine*", "winehq*"], "except": ["winexe*"]}
+  ]
+}

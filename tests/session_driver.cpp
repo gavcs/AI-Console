@@ -32,6 +32,7 @@
 #include "MarkdownInput.h"
 #include "ProcessPage.h"
 #include "SettingsDialog.h"
+#include "Contributions.h"
 #include "Style.h"
 #include "ProvidersPanel.h"
 #include "SetupDialog.h"
@@ -1126,9 +1127,20 @@ static void checkSettings() {
         f.close();
         const AppSettings both = settings::load();
         QFile::remove(settings::path());
-        check(settings::defaults().sandboxExtras.isEmpty() && noIntel.sandboxExtras == QStringList{"cpus"} &&
-                  both.sandboxExtras == (QStringList{"intel", "windows"}),
-              "settings: emulation is off by default; Windows is kept only with Intel; unknown names are dropped");
+        check(settings::defaults().sandboxExtras.isEmpty() &&
+                  contrib::switchesOn(noIntel.sandboxExtras) == QStringList{"cpus"} &&
+                  contrib::switchesOn(both.sandboxExtras) == (QStringList{"intel", "windows"}),
+              "settings: emulation is off by default; Windows is on only with Intel; unknown switches are ignored");
+        QStringList ids;
+        for (const QJsonValue &v : contrib::switches())
+            ids << v["id"].toString();
+        const QJsonObject win{{"arch", "x86_64"}, {"needs", QJsonArray{"wine"}}};
+        const QJsonObject tools{{"needs", QJsonArray{"winexe", "qemu-utils"}}};
+        check(ids == (QStringList{"intel", "cpus", "windows"}) &&
+                  contrib::systemSwitches(win) == (QStringList{"intel", "windows"}) &&
+                  contrib::systemSwitches(tools).isEmpty() &&
+                  contrib::systemFiles().last() == contrib::userSystemsFile() && !contrib::presetDirs().isEmpty(),
+              "contributions: the switches come from sandbox_switches.json, and what a system needs from them");
     }
 
     // Workers: the session gets the delegate MCP server, with the workers' keys in a file only you can read.
@@ -1180,9 +1192,9 @@ static void checkSettings() {
         QStringList titles;
         for (int i = 0; tabs && i < tabs->count(); ++i)
             titles << tabs->tabText(i);
-        auto *intel = sb.findChild<QCheckBox *>("extraIntel");
-        auto *cpus = sb.findChild<QCheckBox *>("extraCpus");
-        auto *windows = sb.findChild<QCheckBox *>("extraWindows");
+        auto *intel = sb.findChild<QCheckBox *>("switch-intel");
+        auto *cpus = sb.findChild<QCheckBox *>("switch-cpus");
+        auto *windows = sb.findChild<QCheckBox *>("switch-windows");
         check(titles.contains("Sandbox") && sb.findChild<QComboBox *>("sandboxChoice") && intel && cpus && windows &&
                   !intel->isChecked() && !cpus->isChecked() && !windows->isChecked() &&
                   sb.findChild<QLabel *>("rosettaState"),

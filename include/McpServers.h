@@ -13,6 +13,7 @@
 #include <QString>
 #include <QStringList>
 #include "Commands.h"
+#include "Contributions.h"
 
 // ---------------------------------------------------------------------------
 // The user's MCP servers.
@@ -81,9 +82,8 @@ inline QString configPath() {
     return paths::dataDir() + QStringLiteral("/mcp_servers.json");
 }
 
-// Ready-made entries shipped with the project (presets/*.json), offered in the
-// Add dialog. They are starting points to edit, not servers the app has.
-inline QString presetsDir() { return QDir::cleanPath(commands::pythonDir() + QStringLiteral("/../presets")); }
+// Ready-made entries shipped with the project (presets/*.json, contrib::presetDirs()), offered
+// in the Add dialog. They are starting points to edit, not servers the app has.
 
 inline bool validName(const QString &name) {
     static const QRegularExpression re(QStringLiteral("^[A-Za-z0-9_-]{1,32}$"));
@@ -313,12 +313,14 @@ inline bool save(const QList<ServerConfig> &servers, QString *error) {
 
 inline QList<ServerConfig> presets() {
     QList<ServerConfig> list;
-    const QDir dir(presetsDir());
-    for (const QString &name : dir.entryList({QStringLiteral("*.json")}, QDir::Files, QDir::Name)) {
-        QFile f(dir.filePath(name));
-        QString err;
-        if (f.open(QIODevice::ReadOnly))
-            list << parseServers(f.readAll(), &err);
+    for (const QString &folder : contrib::presetDirs()) {
+        const QDir dir(folder);
+        for (const QString &name : dir.entryList({QStringLiteral("*.json")}, QDir::Files, QDir::Name)) {
+            QFile f(dir.filePath(name));
+            QString err;
+            if (f.open(QIODevice::ReadOnly))
+                list << parseServers(f.readAll(), &err);
+        }
     }
     return list;
 }
@@ -571,65 +573,16 @@ inline CodeRunnerPaths codeRunnerPaths(const QString &messagesPath) {
             dir + "/sandbox_system.json"};
 }
 
-// The user's own sandbox systems, added to the app's (python/sandbox_systems.json).
-inline QString userSandboxSystems() { return paths::dataDir() + QStringLiteral("/sandbox_systems.json"); }
-
-// The Linux systems a chat's runs can use: [{id, name, image, ...}], the app's then the user's
-// (one of the user's replaces the app's of the same id), as python/sandbox.py systems() reads them.
-inline QJsonArray sandboxSystems() {
-    QJsonArray out;
-    QStringList ids;
-    for (const QString &path : {pythonDir() + QStringLiteral("/sandbox_systems.json"), userSandboxSystems()}) {
-        QFile f(path);
-        if (!f.open(QIODevice::ReadOnly))
-            continue;
-        for (const QJsonValue &v : QJsonDocument::fromJson(f.readAll()).object().value("systems").toArray()) {
-            const QJsonObject o = v.toObject();
-            const QString id = o.value("id").toString().trimmed().toLower();
-            if (id.isEmpty() || id == QLatin1String("standard") || o.value("image").toString().isEmpty())
-                continue;
-            if (const qsizetype at = ids.indexOf(id); at >= 0)
-                out[at] = o;
-            else {
-                ids << id;
-                out.append(o);
-            }
-        }
-    }
-    return out;
-}
-
-// The emulation a system needs turned on (Settings → Sandbox), as python/sandbox.py
-// system_extras() works it out: "intel" if it is Intel only, "windows" if it needs Wine.
-inline QStringList systemExtras(const QJsonObject &system) {
-    QStringList need;
-    const QString arch = system.value("arch").toString().toLower();
-    if (arch == "x86_64" || arch == "amd64" || arch == "x64" || arch == "intel" || arch == "x86-64")
-        need << QStringLiteral("intel");
-    for (const QJsonValue &n : system.value("needs").toArray())
-        if (const QString name = n.toString().toLower();
-            (name.startsWith("wine") && !name.startsWith("winexe")) || name.startsWith("winehq")) {
-            need << QStringLiteral("windows");
-            break;
-        }
-    return need;
-}
-
-// The extras of `need` that are off in Settings.
-inline QStringList extrasOff(const QStringList &need) {
-    QStringList off;
-    for (const QString &e : need)
-        if (!settings::current().sandboxExtras.contains(e))
-            off << e;
-    return off;
-}
+// The user's own sandbox systems, and every system a chat's runs can use (Contributions.h).
+inline QString userSandboxSystems() { return contrib::userSystemsFile(); }
+inline QJsonArray sandboxSystems() { return contrib::systems(); }
 
 inline QJsonObject codeRunnerServer(const QString &messagesPath) {
     const CodeRunnerPaths p = codeRunnerPaths(messagesPath);
     QJsonArray args{pythonDir() + "/mcp_sandbox.py", "--workspace", p.workspace, "--approvals", p.approvals,
                     "--allow-file", p.allowFile, "--box", p.box, "--system-file", p.systemFile,
                     "--systems", userSandboxSystems(), "--sandbox", settings::current().sandbox,
-                    "--extras", settings::current().sandboxExtras.join(',')};
+                    "--extras", contrib::switchesOn().join(',')};
     if (!vmHelper().isEmpty())
         for (const QString &a : {QStringLiteral("--vm-helper"), vmHelper(), QStringLiteral("--vm-dir"), vmDir()})
             args.append(a);

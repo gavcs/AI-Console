@@ -1,6 +1,8 @@
 #include "SettingsDialog.h"
 
 #include <QButtonGroup>
+#include <QHash>
+#include <algorithm>
 #include <QCheckBox>
 #include <QProcess>
 #include <QComboBox>
@@ -25,6 +27,7 @@
 #include <QVBoxLayout>
 
 #include "Commands.h"
+#include "Contributions.h"
 #include "ProvidersPanel.h"
 #include "Style.h"
 
@@ -161,34 +164,39 @@ SettingsDialog::SettingsDialog(const AppSettings &current, QWidget *parent) : QD
     sandboxForm->addRow(QString(), hint(
         "Each is off until you turn it on. While one is off, the model is told so and its runs and installs "
         "are refused. Apple containers only."));
-    m_intel = new QCheckBox("Intel (x86_64) programs, through Rosetta");
-    m_intel->setObjectName("extraIntel");
-    sandboxForm->addRow(m_intel);
     auto *rosetta = hint("Rosetta for Linux: checking…");
     rosetta->setObjectName("rosettaState");
-    sandboxForm->addRow(QString(), hint(
-        "Runs an Intel build of a system (and Arch Linux, which is Intel only) through Apple's Rosetta for "
-        "Linux. Each system's Intel image is a separate download the first time it is used (a few hundred MB "
-        "each), and each chat gets a separate Intel box. Slower than this Mac's own programs."));
-    sandboxForm->addRow(QString(), rosetta);
-    m_cpus = new QCheckBox("Other CPUs' programs (ARM 32-bit, MIPS, RISC-V, PowerPC …), through emulators");
-    m_cpus->setObjectName("extraCpus");
-    sandboxForm->addRow(m_cpus);
-    sandboxForm->addRow(QString(), hint(
-        "Lets the model install an emulator (QEMU's user mode, box64, FEX) in a chat's box, which you approve "
-        "like any install: up to about 500 MB in that box. Much slower than this Mac's own programs."));
-    m_windows = new QCheckBox("Windows programs, through Wine");
-    m_windows->setObjectName("extraWindows");
-    sandboxForm->addRow(m_windows);
-    sandboxForm->addRow(QString(), hint(
-        "⚠ Lets the model install Wine in the windows system (Arch Linux, Intel, so it needs Intel programs "
-        "on): about 900 MB in each chat that uses it, besides Arch's Intel image. 64-bit console programs "
-        "only: not 32-bit, .NET or programs with windows. Wine is not a sandbox: the virtual machine is."));
-    m_intel->setChecked(current.sandboxExtras.contains("intel"));
-    m_cpus->setChecked(current.sandboxExtras.contains("cpus"));
-    m_windows->setChecked(current.sandboxExtras.contains("windows") && m_intel->isChecked());
-    connect(m_windows, &QCheckBox::toggled, this, [this](bool on) { if (on) m_intel->setChecked(true); });
-    connect(m_intel, &QCheckBox::toggled, this, [this](bool on) { if (!on) m_windows->setChecked(false); });
+    QHash<QString, QStringList> requires;
+    for (const QJsonValue &v : contrib::switches()) {
+        const QString id = v["id"].toString();
+        auto *box = new QCheckBox(v["title"].toString().isEmpty() ? v["name"].toString() : v["title"].toString());
+        box->setObjectName(QStringLiteral("switch-") + id);
+        box->setChecked(current.sandboxExtras.contains(id));
+        sandboxForm->addRow(box);
+        if (const QString about = v["about"].toString(); !about.isEmpty())
+            sandboxForm->addRow(QString(), hint((v["warn"].toBool() ? QStringLiteral("⚠ ") : QString()) + about));
+        if (v["arch"].toString() == QLatin1String("x86_64"))
+            sandboxForm->addRow(QString(), rosetta);       // what Intel programs need on this Mac
+        requires.insert(id, contrib::strings(v["requires"]));
+        m_switches.append({id, box});
+    }
+    // A switch needs those it requires: turning it on turns them on, turning one of them off turns it off.
+    const auto find = [this](const QString &id) -> QCheckBox * {
+        for (const auto &[i, b] : m_switches)
+            if (i == id)
+                return b;
+        return nullptr;
+    };
+    for (const auto &[id, box] : m_switches) {
+        const QStringList needs = requires.value(id);
+        for (const QString &r : needs)
+            if (QCheckBox *other = find(r)) {
+                connect(box, &QCheckBox::toggled, this, [other](bool on) { if (on) other->setChecked(true); });
+                connect(other, &QCheckBox::toggled, this, [box](bool on) { if (!on) box->setChecked(false); });
+            }
+        if (std::any_of(needs.cbegin(), needs.cend(), [&](const QString &r) { return !find(r) || !find(r)->isChecked(); }))
+            box->setChecked(false);
+    }
     sandboxForm->addRow(QString(), hint("Chats started from now on, and chats started again, get the new choice."));
     // Whether this Mac has Rosetta for Linux (the helper asks Virtualization), without holding the dialog up.
     if (const QString helper = commands::vmHelper(); helper.isEmpty()) {
@@ -231,9 +239,8 @@ SettingsDialog::SettingsDialog(const AppSettings &current, QWidget *parent) : QD
         m_appearance->setCurrentIndex(qMax(0, m_appearance->findData(d.appearance)));
         m_recentHours->setValue(d.recentHours);
         m_sandbox->setCurrentIndex(qMax(0, m_sandbox->findData(d.sandbox)));
-        m_intel->setChecked(d.sandboxExtras.contains("intel"));
-        m_cpus->setChecked(d.sandboxExtras.contains("cpus"));
-        m_windows->setChecked(d.sandboxExtras.contains("windows"));
+        for (const auto &[id, box] : m_switches)
+            box->setChecked(d.sandboxExtras.contains(id));
         preview();
     });
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
@@ -289,9 +296,9 @@ void SettingsDialog::accept() {
     m_result.recentHours = m_recentHours->value();
     m_result.sandbox     = m_sandbox->currentData().toString();
     m_result.sandboxExtras.clear();
-    for (auto [box, id] : {std::pair{m_intel, "intel"}, std::pair{m_cpus, "cpus"}, std::pair{m_windows, "windows"}})
+    for (const auto &[id, box] : m_switches)
         if (box->isChecked())
-            m_result.sandboxExtras << QString::fromLatin1(id);
+            m_result.sandboxExtras << id;
     QDialog::accept();
 }
 

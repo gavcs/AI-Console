@@ -562,7 +562,9 @@ until you turn them on, because each downloads a lot and runs code another way:
 | Other CPUs' programs | installing an emulator in a box (`qemu-user` and other `qemu-*` emulators, `box64`, `box86`, `fex-emu`) | up to about 500 MB in that box |
 | Windows programs | installing Wine (`wine*`, `winehq*`) and the `windows` system; needs Intel on | about 900 MB per chat, besides Arch's Intel image |
 
-While one is off, `list_systems` tells the model so, and a run or install that
+The switches are described in `python/sandbox_switches.json` (what each allows,
+the CPU or packages that need it, which it requires), which both the app and
+the code runner read. While one is off, `list_systems` tells the model so, and a run or install that
 needs it is refused, saying where you turn it on. The switches gate runs and
 installs: a run you allow the network could still download an emulator
 itself. The tab also says whether Rosetta for Linux is installed. Chats get
@@ -983,10 +985,12 @@ contribution, and new kinds can be added without breaking published plugins.
 | `python/service_watch.sh` | What a server's **Start** button runs when the server needs a background service: checks whether it is listening, starts it if not, prints what it reports about itself, copies new lines from its log, and keeps watching. Runs directly for a local service, or on the remote host through ssh. When the app closes it is told to stop the service it started. |
 | `python/mcp_files.py` | The read-only files MCP server behind the `files` preset. |
 | `vm/` (Swift) | `aiconsole-vm`: one program in a lightweight Linux VM of its own (Apple's Containerization), for the code runner; it also fetches the kernel. |
-| `python/sandbox.py`, `python/mcp_sandbox.py` | The code runner: one run in an Apple container, Docker or Seatbelt (the profile, limits, clean-up), and the MCP server that asks you (through files in the chat's `approvals/` folder) before each run. |
+| `python/sandbox.py`, `python/mcp_sandbox.py` | The code runner: one run in an Apple container, Docker or Seatbelt (the profile, limits, clean-up), and the MCP server that asks you (through files in the chat's `approvals/` folder) before each run. Each sandbox is a `Backend` in `sandbox.py`, and what a run may ask for goes by what its backend can do. |
+| `python/sandbox_systems.json`, `python/sandbox_switches.json` | The code runner's Linux systems and its opt-in switches (Settings → Sandbox), read by both the app and `sandbox.py`. |
 | `python/ghidra_bridge.py` | Helper used by the Ghidra preset: starts the GhidraMCP bridge pointed at one specific Ghidra. |
 | `presets/*.json` | Ready-made server entries offered in the Add dialog. |
 | `include/Settings.h` | The settings and the provider presets. |
+| `include/Contributions.h` | The one place the app takes MCP server presets, sandbox systems and sandbox switches from (and, later, plugins' contributions: [docs/plugins.md](docs/plugins.md)). |
 | `include/Commands.h` | How things are run: the environment child processes get, and every command line. |
 | `include/LaunchConfig.h` | What a session is started with, the Claude models offered by name, and the effort levels each backend has. |
 | `include/ProcessUtil.h` | How a child process is stopped together with everything it started. |

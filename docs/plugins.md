@@ -401,7 +401,7 @@ Not pluggable, so every plugin can rely on them:
 
 | Phase | Work |
 |---|---|
-| 0 | Inside the app: one backend interface in `sandbox.py`; one place where the chat page and settings take contributions |
+| 0 | **Done.** Inside the app: each sandbox is a `Backend` in `python/sandbox.py` (`BACKENDS`, `AUTO_ORDER`), and what a run may ask for goes by what its backend can do; `include/Contributions.h` is the one place the app takes presets, systems and switches from; the switches are data (`python/sandbox_switches.json`) |
 | 1 | Manifest, `plugins.json`, the loader, Settings → Plugins, installing, pinning, updates; the kinds that are nearly free (`tool-server`, `system`, `switch`). Ghidra and HexStrike move from the built-in presets into the first-party Reverse engineering plugin. |
 | 2 | The program and the protocol (handshake, events, requests), outside apps, and the RE plugin's kinds (`chat-preset`, `command`, `file-action`, `panel`, `card`, `settings`); the RE workbench is built with them. The Python library and test harness. |
 | 3 | `sandbox-backend`, its probes, then the Windows VM and macOS VM plugins |

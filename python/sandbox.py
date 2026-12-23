@@ -54,6 +54,7 @@ import sys
 import contextlib
 import fcntl
 import hashlib
+import fnmatch
 import json
 import re
 import shlex
@@ -124,9 +125,8 @@ def power_names(powers) -> tuple[list[str], list[str]]:
 
 def privileges_refused(use: str, root: bool, powers) -> str:
     """Why a run with these privileges can't run in sandbox `use` ("" if it can)."""
-    if (root or powers) and use not in ("apple", "docker"):
-        return ("root and special powers need an Apple container or Docker: this run would use macOS "
-                "Seatbelt, which runs on your Mac itself")
+    if (root or powers) and not backend(use).linux:
+        return f"root and special powers need {linux_names()}: this run would use {backend(use).away()}"
     return ""
 
 
@@ -136,16 +136,15 @@ def run_as(use: str, root: bool, powers) -> tuple[bool, list[str]]:
     caps = [POWERS[p][0] for p in powers or ()]
     if root:
         return True, ROOT_CAPS + [c for c in caps if c not in ROOT_CAPS]
-    if caps and use == "docker":
+    if caps and backend(use).powers_need_root:
         return True, caps
     return False, caps
 
 
 def system_refused(use: str, system: "System | None") -> str:
     """Why a run in `system` can't run in sandbox `use` ("" if it can)."""
-    if system is not None and use not in ("apple", "docker"):
-        return (f"{system.name} needs an Apple container or Docker: this run would use macOS Seatbelt, "
-                "which runs on your Mac itself")
+    if system is not None and not backend(use).linux:
+        return f"{system.name} needs {linux_names()}: this run would use {backend(use).away()}"
     return ""
 
 
@@ -178,10 +177,8 @@ def permissions(use: str, sandbox_name: str, *, network: bool, folder: str, root
         lines.append({"label": "Powers", "value": POWERS[q][1], "warn": True})
     if not root and not extra:
         lines.append({"label": "Powers", "value": "none", "warn": False})
-    if as_root and use == "docker":
-        lines.append({"label": "Note", "warn": True,
-                      "value": "root in Docker is a weaker wall: every container shares Docker's one Linux VM, "
-                               "and Docker Desktop shares your /Users folder with that VM"})
+    if as_root and backend(use).root_warning:
+        lines.append({"label": "Note", "warn": True, "value": backend(use).root_warning})
     lines.append({"label": "Your files", "warn": bool(folder),
                   "value": f"may read and change {folder}" if folder else "none: only this chat's workspace"})
     lines.append({"label": "Limits", "warn": False,
@@ -327,10 +324,8 @@ def install_permissions(use: str, sandbox_name: str, manager: str, packages, *,
     lines.append({"label": "Network", "warn": True,
                   "value": "the internet and your local network, for the install only"})
     lines.append({"label": "Runs as", "value": "root, for the install only", "warn": True})
-    if use == "docker":
-        lines.append({"label": "Note", "warn": True,
-                      "value": "root in Docker is a weaker wall: every container shares Docker's one Linux VM, "
-                               "and Docker Desktop shares your /Users folder with that VM"})
+    if backend(use).root_warning:
+        lines.append({"label": "Note", "warn": True, "value": backend(use).root_warning})
     lines.append({"label": "Keeps it", "warn": False,
                   "value": "in this chat's box, until you reset it (Chat tab). Later runs can use it, each "
                            "still with only what you allow it"})
@@ -356,9 +351,9 @@ def install(manager: str, packages, workspace: str, box: str, *, backend: str = 
     if refused := install_refused(manager, packages, system) or arch_refused(use, arch):
         res.error = refused
         return res
-    if use not in ("apple", "docker"):
-        res.error = ("installing tools needs an Apple container or Docker: this would use macOS Seatbelt, "
-                     "which runs on your Mac itself" if use == "seatbelt" else why or "no sandbox for it")
+    if not use or not BACKENDS[use].linux:
+        res.error = (f"installing tools needs {linux_names()}: this would use {BACKENDS[use].away()}"
+                     if use else why or "no sandbox for it")
         return res
     if not box:
         res.error = "this chat has no box to install into"
@@ -366,13 +361,13 @@ def install(manager: str, packages, workspace: str, box: str, *, backend: str = 
     ws = Path(workspace).expanduser()
     ws.mkdir(parents=True, exist_ok=True)
     ws = Path(_real(str(ws)))
-    run_in = _run_docker if use == "docker" else _run_apple
     argv = ["sh", "-c", install_command(manager, packages, system)]
     image, program = image_for(lang, system)
     with _box_lock(box, image, arch):
-        res = run_in(res, image, program, ws / ".install", ws, [], stdin="", network=True, memory_mb=memory_mb,
-                     timeout=max(1.0, min(float(timeout), INSTALL_TIMEOUT)), as_root=True, caps=ROOT_CAPS,
-                     box=box, keep=True, argv=argv, env=system_env(system), **({"arch": arch} if use == "apple" else {}))
+        res = BACKENDS[use].execute(res, image, program, ws / ".install", ws, [], stdin="", network=True,
+                                    memory_mb=memory_mb, timeout=max(1.0, min(float(timeout), INSTALL_TIMEOUT)),
+                                    as_root=True, caps=ROOT_CAPS, box=box, keep=True, argv=argv,
+                                    env=system_env(system), arch=arch)
     return res
 
 
@@ -460,9 +455,9 @@ def start_job(job_id: str, command: str, workspace: str, jobs_dir: str, *, box: 
     shell = shell_language(system)
     arch = INTEL if system is not None and system.arch == INTEL else arch
     use, why = choose(backend, shell)
-    if use not in ("apple", "docker"):
-        return None, ("long jobs need an Apple container or Docker: this chat's runs use macOS Seatbelt"
-                      if use == "seatbelt" else why or "no sandbox for it")
+    if not use or not BACKENDS[use].linux:
+        return None, (f"long jobs need {linux_names()}: this chat's runs use {BACKENDS[use].title}"
+                      if use else why or "no sandbox for it")
     powers, unknown = power_names(powers)
     if unknown:
         return None, f"unknown powers {', '.join(unknown)}"
@@ -479,49 +474,13 @@ def start_job(job_id: str, command: str, workspace: str, jobs_dir: str, *, box: 
     script = ws / f".job-{job_id}.sh"
     script.write_text(shell_script(command, save=False, system=system), encoding="utf-8")
     out = jobs / f"{job_id}.out"
-    cleanup = [script]
-    name = ""
-    if use == "apple":
-        k = vm_kernel()
-        cmd = [VM_HELPER, "run", "--root", str(Path(VM_DIR) / "store"), "--kernel", str(Path(VM_DIR) / k["file"]),
-               "--init", k["init_image"], "--image", image_ref(image),
-               "--workdir", GUEST_WS, "--workspace", str(ws),
-               "--uid", "0" if as_root else str(os.getuid()), "--gid", "0" if as_root else str(os.getgid()),
-               *[a for c in caps for a in ("--cap", c)], "--memory", str(memory_mb), "--cpus", "2",
-               *(["--platform", "linux/amd64"] if arch == INTEL else []),
-               "--timeout", f"{timeout:g}", "--status", str(jobs / f"{job_id}.vm.json"),
-               "--env", f"HOME={GUEST_WS}", "--env", "TMPDIR=/tmp", "--env", "LANG=C.UTF-8",
-               "--env", "PYTHONUNBUFFERED=1", "--env", "TERM=dumb",
-               *[a for e in system_env(system) for a in ("--env", e)]]
-        if network:
-            cmd += ["--network"]
-        layer = box_layer(box, image, arch) if box else None
-        if layer and layer.exists():
-            copy = jobs / f"{job_id}.ext4"
-            if subprocess.run(["/bin/cp", "-c", str(layer), str(copy)], capture_output=True).returncode == 0:
-                cmd += ["--layer", str(copy)]
-                cleanup.append(copy)
-        cmd += ["--", program, _in_guest(script, ws)]
-        cleanup.append(jobs / f"{job_id}.vm.json")
-    else:
-        name = "aiconsole-job-" + uuid.uuid4().hex[:12]
-        tag = docker_box_tag(box, image) if box else ""
-        start_from = tag if tag and _docker_has(tag) else image
-        if not _docker_has(image) and start_from == image:
-            pulled = _docker("pull", image, timeout=900)
-            if pulled.returncode != 0:
-                return None, f"Docker could not get the image {image}"
-        cmd = [docker_cli() or "docker", "run", "--name", name, "--rm",
-               "--network", "bridge" if network else "none",
-               "--read-only", "--tmpfs", "/tmp:rw,size=256m",
-               "--user", "0:0" if as_root else f"{os.getuid()}:{os.getgid()}",
-               "--cap-drop", "ALL", *[a for c in caps for a in ("--cap-add", c)],
-               "--security-opt", "no-new-privileges", "--pids-limit", str(MAX_PROCESSES),
-               "--memory", f"{memory_mb}m", "--memory-swap", f"{memory_mb}m", "--cpus", "2",
-               "-v", f"{ws}:{GUEST_WS}", "-w", GUEST_WS,
-               "-e", f"HOME={GUEST_WS}", "-e", "TMPDIR=/tmp", "-e", "LANG=C.UTF-8", "-e", "TERM=dumb",
-               *[a for e in system_env(system) for a in ("-e", e)],
-               start_from, "timeout", "-s", "KILL", str(int(timeout)), program, _in_guest(script, ws)]
+    cmd, more, name, why = BACKENDS[use].job_command(
+        job_id, image, program, script, ws, jobs, as_root=as_root, caps=caps, memory_mb=memory_mb, timeout=timeout,
+        network=network, env=system_env(system), box=box, arch=arch)
+    if why:
+        script.unlink(missing_ok=True)
+        return None, why
+    cleanup = [script, *more]
     try:
         with open(out, "wb") as sink:
             proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=sink, stderr=subprocess.STDOUT,
@@ -764,16 +723,11 @@ def arch_refused(use: str, arch: str) -> str:
     """Why an Intel run can't run in sandbox `use` ("" if it can)."""
     if arch != INTEL:
         return ""
-    if use != "apple":
-        return ("Intel (x86_64) programs need an Apple container, with Rosetta" +
-                (": this run would use Docker" if use == "docker" else ": this run would use macOS Seatbelt"))
-    state = rosetta_state()
-    if state == "not installed":
-        return ("Rosetta is not installed on this Mac, so Intel programs can't run: the user can install it "
-                "in Terminal with: softwareupdate --install-rosetta")
-    if state != "installed":
-        return "this Mac can't run Intel programs in its containers (no Rosetta)"
-    return ""
+    b = backend(use)
+    if not b.intel:
+        names = " or ".join(x.name for x in BACKENDS.values() if x.intel) or "a sandbox that can"
+        return f"Intel (x86_64) programs need {names}, with Rosetta: this run would use {b.title}"
+    return b.intel_refused()
 
 
 def arch_line(arch: str) -> dict:
@@ -782,65 +736,89 @@ def arch_line(arch: str) -> dict:
             else "this Mac's own (arm64)"}
 
 
-# ---- extras: emulation the user turns on (Settings › Sandbox) ----------------------------
+# ---- switches: emulation the user turns on (Settings › Sandbox) --------------------------
 #
-# Each is off until the user turns it on, as each downloads a lot and runs code a different way:
-# intel (Intel programs through Rosetta: the systems' Intel images, Intel-only systems), cpus
-# (emulators for other CPUs installed in a box: QEMU's user mode, box64, FEX) and windows
-# (Wine, which needs intel). mcp_sandbox.py sets EXTRAS_ON from the app's --extras, and refuses
-# runs and installs that need one that is off. An install is what it gates: it does not stop a
-# run that has the network from fetching an emulator itself.
+# Each is off until the user turns it on, as each downloads a lot and runs code a different way.
+# They are described in sandbox_switches.json (which the app reads too): what each allows, the
+# CPU whose runs and systems need it (intel), the packages whose install needs it (cpus: QEMU's
+# user mode, box64, FEX; windows: Wine), and the switches it needs on. mcp_sandbox.py sets
+# EXTRAS_ON from the app's --extras, and refuses runs and installs that need one that is off.
+# An install is what it gates: it does not stop a run that has the network from fetching an
+# emulator itself. More files can be added to SWITCH_FILES (a plugin's, docs/plugins.md).
 
-EXTRAS = {"intel": "Intel (x86_64) programs", "cpus": "other CPUs' programs (emulators)",
-          "windows": "Windows programs (Wine)"}
+SWITCH_FILES = [os.path.join(os.path.dirname(os.path.abspath(__file__)), "sandbox_switches.json")]
 EXTRAS_ON: set[str] = set()
 EXTRAS_WHERE = "Settings › Sandbox"
-_EMULATORS = re.compile(r"^(qemu|box64|box86|fex)", re.I)
-_NOT_EMULATORS = {"qemu-utils", "qemu-img", "qemu-tools", "qemu-guest-agent"}   # disk-image tools
-_WINE = re.compile(r"^(wine(?!xe)|winehq)", re.I)                                # (winexe is Samba's)
+_SWITCH_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+
+
+def switches() -> dict[str, dict]:
+    """Every switch there is, by id, from SWITCH_FILES (a later file's replaces an earlier one's)."""
+    out: dict[str, dict] = {}
+    for path in SWITCH_FILES:
+        with contextlib.suppress(OSError, ValueError, AttributeError):
+            for sw in json.loads(Path(path).read_text(encoding="utf-8")).get("switches", []):
+                if isinstance(sw, dict) and _SWITCH_ID.match(str(sw.get("id", ""))) and sw.get("name"):
+                    out[sw["id"]] = sw
+    return out
 
 
 def parse_extras(text: str) -> set[str]:
-    """The extras in "intel,cpus" (unknown names left out; windows only with intel)."""
-    on = {e.strip().lower() for e in (text or "").split(",")} & set(EXTRAS)
-    return on - {"windows"} if "intel" not in on else on
+    """The switches on in "intel,cpus": known ones only, and each only with those it requires."""
+    known = switches()
+    on = {e.strip().lower() for e in (text or "").split(",")} & set(known)
+    while bad := {e for e in on if not set(known[e].get("requires", [])) <= on}:
+        on -= bad
+    return on
 
 
 def _package_name(p: str) -> str:
     return re.split(r"[=<>~!@\[]", str(p), maxsplit=1)[0].lower()
 
 
+def _matches(sw: dict, name: str) -> bool:
+    return (any(fnmatch.fnmatchcase(name, pat) for pat in sw.get("packages", []))
+            and not any(fnmatch.fnmatchcase(name, pat) for pat in sw.get("except", [])))
+
+
 def system_extras(system: "System | None") -> list[str]:
-    """The extras a system needs: intel if it is Intel only, windows if it needs Wine."""
+    """The switches a system needs: one for its CPU (intel, if it is Intel only), and one for
+    any package it needs (windows, if it needs Wine)."""
     if system is None:
         return []
-    need = ["intel"] if system.arch == INTEL else []
-    return need + (["windows"] if any(_WINE.match(n) for n in system.needs) else [])
+    return [i for i, sw in switches().items()
+            if (sw.get("arch") and sw["arch"] == system.arch)
+            or any(_matches(sw, _package_name(n)) for n in system.needs)]
 
 
 def package_extras(manager: str, packages) -> list[str]:
-    """The extras installing these packages needs: cpus for an emulator, windows for Wine
-    (a system's own package manager only: pip and npm have neither)."""
+    """The switches installing these packages needs (a system's own package manager only: pip
+    and npm have no emulators or Wine)."""
     if manager in ("pip", "npm"):
         return []
     names = [_package_name(p) for p in packages]
-    need = ["cpus"] if any(_EMULATORS.match(n) and n not in _NOT_EMULATORS for n in names) else []
-    return need + (["windows"] if any(_WINE.match(n) for n in names) else [])
+    return [i for i, sw in switches().items() if any(_matches(sw, n) for n in names)]
 
 
 def extras_refused(need) -> str:
-    """Why something needing these extras can't go ("" if they are all on)."""
+    """Why something needing these switches can't go ("" if they are all on)."""
     off = [e for e in dict.fromkeys(need) if e not in EXTRAS_ON]
     if not off:
         return ""
-    what = " and ".join(EXTRAS[e] for e in off)
+    names = switches()
+    what = " and ".join(names[e]["name"] if e in names else e for e in off)
     return (f"{what} are turned off in this app: the user can turn them on in {EXTRAS_WHERE} "
             "(then start the chat again). Tell the user if the task needs them")
 
 
+def arch_extras(arch: str) -> list[str]:
+    """The switches runs for this CPU need (intel for x86_64; none for this Mac's own)."""
+    return [i for i, sw in switches().items() if sw.get("arch") and sw["arch"] == arch]
+
+
 def run_extras_refused(system: "System | None", arch: str) -> str:
     """Why a run in this system, for this CPU, can't go ("" if the extras it needs are on)."""
-    return extras_refused(system_extras(system) + (["intel"] if arch == INTEL else []))
+    return extras_refused(system_extras(system) + arch_extras(arch))
 
 
 def image_for(lang: str, system: System | None = None) -> tuple[str, str]:
@@ -940,55 +918,242 @@ def docker_state() -> str:
     return state
 
 
+# ---- the sandboxes, behind one interface -------------------------------------------------
+#
+# Each place a run can go is a Backend: macOS Seatbelt (on this Mac itself), Docker (a container
+# in Docker's Linux VM) and Apple containers (a small Linux VM for each run, through the
+# aiconsole-vm helper). choose() picks one; run(), install() and start_job() hand the work to it,
+# and what a run may ask for (systems, root and powers, Intel) goes by what the backend can do,
+# not by its name. A sandbox from a plugin (docs/plugins.md, "sandbox-backend") will be one more.
+
+class Backend:
+    id = ""
+    title = ""                  # on cards and in messages: "Docker"
+    name = ""                   # in "needs ...": "Docker", "an Apple container"
+    isolation = "process"       # "vm", "container" or "process"
+    linux = False               # runs Linux images: systems, the box, installs, jobs, root and powers
+    intel = False               # can run Intel (x86_64) programs
+    powers_need_root = False    # gives powers only to root (so asking for one means root)
+    where = ""                  # said after its title when it can't do something: ", which runs ..."
+    root_warning = ""           # shown on a card that runs as root in it (and such a run always asks)
+
+    def state(self) -> str:
+        return "ready"
+
+    def ready(self, state: str) -> bool:
+        return state == "ready"
+
+    def unready(self, state: str) -> str:
+        """Why it can't run, when it is the one the user chose."""
+        return f"{self.title} can't run here ({state})"
+
+    def skipped(self, state: str) -> str:
+        """What Automatic says when it passes this one by ("" to say nothing)."""
+        return ""
+
+    def has_language(self, lang: str) -> bool:
+        return lang in DOCKER_IMAGES
+
+    def language_refused(self, language: str) -> str:
+        return f"{self.title} can't run {language!r} here: it has {', '.join(DOCKER_IMAGES)}"
+
+    def label(self, lang: str, system: "System | None", arch: str) -> str:
+        return f"{self.title} · {image_for(lang, system)[0]}"
+
+    def away(self) -> str:
+        return self.title + self.where
+
+    def intel_refused(self) -> str:
+        """Why an Intel run can't go now, in one that can run them ("" if it can)."""
+        return ""
+
+    # A Linux backend's runs (run(), install(), start_job()):
+    def in_box(self, box: str, image: str, arch: str) -> bool:
+        return False
+
+    def run_lock(self, box: str, image: str, arch: str):
+        return contextlib.nullcontext()
+
+    def execute(self, res: RunResult, image: str, program: str, script: Path, ws: Path, writable: list[str],
+                *, arch: str, **how) -> RunResult:
+        raise NotImplementedError
+
+    def job_command(self, job_id: str, image: str, program: str, script: Path, ws: Path, jobs: Path, *,
+                    as_root: bool, caps: list[str], memory_mb: int, timeout: float, network: bool, env,
+                    box: str, arch: str) -> tuple[list[str], list[Path], str, str]:
+        """(the command that runs the job, files to remove after it, a container name to stop it
+        by, why it can't start ("" if it can))."""
+        raise NotImplementedError
+
+
+class SeatbeltBackend(Backend):
+    id, title, name, where = "seatbelt", "macOS Seatbelt", "macOS Seatbelt", ", which runs on your Mac itself"
+
+    def has_language(self, lang: str) -> bool:
+        return True                             # run() says so if this Mac has no such interpreter
+
+    def label(self, lang: str, system: "System | None", arch: str) -> str:
+        return "macOS Seatbelt" if available() else "none"
+
+
+class DockerBackend(Backend):
+    id, title, name = "docker", "Docker", "Docker"
+    isolation, linux, powers_need_root = "container", True, True
+    root_warning = ("root in Docker is a weaker wall: every container shares Docker's one Linux VM, "
+                    "and Docker Desktop shares your /Users folder with that VM")
+
+    def state(self) -> str:
+        return docker_state()
+
+    def ready(self, state: str) -> bool:
+        return state == "running"
+
+    def unready(self, state: str) -> str:
+        return ("Docker is not running: start Docker Desktop, or set the code runner's sandbox to "
+                "Automatic in Settings" if state == "stopped" else "Docker is not installed")
+
+    def skipped(self, state: str) -> str:
+        return "Docker is not running" if state == "stopped" else ""
+
+    def in_box(self, box: str, image: str, arch: str) -> bool:
+        return _docker_has(docker_box_tag(box, image))
+
+    def execute(self, res, image, program, script, ws, writable, *, arch, **how):
+        return _run_docker(res, image, program, script, ws, writable, **how)
+
+    def job_command(self, job_id, image, program, script, ws, jobs, *, as_root, caps, memory_mb, timeout,
+                    network, env, box, arch):
+        name = "aiconsole-job-" + uuid.uuid4().hex[:12]
+        tag = docker_box_tag(box, image) if box else ""
+        start_from = tag if tag and _docker_has(tag) else image
+        if not _docker_has(image) and start_from == image:
+            pulled = _docker("pull", image, timeout=900)
+            if pulled.returncode != 0:
+                return [], [], "", f"Docker could not get the image {image}"
+        cmd = [docker_cli() or "docker", "run", "--name", name, "--rm",
+               "--network", "bridge" if network else "none",
+               "--read-only", "--tmpfs", "/tmp:rw,size=256m",
+               "--user", "0:0" if as_root else f"{os.getuid()}:{os.getgid()}",
+               "--cap-drop", "ALL", *[a for c in caps for a in ("--cap-add", c)],
+               "--security-opt", "no-new-privileges", "--pids-limit", str(MAX_PROCESSES),
+               "--memory", f"{memory_mb}m", "--memory-swap", f"{memory_mb}m", "--cpus", "2",
+               "-v", f"{ws}:{GUEST_WS}", "-w", GUEST_WS,
+               "-e", f"HOME={GUEST_WS}", "-e", "TMPDIR=/tmp", "-e", "LANG=C.UTF-8", "-e", "TERM=dumb",
+               *[a for e in env for a in ("-e", e)],
+               start_from, "timeout", "-s", "KILL", str(int(timeout)), program, _in_guest(script, ws)]
+        return cmd, [], name, ""
+
+
+class AppleBackend(Backend):
+    id, title, name = "apple", "Apple container", "an Apple container"
+    isolation, linux, intel = "vm", True, True
+
+    def state(self) -> str:
+        return apple_state()
+
+    def unready(self, state: str) -> str:
+        return {"not set up": "Apple containers are not set up yet: Set up, in the chat's Run code section",
+                "unsupported": "Apple containers need macOS 26 or later on Apple silicon",
+                "missing": "this copy of the app has no Apple container helper"}.get(state, super().unready(state))
+
+    def skipped(self, state: str) -> str:
+        return "Apple containers are not set up" if state == "not set up" else ""
+
+    def language_refused(self, language: str) -> str:
+        return f"Apple containers can't run {language!r} here: they have {', '.join(DOCKER_IMAGES)}"
+
+    def label(self, lang: str, system: "System | None", arch: str) -> str:
+        return super().label(lang, system, arch) + (" (Intel, through Rosetta)" if arch == INTEL else "")
+
+    def intel_refused(self) -> str:
+        state = rosetta_state()
+        if state == "not installed":
+            return ("Rosetta is not installed on this Mac, so Intel programs can't run: the user can install it "
+                    "in Terminal with: softwareupdate --install-rosetta")
+        if state != "installed":
+            return "this Mac can't run Intel programs in its containers (no Rosetta)"
+        return ""
+
+    def in_box(self, box: str, image: str, arch: str) -> bool:
+        return box_layer(box, image, arch).exists()
+
+    def run_lock(self, box: str, image: str, arch: str):
+        return _box_lock(box, image, arch)
+
+    def execute(self, res, image, program, script, ws, writable, *, arch, **how):
+        return _run_apple(res, image, program, script, ws, writable, arch=arch, **how)
+
+    def job_command(self, job_id, image, program, script, ws, jobs, *, as_root, caps, memory_mb, timeout,
+                    network, env, box, arch):
+        k = vm_kernel()
+        cmd = [VM_HELPER, "run", "--root", str(Path(VM_DIR) / "store"), "--kernel", str(Path(VM_DIR) / k["file"]),
+               "--init", k["init_image"], "--image", image_ref(image),
+               "--workdir", GUEST_WS, "--workspace", str(ws),
+               "--uid", "0" if as_root else str(os.getuid()), "--gid", "0" if as_root else str(os.getgid()),
+               *[a for c in caps for a in ("--cap", c)], "--memory", str(memory_mb), "--cpus", "2",
+               *(["--platform", "linux/amd64"] if arch == INTEL else []),
+               "--timeout", f"{timeout:g}", "--status", str(jobs / f"{job_id}.vm.json"),
+               "--env", f"HOME={GUEST_WS}", "--env", "TMPDIR=/tmp", "--env", "LANG=C.UTF-8",
+               "--env", "PYTHONUNBUFFERED=1", "--env", "TERM=dumb",
+               *[a for e in env for a in ("--env", e)]]
+        if network:
+            cmd += ["--network"]
+        cleanup = []
+        layer = box_layer(box, image, arch) if box else None
+        if layer and layer.exists():
+            copy = jobs / f"{job_id}.ext4"
+            if subprocess.run(["/bin/cp", "-c", str(layer), str(copy)], capture_output=True).returncode == 0:
+                cmd += ["--layer", str(copy)]
+                cleanup.append(copy)
+        cmd += ["--", program, _in_guest(script, ws)]
+        cleanup.append(jobs / f"{job_id}.vm.json")
+        return cmd, cleanup, "", ""
+
+
+BACKENDS: dict[str, Backend] = {b.id: b for b in (AppleBackend(), DockerBackend(), SeatbeltBackend())}
+AUTO_ORDER = ["apple", "docker", "seatbelt"]     # Automatic tries them in this order
+
+
+def backend(use: str) -> Backend:
+    """The backend called `use` (Seatbelt for none: where a run that can't go would have gone)."""
+    return BACKENDS.get(use) or BACKENDS["seatbelt"]
+
+
+def linux_names() -> str:
+    """"an Apple container or Docker": the backends that run Linux images."""
+    return " or ".join(b.name for b in BACKENDS.values() if b.linux)
+
+
 def choose(backend: str, language: str) -> tuple[str, str]:
-    """Which sandbox runs `language`: ("apple" | "docker" | "seatbelt", why), or ("", why it can't run)."""
+    """Which sandbox runs `language`: (a BACKENDS id, why it isn't a stronger one), or ("", why it
+    can't run). `backend` is the user's choice: one of BACKENDS, or "auto" (AUTO_ORDER)."""
     lang = language_name(language)
-    if backend == "seatbelt":
-        return "seatbelt", ""
-    if backend == "apple":
-        state = apple_state()
-        if state != "ready":
-            return "", {"not set up": "Apple containers are not set up yet: Set up, in the chat's Run code section",
-                        "unsupported": "Apple containers need macOS 26 or later on Apple silicon",
-                        "missing": "this copy of the app has no Apple container helper"}[state]
-        if lang not in DOCKER_IMAGES:
-            return "", f"Apple containers can't run {language!r} here: they have {', '.join(DOCKER_IMAGES)}"
-        return "apple", ""
-    apple = apple_state() if backend == "auto" else ""
-    if apple == "ready" and lang in DOCKER_IMAGES:
-        return "apple", ""
-    state = docker_state()
-    if backend == "docker":
-        if state != "running":
-            return "", ("Docker is not running: start Docker Desktop, or set the code runner's sandbox to "
-                        "Automatic in Settings" if state == "stopped" else "Docker is not installed")
-        if lang not in DOCKER_IMAGES:
-            return "", f"Docker can't run {language!r} here: it has {', '.join(DOCKER_IMAGES)}"
-        return "docker", ""
-    if state == "running" and lang in DOCKER_IMAGES:
-        return "docker", "Apple containers are not set up" if apple == "not set up" else ""
-    if lang not in DOCKER_IMAGES and (apple == "ready" or state == "running"):
-        return "seatbelt", f"the containers have no image for {lang}"
-    why = []
-    if apple == "not set up":
-        why.append("Apple containers are not set up")
-    if state == "stopped":
-        why.append("Docker is not running")
-    return "seatbelt", "; ".join(why)
+    if backend in BACKENDS:
+        b = BACKENDS[backend]
+        state = b.state()
+        if not b.ready(state):
+            return "", b.unready(state)
+        if not b.has_language(lang):
+            return "", b.language_refused(language)
+        return b.id, ""
+    passed, no_image = [], False
+    for b in (BACKENDS[i] for i in AUTO_ORDER):
+        state = b.state()
+        if b.ready(state):
+            if b.has_language(lang):
+                why = f"the containers have no image for {lang}" if no_image else "; ".join(passed)
+                return b.id, why
+            no_image = True
+        elif why := b.skipped(state):
+            passed.append(why)
+    return "", "; ".join(passed) or "no sandbox for it"
 
 
 def kind(backend: str = "seatbelt", language: str = "python", system: "System | None" = None,
          arch: str = "arm64") -> str:
     """The sandbox a run would use, by name: "Docker · python:3.13-slim", "macOS Seatbelt"."""
     use, _ = choose(backend, language)
-    if use == "apple":
-        return f"Apple container · {image_for(language_name(language), system)[0]}" + \
-            (" (Intel, through Rosetta)" if arch == INTEL else "")
-    if use == "docker":
-        return f"Docker · {image_for(language_name(language), system)[0]}"
-    if use == "seatbelt":
-        return "macOS Seatbelt" if available() else "none"
-    return "none"
+    return BACKENDS[use].label(language_name(language), system, arch) if use else "none"
 
 
 def language_name(language: str) -> str:
@@ -1213,7 +1378,7 @@ def run(language: str, code: str, workspace: str, *, files: dict[str, str] | Non
     if use == "seatbelt" and not available():
         res.error = "no sandbox is available on this computer (it needs macOS's sandbox-exec)"
         return res
-    program = program_for(lang) if use == "seatbelt" else image_for(lang, system)[1]
+    program = image_for(lang, system)[1] if BACKENDS[use].linux else program_for(lang)
     if program is None:
         known = ", ".join(languages())
         res.error = f"can't run {language!r} here: the languages this Mac has are {known}"
@@ -1242,17 +1407,15 @@ def run(language: str, code: str, workspace: str, *, files: dict[str, str] | Non
             res.error = f"{folder} is too wide to hand to the sandbox: choose a folder inside it"
             return res
         writable.append(f)
-    if use in ("docker", "apple"):
-        run_in = _run_docker if use == "docker" else _run_apple
+    b = BACKENDS[use]
+    if b.linux:
         as_root, caps = run_as(use, root, powers)
         image, program = image_for(lang, system)
-        in_box = bool(box) and (box_layer(box, image, arch).exists() if use == "apple"
-                                else _docker_has(docker_box_tag(box, image)))
-        with _box_lock(box if in_box and use == "apple" else "", image, arch):
-            res = run_in(res, image, program, script, ws, writable, stdin=stdin, network=network,
-                         memory_mb=memory_mb, timeout=max(1.0, min(float(timeout or DEFAULT_TIMEOUT), MAX_TIMEOUT)),
-                         as_root=as_root, caps=caps, box=box if in_box else "", env=system_env(system),
-                         **({"arch": arch} if use == "apple" else {}))
+        in_box = bool(box) and b.in_box(box, image, arch)
+        with b.run_lock(box if in_box else "", image, arch):
+            res = b.execute(res, image, program, script, ws, writable, stdin=stdin, network=network,
+                            memory_mb=memory_mb, timeout=max(1.0, min(float(timeout or DEFAULT_TIMEOUT), MAX_TIMEOUT)),
+                            as_root=as_root, caps=caps, box=box if in_box else "", env=system_env(system), arch=arch)
         if system is not None and "failed to find target executable" in res.error:
             # (the helper says so before the program starts; Docker gives exit code 127)
             res.error = (f"{program} is not in {system.name} yet: ask for it with install_tools (manager "

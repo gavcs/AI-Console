@@ -937,7 +937,47 @@ def apple_checks():
     fresh()
 
 
+
+def backend_checks():
+    """The sandboxes behind one interface: a new backend (as a plugin's will be) is one more
+    entry in BACKENDS, chosen, named and run like the built-in ones."""
+    print("backends")
+    check(list(sandbox.BACKENDS) == ["apple", "docker", "seatbelt"]
+          and [sandbox.BACKENDS[b].isolation for b in sandbox.AUTO_ORDER] == ["vm", "container", "process"]
+          and sandbox.linux_names() == "an Apple container or Docker",
+          "the three sandboxes are backends, each saying how it isolates")
+    seen = []
+
+    class Remote(sandbox.Backend):
+        id, title, name, isolation, linux = "remote", "Remote box", "a remote box", "vm", True
+
+        def execute(self, res, image, program, script, ws, writable, *, arch, **how):
+            seen.append((image, program, script.name, how["network"], how["as_root"]))
+            res.exit_code, res.stdout = 0, "from afar\n"
+            return res
+
+    sandbox.BACKENDS["remote"] = Remote()
+    try:
+        ws = TMP / "remote_ws"
+        r = sandbox.run("python", "print(1)", str(ws), backend="remote")
+        kali = sandbox.find_system("kali")[0]
+        r2 = sandbox.run("bash", "id", str(ws), backend="remote", system=kali, root=True)
+        check(sandbox.choose("remote", "python") == ("remote", "") and r.exit_code == 0 and r.stdout == "from afar\n"
+              and r.sandbox == "Remote box · python:3.13-slim" and seen[0][:4] == ("python:3.13-slim", "python3",
+                                                                                     "main.py", False)
+              and r2.exit_code == 0 and seen[1][0] == kali.image and seen[1][4] is True,
+              "a new backend runs code, systems and root with nothing else changed")
+        check(sandbox.linux_names() == "an Apple container or Docker or a remote box"
+              and "Intel (x86_64) programs need an Apple container, with Rosetta: this run would use Remote box"
+              == sandbox.arch_refused("remote", "x86_64")
+              and sandbox.choose("remote", "zsh")[1].startswith("Remote box can't run 'zsh'"),
+              "...and what it can't do is said by its name")
+    finally:
+        del sandbox.BACKENDS["remote"]
+
+
 sandbox_checks()
+backend_checks()
 docker_checks()
 apple_checks()
 asyncio.run(server_checks())

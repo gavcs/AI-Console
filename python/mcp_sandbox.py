@@ -201,8 +201,9 @@ def always_asks(request: dict) -> str:
     """Why this run asks whatever the chat's mode is ("" if the mode decides)."""
     if request.get("folder"):
         return "it wants one of your folders"
-    if request.get("use") == "docker" and (request.get("root") or request.get("powers")):
-        return "it wants root in Docker"
+    b = sandbox.BACKENDS.get(request.get("use") or "")
+    if b and b.root_warning and (request.get("root") or request.get("powers")):
+        return f"it wants root in {b.title}"
     return ""
 
 
@@ -438,9 +439,9 @@ def start_job(command: str, purpose: str = "", timeout_minutes: int = 30, networ
         return f"NOT STARTED: {why}"
     shell = sandbox.shell_language(chosen)
     use, why = sandbox.choose(BACKEND, shell)
-    if use not in ("apple", "docker"):
-        return ("NOT STARTED: long jobs need an Apple container or Docker; this chat's runs use macOS Seatbelt"
-                if use == "seatbelt" else f"NOT STARTED: {why}")
+    if not use or not sandbox.BACKENDS[use].linux:
+        return (f"NOT STARTED: long jobs need {sandbox.linux_names()}; this chat's runs use "
+                f"{sandbox.BACKENDS[use].title}" if use else f"NOT STARTED: {why}")
     if isinstance(powers, str):
         powers = powers.replace(",", " ").split()
     names, unknown = sandbox.power_names(powers)
@@ -606,9 +607,9 @@ def install_tools(manager: str, packages: list[str], purpose: str = "", system: 
         return f"NOT INSTALLED: {refused}"
     lang = sandbox.install_language(manager, chosen)
     use, why = sandbox.choose(BACKEND, lang)
-    if use not in ("apple", "docker"):
-        return ("NOT INSTALLED: installing tools needs an Apple container or Docker; this chat's runs use "
-                "macOS Seatbelt" if use == "seatbelt" else f"NOT INSTALLED: {why}")
+    if not use or not sandbox.BACKENDS[use].linux:
+        return (f"NOT INSTALLED: installing tools needs {sandbox.linux_names()}; this chat's runs use "
+                f"{sandbox.BACKENDS[use].title}" if use else f"NOT INSTALLED: {why}")
     if refused := sandbox.arch_refused(use, cpu):
         return f"NOT INSTALLED: {refused}"
     name = sandbox.kind(BACKEND, lang, chosen, cpu)
@@ -656,7 +657,8 @@ def list_systems() -> str:
                      "it; leave `system` out.")
     lines.append(f"{sandbox.STANDARD}: the language's own image (Debian, with python, node, ruby or perl ready; "
                  "installs with apt, pip or npm). The default.")
-    off = lambda need: [sandbox.EXTRAS[e] for e in need if e not in sandbox.EXTRAS_ON]
+    names = {k: v["name"] for k, v in sandbox.switches().items()}
+    off = lambda need: [names[e] for e in need if e not in sandbox.EXTRAS_ON]
     for s in sandbox.systems().values():
         lines.append(f"{s.id}: {s.name} ({s.image}) · installs with {s.manager} · shell {s.shell}"
                      + (" · Intel (x86_64) only, through Rosetta" if s.arch == sandbox.INTEL else "")
@@ -674,7 +676,7 @@ def list_systems() -> str:
     lines.append("Other CPUs (ARM 32-bit, MIPS, RISC-V, PowerPC): install qemu-user and use qemu-<cpu>."
                  if "cpus" in sandbox.EXTRAS_ON else "Other CPUs' programs (emulators such as qemu-user): turned off "
                  "by the user.")
-    if any(off(sandbox.system_extras(s)) for s in sandbox.systems().values()) or len(sandbox.EXTRAS_ON) < 3:
+    if any(off(sandbox.system_extras(s)) for s in sandbox.systems().values()) or sandbox.EXTRAS_ON != set(names):
         lines.append(f"What is turned off works once the user turns it on in {sandbox.EXTRAS_WHERE} and starts "
                      "the chat again.")
     return "\n".join(lines)
@@ -735,7 +737,7 @@ def main(argv=None):
     ap.add_argument("--http", type=int, default=0, metavar="PORT",
                     help="serve MCP over HTTP on 127.0.0.1:PORT instead of stdio")
     ap.add_argument("--path", default="/mcp", help="with --http: the URL path to serve it at")
-    ap.add_argument("--sandbox", choices=["auto", "apple", "docker", "seatbelt"], default="auto",
+    ap.add_argument("--sandbox", choices=["auto", *sandbox.BACKENDS], default="auto",
                     help="auto: an Apple container if this Mac can, else Docker if it is running, else Seatbelt")
     ap.add_argument("--extras", default="", help="emulation the user turned on: intel, cpus, windows "
                     "(comma-separated; Settings › Sandbox)")

@@ -2482,7 +2482,7 @@ void ChatPage::drawRunCode() {
                 QStandardItem *item = model->item(i);
                 if (!item)
                     continue;
-                const bool off = !commands::extrasOff(commands::systemExtras(o)).isEmpty();
+                const bool off = !contrib::switchesOff(contrib::systemSwitches(o)).isEmpty();
                 item->setEnabled(!off);
                 item->setText(o.value("name").toString() + (off ? QStringLiteral(" (off in Settings → Sandbox)")
                                                                 : QString()));

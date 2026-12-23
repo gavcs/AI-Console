@@ -3,6 +3,7 @@
 #include <QDir>
 #include <QFile>
 #include <QJsonArray>
+#include <QRegularExpression>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QList>
@@ -70,8 +71,8 @@ struct AppSettings {
     QString     sandbox = QStringLiteral("auto");   // the code runner's: "auto" (an Apple container if this
                                                     // Mac can, else Docker if running, else Seatbelt),
                                                     // "apple", "docker" or "seatbelt"
-    QStringList sandboxExtras;      // emulation turned on (Settings → Sandbox): "intel", "cpus",
-                                    // "windows" (only with intel); none until the user turns one on
+    QStringList sandboxExtras;      // switches turned on (Settings → Sandbox; Contributions.h): "intel",
+                                    // "cpus", "windows" ...; none until the user turns one on
     bool        setupDone = false;   // the first-run setup window was finished (or skipped)
 };
 
@@ -233,11 +234,11 @@ inline AppSettings load() {
         s.recentHours = qBound(0, o["recentHours"].toInt(24), 24 * 30);
     if (const QString sb = o["sandbox"].toString(); sb == "apple" || sb == "docker" || sb == "seatbelt" || sb == "auto")
         s.sandbox = sb;
+    // (Which switches exist, and what each requires, is Contributions.h's: switchesOn().)
+    static const QRegularExpression switchId(QStringLiteral("^[a-z0-9][a-z0-9-]{0,31}$"));
     for (const QJsonValue &v : o["sandboxExtras"].toArray())
-        if (const QString e = v.toString(); (e == "intel" || e == "cpus" || e == "windows") && !s.sandboxExtras.contains(e))
+        if (const QString e = v.toString(); switchId.match(e).hasMatch() && !s.sandboxExtras.contains(e))
             s.sandboxExtras << e;
-    if (!s.sandboxExtras.contains("intel"))
-        s.sandboxExtras.removeAll("windows");     // Wine runs Intel programs
     if (o.contains("providers")) {
         s.providers.clear();
         for (const QJsonValue &v : o["providers"].toArray()) {

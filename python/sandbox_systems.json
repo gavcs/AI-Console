@@ -1,5 +1,5 @@
 {
-  "about": "The Linux systems a chat's sandbox runs can use (sandbox.py systems()). Only official images, for Apple silicon (linux/arm64), except one whose arch is x86_64 (Intel only: run through Rosetta). Add your own in sandbox_systems.json in the app's data folder, in the same form: id, name, image, manager (apt, apk, dnf, zypper or pacman), source (where its packages come from, shown before an install), shell (bash or sh), about, and arch (x86_64 for an Intel-only image).",
+  "about": "The Linux systems a chat's sandbox runs can use (sandbox.py systems()). Only official images, for Apple silicon (linux/arm64), except one whose arch is x86_64 (Intel only: run through Rosetta). Add your own in sandbox_systems.json in the app's data folder, in the same form: id, name, image, manager (apt, apk, dnf, zypper or pacman), source (where its packages come from, shown before an install), shell (bash or sh), about, arch (x86_64 for an Intel-only image), and optionally env (variables its runs get), needs (packages it must have before a run), after_install (run as root after each install: {uid} and {gid} are the user's) and after_run (ends each shell command and job).",
   "systems": [
     {"id": "kali", "name": "Kali Linux", "image": "kalilinux/kali-rolling:latest", "manager": "apt",
      "source": "Kali's package servers (http.kali.org)", "shell": "bash",
@@ -21,6 +21,14 @@
      "about": "openSUSE's rolling release (zypper, rpm)."},
     {"id": "arch", "name": "Arch Linux (Intel)", "image": "archlinux:latest", "manager": "pacman",
      "source": "Arch Linux's mirrors (geo.mirror.pkgbuild.com)", "shell": "bash", "arch": "x86_64",
-     "about": "Arch's official image is Intel (x86_64) only: it runs through Rosetta, slower than the others, in Apple containers only."}
+     "about": "Arch's official image is Intel (x86_64) only: it runs through Rosetta, slower than the others, in Apple containers only."},
+    {"id": "windows", "name": "Windows programs (Wine)", "image": "archlinux:latest", "manager": "pacman",
+     "source": "Arch Linux's mirrors (geo.mirror.pkgbuild.com)", "shell": "bash", "arch": "x86_64",
+     "needs": ["wine"],
+     "env": {"WINEPREFIX": "/opt/wine", "WINEDEBUG": "-all", "XDG_RUNTIME_DIR": "/opt/wine-run",
+             "WINEDLLOVERRIDES": "mscoree,mshtml="},
+     "after_install": "install -d -m 700 -o {uid} -g {gid} /opt/wine /opt/wine-run",
+     "after_run": "wineserver -w",
+     "about": "64-bit Windows console programs, through Wine in Arch Linux (Intel), through Rosetta: run them with `wine program.exe` in run_shell. Install wine first (about 670 MB, a minute). 32-bit Windows programs don't run (Rosetta in Linux has no 32-bit), and nothing can show a window yet. Wine's C: drive is kept in the box (/opt/wine/drive_c); the workspace is at /workspace (Z:\\workspace). Rosetta may print \"assertion failed [x86_avx_state_ptr...]\" on stderr: harmless, the program still runs."}
   ]
 }

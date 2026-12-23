@@ -75,7 +75,9 @@ Requires the same toolchain as the app (Qt 6 via Homebrew, `clang++`) plus a
   change, refused in Seatbelt); emulation (an Intel run asks the helper for
   the image's Intel variant with a box of its own, an Intel-only system always
   runs as Intel, refused without Rosetta, in Docker and in Seatbelt, the CPU
-  line on a card, an unknown CPU pointed to QEMU). The chat page's cards (the
+  line on a card, an unknown CPU pointed to QEMU); Windows programs (Wine's
+  system: its variables, what it needs before a run, its install and run hooks,
+  and that a system's variables, needs and hooks are checked). The chat page's cards (the
   permission lines, Always, Allow all, Ask again, an install's card, the box
   and Reset box, the System picker and its note to the model, folding) are checked in
   `session_driver.cpp`. Docker and Apple containers are checked through

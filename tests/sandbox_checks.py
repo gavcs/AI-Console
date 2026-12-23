@@ -324,8 +324,18 @@ async def server_checks():
         out = await call(s, "run_code", language="sh", code="echo k", system="kali")
         check(out.startswith("NOT RUN") and "Kali Linux needs an Apple container or Docker" in out and len(ap.seen) == n,
               "a system in Seatbelt is refused before asking")
-        out = await call(s, "run_code", language="sh", code="echo k", system="windows")
-        check(out.startswith("NOT RUN: no system 'windows'") and len(ap.seen) == n, "so is a system that isn't there")
+        out = await call(s, "run_code", language="sh", code="echo k", system="beos")
+        check(out.startswith("NOT RUN: no system 'beos'") and len(ap.seen) == n, "so is a system that isn't there")
+        mcp_sandbox.BOX = str(TMP / "needs_box")
+        Path(mcp_sandbox.BOX).mkdir(exist_ok=True)
+        win = sandbox.find_system("windows")[0]
+        before = mcp_sandbox.missing(win)
+        (Path(mcp_sandbox.BOX) / "installed.json").write_text(json.dumps(
+            [{"manager": "pacman", "packages": ["wine"], "system": "windows"}]))
+        check("needs wine installed" in before and 'install_tools(system="windows", manager="pacman", '
+              'packages=["wine"])' in before and mcp_sandbox.missing(win) == ""
+              and mcp_sandbox.missing(sandbox.find_system("kali")[0]) == "",
+              "a run in Windows asks for Wine first, saying how; once installed it goes")
         mcp_sandbox.SYSTEM_FILE = TMP / "system.json"
         mcp_sandbox.SYSTEM_FILE.write_text(json.dumps({"system": "kali"}))
         fixed = mcp_sandbox.pick_system("")
@@ -690,7 +700,7 @@ def apple_checks():
           and alpine.manager == "apk" and alpine.shell == "sh",
           "the app's systems are listed, found by id or by name")
     check(sandbox.find_system("") == (None, "") and sandbox.find_system("standard") == (None, "")
-          and "no system 'windows'" in sandbox.find_system("windows")[1],
+          and "no system 'beos'" in sandbox.find_system("beos")[1],
           "no system (or \"standard\") is the language's own image; an unknown one is refused")
     check(sandbox.image_ref("python:3.13-slim") == "docker.io/library/python:3.13-slim"
           and sandbox.image_ref("kalilinux/kali-rolling:latest") == "docker.io/kalilinux/kali-rolling:latest"
@@ -802,6 +812,33 @@ def apple_checks():
           and not any(x["label"] == "CPU" for x in sandbox.permissions(
               "apple", "x", network=False, folder="", root=False, powers=[], timeout=5)),
           "an Intel run's card says so (CPU), after its system; a native run has no line")
+    # Windows programs: Wine, a system with its own variables, a package it needs, and hooks.
+    win, _ = sandbox.find_system("windows")
+    check(win.arch == "x86_64" and win.needs == ("wine",) and ("WINEPREFIX", "/opt/wine") in win.env
+          and win.after_run == "wineserver -w",
+          "the Windows system is Wine in Intel Arch Linux, with its variables, what it needs and its hooks")
+    cmd = sandbox.install_command("pacman", ["wine"], win)
+    check(cmd.endswith(f"install -d -m 700 -o {os.getuid()} -g {os.getgid()} /opt/wine /opt/wine-run")
+          and "--assume-installed NTSYNC-MODULE=1" in cmd and "--disable-sandbox" in cmd,
+          "its install makes Wine's folders yours (in the box), and never pulls in a kernel")
+    script = sandbox.shell_script("wine x.exe", system=win)
+    check("wineserver -w >/dev/null 2>&1; pwd" in script and "|WINEPREFIX|" in script
+          and "wineserver" not in sandbox.shell_script("ls"),
+          "its shell commands end once Wine has saved its state, and its variables stay its own")
+    check("wineserver -w" in sandbox.shell_script("wine y.exe", save=False, system=win),
+          "...jobs too")
+    sandbox.run("bash", "true", str(ws), backend="apple", system=win)
+    args = runs()[-1]
+    check("WINEPREFIX=/opt/wine" in args and args[args.index("--platform") + 1] == "linux/amd64",
+          "a run in it gets its variables, as Intel")
+    bad_sys = TMP / "bad_systems.json"
+    bad_sys.write_text(json.dumps({"systems": [
+        {"id": "e1", "image": "x", "manager": "apt", "env": {"lower": "x"}},
+        {"id": "e2", "image": "x", "manager": "apt", "needs": ["--opt"]},
+        {"id": "e3", "image": "x", "manager": "apt", "after_run": "a\nb"},
+        {"id": "ok", "image": "x", "manager": "apt", "env": {"OK_1": "v"}, "needs": ["wine"]}]}))
+    got, bad = sandbox._load_systems(str(bad_sys), True)
+    check([x.id for x in got] == ["ok"] and len(bad) == 3, "a system's variables, needs and hooks are checked")
     sh_ws = TMP / "sh_shell"
     sh_ws.mkdir(exist_ok=True)
     for shell in ("/bin/sh", "/bin/bash"):

@@ -105,6 +105,9 @@ mcp = FastMCP("sandbox", log_level="WARNING", instructions=(
     "binary, an x86-only tool; slower, with a box of its own); for ARM 32-bit, MIPS, RISC-V or PowerPC "
     "programs, install qemu-user (apt) and run them with qemu-<cpu> (e.g. qemu-mipsel ./a.out, with -L and "
     "the cross libc, e.g. libc6-mipsel-cross, if they are not static). "
+    "Windows programs: the `windows` system (Wine, 64-bit console programs only): install wine there once "
+    "(install_tools system=windows manager=pacman packages=[\"wine\"]), then run_shell `wine program.exe` "
+    "with system=windows. "
     "For step-by-step work use run_shell: each command starts in the folder the last one ended in, with "
     "the variables it exported. For something long (a listener, a scan) use start_job, then job_output "
     "to see how it is going, and stop_job when done. The user has no way to run code in this sandbox themselves: when they ask "
@@ -169,6 +172,22 @@ def pick(system: str, arch: str) -> tuple[bool, "sandbox.System | None", str, st
         return fixed, chosen, sandbox.NATIVE, why
     arch, why = sandbox.pick_arch(arch, chosen)
     return fixed, chosen, arch, why
+
+
+def missing(chosen: "sandbox.System | None") -> str:
+    """Why a run in `chosen` can't go yet: what it needs and how to get it ("" if nothing)."""
+    if chosen is None or not chosen.needs:
+        return ""
+    try:
+        done = json.loads((Path(BOX) / "installed.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        done = []
+    have = {p for d in done if isinstance(d, dict) and d.get("system") == chosen.id for p in d.get("packages", [])}
+    lack = [n for n in chosen.needs if n not in have]
+    if not lack:
+        return ""
+    return (f"{chosen.name} needs {', '.join(lack)} installed in this chat's box first: ask with install_tools("
+            f"system=\"{chosen.id}\", manager=\"{chosen.manager}\", packages={json.dumps(lack)}), then run again")
 
 
 def always_asks(request: dict) -> str:
@@ -307,7 +326,8 @@ def run_shell(command: str, purpose: str = "", timeout_seconds: int = sandbox.DE
     """
     cwd = sandbox.shell_cwd(str(WORKSPACE))
     fixed, chosen, why = pick_system(system)
-    return _run(sandbox.shell_language(chosen) if not why else "bash", sandbox.shell_script(command), purpose,
+    return _run(sandbox.shell_language(chosen) if not why else "bash", sandbox.shell_script(command, system=chosen),
+                purpose,
                 timeout_seconds=timeout_seconds, network=network, folder=folder, root=root, powers=powers,
                 shown=command, kind="shell", cwd=cwd, system=system, arch=arch)
 
@@ -320,7 +340,7 @@ def _run(language: str, code: str, purpose: str = "", *, files: dict[str, str] |
     shell's command, not its wrapper)."""
     lang = sandbox.language_name(language)
     fixed, chosen, cpu, why = pick(system, arch)
-    if why:
+    if why := why or missing(chosen):
         return f"NOT RUN: {why}"
     use, why = sandbox.choose(BACKEND, lang)
     if not use:
@@ -407,7 +427,7 @@ def start_job(command: str, purpose: str = "", timeout_minutes: int = 30, networ
     root, powers, system, arch: as for run_code. Only in an Apple container or Docker.
     """
     fixed, chosen, cpu, why = pick(system, arch)
-    if why:
+    if why := why or missing(chosen):
         return f"NOT STARTED: {why}"
     shell = sandbox.shell_language(chosen)
     use, why = sandbox.choose(BACKEND, shell)

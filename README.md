@@ -532,6 +532,7 @@ and its shell commands, jobs and installs then use that system's image:
 | `fedora` | Fedora | `fedora:latest` | dnf |
 | `opensuse` | openSUSE Tumbleweed | `opensuse/tumbleweed` | zypper |
 | `arch` | Arch Linux (Intel) | `archlinux` | pacman (Intel only: through Rosetta, below) |
+| `windows` | Windows programs (Wine) | `archlinux` | pacman (Wine, below) |
 
 They are all official images for Apple silicon and share the one kernel, so
 each system costs only its own download, the first time it is used. A system
@@ -566,6 +567,26 @@ For other CPUs (ARM 32-bit, MIPS, RISC-V, PowerPC, s390x), the model installs
 `qemu-user` in the box and runs the program with `qemu-<cpu>`
 (`qemu-riscv64 ./prog`, with `-L` and the cross libc for one that isn't
 static). That is an ordinary program in the box, with nothing more allowed.
+
+**Windows programs: Wine.** The `windows` system is Wine 11 in Arch Linux
+(Intel), through Rosetta. The model installs `wine` there once (its card, as
+any install's: about 670 MB, a minute), then runs Windows programs with
+`wine program.exe` in its shell. Until Wine is installed, a run there is
+refused, saying how to install it. Wine's Windows folder (its C: drive and
+registry) is kept in the chat's box, so a program's settings and files stay
+between runs (about 200 MB more); the workspace is `Z:\workspace`. Runs take a
+few seconds each (the first, which sets up Windows, about 8).
+
+What it can't do yet: **32-bit** Windows programs don't run, because Rosetta in
+Linux runs only 64-bit Intel code; and programs can't show a window (no
+display yet). For those, the next step is a full Windows virtual machine.
+Rosetta may print `assertion failed [x86_avx_state_ptr…]` on stderr while
+Wine runs: it is harmless.
+
+A system may carry what such a setup needs (in `sandbox_systems.json`, also for
+your own): `env` (variables its runs get), `needs` (packages it must have
+before a run), `after_install` (run as root after each install in it; `{uid}`
+and `{gid}` are yours) and `after_run` (ends each shell command and job).
 
 What a run can do:
 

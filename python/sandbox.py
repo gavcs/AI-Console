@@ -220,7 +220,9 @@ INSTALLERS.update({
                                      " ".join(map(shlex.quote, pk)) + " && zypper --quiet clean --all"},
     "pacman": {"name": _PLAIN,
                # (pacman's own sandbox uses seccomp, which Rosetta lacks: the VM is the sandbox here)
-               "command": lambda pk: "pacman -Sy --noconfirm --needed --noprogressbar --disable-sandbox " +
+               # (and no kernel: a container never boots one; Wine's ntsync-autoload would pull it in)
+               "command": lambda pk: "pacman -Sy --noconfirm --needed --noprogressbar --disable-sandbox "
+                                     "--assume-installed NTSYNC-MODULE=1 " +
                                      " ".join(map(shlex.quote, pk)) +
                                      " && find /var/cache/pacman/pkg -type f -delete"},
 })
@@ -257,6 +259,8 @@ def install_refused(manager: str, packages, system: "System | None" = None) -> s
 
 def install_command(manager: str, packages, system: "System | None" = None) -> str:
     command = INSTALLERS[manager]["command"](list(packages))
+    if system is not None and system.after_install:
+        command += " && " + system.after_install.replace("{uid}", str(os.getuid())).replace("{gid}", str(os.getgid()))
     if system is not None and manager == "pip":
         # A system's own Python is "externally managed" (PEP 668): the box is only this chat's.
         command = command.replace("pip install ", "python3 -m pip install --break-system-packages ", 1)
@@ -368,7 +372,7 @@ def install(manager: str, packages, workspace: str, box: str, *, backend: str = 
     with _box_lock(box, image, arch):
         res = run_in(res, image, program, ws / ".install", ws, [], stdin="", network=True, memory_mb=memory_mb,
                      timeout=max(1.0, min(float(timeout), INSTALL_TIMEOUT)), as_root=True, caps=ROOT_CAPS,
-                     box=box, keep=True, argv=argv, **({"arch": arch} if use == "apple" else {}))
+                     box=box, keep=True, argv=argv, env=system_env(system), **({"arch": arch} if use == "apple" else {}))
     return res
 
 
@@ -381,15 +385,19 @@ SHELL_SKIP = ("PWD", "OLDPWD", "SHLVL", "_", "HOME", "PATH", "TMPDIR", "LANG", "
               "PYTHONUNBUFFERED", "PYTHONDONTWRITEBYTECODE", "HOSTNAME")
 
 
-def shell_script(command: str, save: bool = True) -> str:
+def shell_script(command: str, save: bool = True, system: "System | None" = None) -> str:
     """`command` as a shell program (bash or POSIX sh) that starts where the last one ended (its folder, the
     variables it exported) and leaves the same for the next (unless `save` is false: a job,
     which must not move the shell while other commands run). The workspace is its HOME, in
-    every sandbox, so this needs no path of its own."""
-    skip = "|".join(SHELL_SKIP) + "|AI_CONSOLE_[A-Z_]*"
-    keep = f"""__save() {{ __rc=$?; pwd > "$__st/cwd"; export -p | sed 's/^declare -x /export /' | grep -v -E '^export ({skip})(=|$)' > "$__st/env"; exit $__rc; }}
+    every sandbox, so this needs no path of its own. In `system`, its own variables are not
+    carried to other systems, and its after_run ends every command."""
+    own = [k for k, _ in system.env] if system is not None else []
+    after = f"{system.after_run} >/dev/null 2>&1; " if system is not None and system.after_run else ""
+    skip = "|".join(list(SHELL_SKIP) + own) + "|AI_CONSOLE_[A-Z_]*"
+    keep = f"""__save() {{ __rc=$?; {after}pwd > "$__st/cwd"; export -p | sed 's/^declare -x /export /' | grep -v -E '^export ({skip})(=|$)' > "$__st/env"; exit $__rc; }}
 trap __save EXIT
-""" if save else ""
+""" if save else (f"""trap '__rc=$?; {after}exit $__rc' EXIT
+""" if after else "")
     return f"""__st="$HOME/{SHELL_STATE}"; mkdir -p "$__st"
 if [ -f "$__st/cwd" ] && cd "$(cat "$__st/cwd")" 2>/dev/null; then :; else cd "$HOME"; fi
 [ -f "$__st/env" ] && . "$__st/env" 2>/dev/null
@@ -469,7 +477,7 @@ def start_job(job_id: str, command: str, workspace: str, jobs_dir: str, *, box: 
     timeout = max(1.0, min(float(timeout or JOB_TIMEOUT), MAX_JOB_TIMEOUT))
     as_root, caps = run_as(use, root, powers)
     script = ws / f".job-{job_id}.sh"
-    script.write_text(shell_script(command, save=False), encoding="utf-8")
+    script.write_text(shell_script(command, save=False, system=system), encoding="utf-8")
     out = jobs / f"{job_id}.out"
     cleanup = [script]
     name = ""
@@ -483,7 +491,8 @@ def start_job(job_id: str, command: str, workspace: str, jobs_dir: str, *, box: 
                *(["--platform", "linux/amd64"] if arch == INTEL else []),
                "--timeout", f"{timeout:g}", "--status", str(jobs / f"{job_id}.vm.json"),
                "--env", f"HOME={GUEST_WS}", "--env", "TMPDIR=/tmp", "--env", "LANG=C.UTF-8",
-               "--env", "PYTHONUNBUFFERED=1", "--env", "TERM=dumb"]
+               "--env", "PYTHONUNBUFFERED=1", "--env", "TERM=dumb",
+               *[a for e in system_env(system) for a in ("--env", e)]]
         if network:
             cmd += ["--network"]
         layer = box_layer(box, image, arch) if box else None
@@ -511,6 +520,7 @@ def start_job(job_id: str, command: str, workspace: str, jobs_dir: str, *, box: 
                "--memory", f"{memory_mb}m", "--memory-swap", f"{memory_mb}m", "--cpus", "2",
                "-v", f"{ws}:{GUEST_WS}", "-w", GUEST_WS,
                "-e", f"HOME={GUEST_WS}", "-e", "TMPDIR=/tmp", "-e", "LANG=C.UTF-8", "-e", "TERM=dumb",
+               *[a for e in system_env(system) for a in ("-e", e)],
                start_from, "timeout", "-s", "KILL", str(int(timeout)), program, _in_guest(script, ws)]
     try:
         with open(out, "wb") as sink:
@@ -634,6 +644,10 @@ class System:
     about: str = ""
     own: bool = False             # one of the user's (sandbox_systems.json in the data folder)
     arch: str = "arm64"           # x86_64: its image has only an Intel variant (run through Rosetta)
+    env: tuple = ()               # ((NAME, value), ...) every run in it gets
+    needs: tuple = ()             # packages it must have (installed with its manager) before a run
+    after_install: str = ""       # a command run as root after each install in it ({uid}, {gid}: yours)
+    after_run: str = ""           # a command each shell command and job in it ends with
 
 
 def _load_systems(path: str, own: bool) -> tuple[list[System], list[str]]:
@@ -657,12 +671,24 @@ def _load_systems(path: str, own: bool) -> tuple[list[System], list[str]]:
                else f"its manager must be one of {', '.join(SYSTEM_MANAGERS)}" if manager not in SYSTEM_MANAGERS
                else "its shell must be bash or sh" if shell not in ("bash", "sh")
                else "its arch must be arm64 or x86_64" if arch == "?" else "")
+        env = x.get("env") or {}
+        needs = x.get("needs") or []
+        extra = {k: str(x.get(k) or "") for k in ("after_install", "after_run")}
+        why = why or ("its env must be NAME: value, NAMEs in capitals" if not isinstance(env, dict) or not all(
+                          re.match(r"^[A-Z_][A-Z0-9_]{0,40}$", str(k)) and "\n" not in str(v) and len(str(v)) < 300
+                          for k, v in env.items())
+                      else "its needs must be plain package names" if not isinstance(needs, list) or not all(
+                          _PLAIN.match(str(n)) for n in needs)
+                      else "after_install and after_run must be one line each" if any(
+                          "\n" in v or len(v) > 500 for v in extra.values()) else "")
         if why:
             bad.append(f"{sid or '?'}: {why}")
             continue
         found.append(System(sid, str(x.get("name") or sid)[:60], image, manager,
                             str(x.get("source") or f"the package servers {image} is set up for")[:120],
-                            shell, str(x.get("about", ""))[:300], own, arch))
+                            shell, str(x.get("about", ""))[:300], own, arch,
+                            tuple((str(k), str(v)) for k, v in env.items()), tuple(map(str, needs)),
+                            extra["after_install"], extra["after_run"]))
     return found, bad
 
 
@@ -760,6 +786,11 @@ def image_for(lang: str, system: System | None = None) -> tuple[str, str]:
     """(image, program) a run of `lang` uses: the language's own image, or the system's."""
     image, program = DOCKER_IMAGES[lang]
     return (image, program) if system is None else (system.image, program)
+
+
+def system_env(system: "System | None") -> list[str]:
+    """NAME=value for each variable the system's runs get."""
+    return [f"{k}={v}" for k, v in system.env] if system is not None else []
 
 
 def shell_language(system: System | None) -> str:
@@ -1159,7 +1190,7 @@ def run(language: str, code: str, workspace: str, *, files: dict[str, str] | Non
         with _box_lock(box if in_box and use == "apple" else "", image, arch):
             res = run_in(res, image, program, script, ws, writable, stdin=stdin, network=network,
                          memory_mb=memory_mb, timeout=max(1.0, min(float(timeout or DEFAULT_TIMEOUT), MAX_TIMEOUT)),
-                         as_root=as_root, caps=caps, box=box if in_box else "",
+                         as_root=as_root, caps=caps, box=box if in_box else "", env=system_env(system),
                          **({"arch": arch} if use == "apple" else {}))
         if system is not None and "failed to find target executable" in res.error:
             # (the helper says so before the program starts; Docker gives exit code 127)
@@ -1286,7 +1317,7 @@ def _docker_has(image: str) -> bool:
 
 def _run_docker(res: RunResult, image: str, program: str, script: Path, ws: Path, writable: list[str], *, stdin: str,
                 network: bool, memory_mb: int, timeout: float, as_root: bool = False,
-                caps: list[str] = (), box: str = "", keep: bool = False, argv=None) -> RunResult:
+                caps: list[str] = (), box: str = "", keep: bool = False, argv=None, env=()) -> RunResult:
     """`box`: run in the chat's box (its image, if it has one); with `keep`, what the run changes
     is kept in it (`docker commit`: an install). `argv`: run that instead of the program."""
     cli = docker_cli() or "docker"
@@ -1321,7 +1352,7 @@ def _run_docker(res: RunResult, image: str, program: str, script: Path, ws: Path
            "--cpus", "2", "--ulimit", f"fsize={MAX_FILE_MB << 20}",
            *mounts, "-w", GUEST_WS,
            "-e", f"HOME={GUEST_WS}", "-e", "TMPDIR=/tmp", "-e", "LANG=C.UTF-8", "-e", "PYTHONUNBUFFERED=1",
-           "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", "TERM=dumb",
+           "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", "TERM=dumb", *[a for e in env for a in ("-e", e)],
            # (stopped from inside too, should this server go away before it)
            start_from, "timeout", "-s", "KILL", str(int(timeout) + 5),
            *(argv or [program, _in_guest(script, ws)])]
@@ -1401,7 +1432,8 @@ def _remember_docker_box(box: str, tag: str) -> None:
 
 def _run_apple(res: RunResult, image: str, program: str, script: Path, ws: Path, writable: list[str], *, stdin: str,
                network: bool, memory_mb: int, timeout: float, as_root: bool = False,
-               caps: list[str] = (), box: str = "", keep: bool = False, argv=None, arch: str = "arm64") -> RunResult:
+               caps: list[str] = (), box: str = "", keep: bool = False, argv=None, arch: str = "arm64",
+               env=()) -> RunResult:
     """`box`: run in the chat's box (its layer); with `keep`, the layer is made if it is not there
     yet (an install). `argv`: run that instead of the program."""
     k = vm_kernel()
@@ -1416,7 +1448,7 @@ def _run_apple(res: RunResult, image: str, program: str, script: Path, ws: Path,
            *(["--platform", "linux/amd64"] if arch == INTEL else []),
            "--timeout", f"{timeout:g}", "--status", str(status),
            "--env", f"HOME={GUEST_WS}", "--env", "TMPDIR=/tmp", "--env", "LANG=C.UTF-8", "--env", "PYTHONUNBUFFERED=1",
-           "--env", "PYTHONDONTWRITEBYTECODE=1", "--env", "TERM=dumb"]
+           "--env", "PYTHONDONTWRITEBYTECODE=1", "--env", "TERM=dumb", *[a for e in env for a in ("--env", e)]]
     for f in writable:
         cmd += ["--share", f]                          # at its own path, so the code names it as the user does
     if network:

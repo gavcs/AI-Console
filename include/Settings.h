@@ -70,6 +70,8 @@ struct AppSettings {
     QString     sandbox = QStringLiteral("auto");   // the code runner's: "auto" (an Apple container if this
                                                     // Mac can, else Docker if running, else Seatbelt),
                                                     // "apple", "docker" or "seatbelt"
+    QStringList sandboxExtras;      // emulation turned on (Settings → Sandbox): "intel", "cpus",
+                                    // "windows" (only with intel); none until the user turns one on
     bool        setupDone = false;   // the first-run setup window was finished (or skipped)
 };
 
@@ -231,6 +233,11 @@ inline AppSettings load() {
         s.recentHours = qBound(0, o["recentHours"].toInt(24), 24 * 30);
     if (const QString sb = o["sandbox"].toString(); sb == "apple" || sb == "docker" || sb == "seatbelt" || sb == "auto")
         s.sandbox = sb;
+    for (const QJsonValue &v : o["sandboxExtras"].toArray())
+        if (const QString e = v.toString(); (e == "intel" || e == "cpus" || e == "windows") && !s.sandboxExtras.contains(e))
+            s.sandboxExtras << e;
+    if (!s.sandboxExtras.contains("intel"))
+        s.sandboxExtras.removeAll("windows");     // Wine runs Intel programs
     if (o.contains("providers")) {
         s.providers.clear();
         for (const QJsonValue &v : o["providers"].toArray()) {
@@ -284,6 +291,7 @@ inline bool save(const AppSettings &s, QString *error = nullptr) {
                         {"appearance", s.appearance},
                         {"recentHours", s.recentHours},
                         {"sandbox", s.sandbox},
+                        {"sandboxExtras", QJsonArray::fromStringList(s.sandboxExtras)},
                         {"setupDone", s.setupDone}};
     QSaveFile f(path());
     // API keys are in this file: readable by you only.

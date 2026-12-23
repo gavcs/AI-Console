@@ -77,9 +77,15 @@ Requires the same toolchain as the app (Qt 6 via Homebrew, `clang++`) plus a
   runs as Intel, refused without Rosetta, in Docker and in Seatbelt, the CPU
   line on a card, an unknown CPU pointed to QEMU); Windows programs (Wine's
   system: its variables, what it needs before a run, its install and run hooks,
-  and that a system's variables, needs and hooks are checked). The chat page's cards (the
+  and that a system's variables, needs and hooks are checked); emulation
+  being opt-in (off at first, Intel runs and Intel-only systems refused while
+  Intel is off, emulator and Wine installs refused while theirs is off, QEMU's
+  disk tools and Samba's winexe let through, list_systems saying what is off).
+  The chat page's cards (the
   permission lines, Always, Allow all, Ask again, an install's card, the box
-  and Reset box, the System picker and its note to the model, folding) are checked in
+  and Reset box, the System picker and its note to the model, systems greyed
+  while their emulation is off, folding) and Settings → Sandbox (its switches,
+  Windows needing Intel, what is saved, the server's --extras) are checked in
   `session_driver.cpp`. Docker and Apple containers are checked through
   stand-ins: **`fake_docker.py`** (the `docker` CLI: records each command line,
   runs the program on this Mac) and **`fake_vm.py`** (the `aiconsole-vm`

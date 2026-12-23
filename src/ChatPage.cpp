@@ -2474,6 +2474,19 @@ void ChatPage::drawRunCode() {
         }
         for (const QJsonValue &v : systems)
             systemNames.insert(v.toObject().value("id").toString().toLower(), v.toObject().value("name").toString());
+        // A system whose emulation is off (Settings → Sandbox) stays listed, greyed, saying so.
+        if (auto *model = qobject_cast<QStandardItemModel *>(m_system->model()))
+            for (const QJsonValue &v : systems) {
+                const QJsonObject o = v.toObject();
+                const int i = m_system->findData(o.value("id").toString().toLower());
+                QStandardItem *item = model->item(i);
+                if (!item)
+                    continue;
+                const bool off = !commands::extrasOff(commands::systemExtras(o)).isEmpty();
+                item->setEnabled(!off);
+                item->setText(o.value("name").toString() + (off ? QStringLiteral(" (off in Settings → Sandbox)")
+                                                                : QString()));
+            }
         QString chosen;
         QFile sf(p.systemFile);
         if (on && sf.open(QIODevice::ReadOnly))
@@ -2517,7 +2530,7 @@ void ChatPage::drawRunCode() {
                                .arg(installed.isEmpty() ? QStringLiteral("changes from earlier runs")
                                                         : installed.join(QStringLiteral(", ")))
                                .arg(qMax<qint64>(1, used / 1000000)));
-    // Which sandbox the runs use (Settings → Programs and folders), and whether Docker is up.
+    // Which sandbox the runs use (Settings → Sandbox), and whether Docker is up.
     const QString pref = settings::current().sandbox;
     const QString vm = commands::vmState();
     const bool vmFirst = vm == QLatin1String("ready") && (pref == QLatin1String("auto") || pref == QLatin1String("apple"));

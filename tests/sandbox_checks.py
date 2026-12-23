@@ -191,7 +191,7 @@ async def server_checks():
     params = StdioServerParameters(command=sys.executable,
                                    args=[str(ROOT / "python" / "mcp_sandbox.py"), "--workspace", str(TMP / "mcp_ws"),
                                          "--approvals", str(APPROVALS), "--sandbox", "seatbelt", "--allow-file", str(ALLOW),
-                                         "--who", "Test worker"])
+                                         "--who", "Test worker", "--extras", "intel,cpus,windows"])
     ap = Approver()
     async with stdio_client(params) as (r, w), ClientSession(r, w) as s:
         await s.initialize()
@@ -314,6 +314,7 @@ async def server_checks():
               in out and "arch: Arch Linux (Intel) (archlinux:latest) · installs with pacman · shell bash · Intel "
               "(x86_64) only, through Rosetta" in out and "qemu-<cpu>" in out,
               "list_systems lists the standard images and every system, and how other CPUs' programs run")
+        check("OFF" not in out and "turned off" not in out, "...with every emulation turned on, none is said to be off")
         n = len(ap.seen)
         out = await call(s, "run_code", language="sh", code="echo i", arch="x86_64")
         check(out.startswith("NOT RUN: Intel (x86_64) programs need an Apple container") and len(ap.seen) == n,
@@ -349,6 +350,41 @@ async def server_checks():
               and "the user set this chat's system to Kali Linux" in other[2]
               and "standard images" in std[2] and free[:2] == (False, sandbox.find_system("alpine")[0]),
               "a system you set for the chat is every run's; the model can't name another; otherwise it chooses")
+
+        # Emulation is opt-in (Settings › Sandbox, --extras): here, in this process, all of it is off.
+        check(sandbox.EXTRAS_ON == set() and sandbox.parse_extras("windows") == set()
+              and sandbox.parse_extras("intel, windows,beos") == {"intel", "windows"},
+              "emulation starts off; Windows only comes with Intel; unknown names are left out")
+        intel_run = mcp_sandbox.pick("kali", "x86_64")
+        arch_run = mcp_sandbox.pick("arch", "")
+        win_run = mcp_sandbox.pick("windows", "")
+        check("Intel (x86_64) programs are turned off in this app" in intel_run[3]
+              and "Settings › Sandbox" in intel_run[3] and "Intel (x86_64) programs are turned off" in arch_run[3]
+              and "Intel (x86_64) programs and Windows programs (Wine) are turned off" in win_run[3]
+              and mcp_sandbox.pick("kali", "")[3] == "",
+              "with Intel off, Intel runs and the Intel-only systems are refused, saying where to turn it on")
+        refused = {pk: mcp_sandbox.install_tools("apt", [pk]) for pk in ("qemu-user", "qemu-user-static=1:8", "box64")}
+        check(all("NOT INSTALLED: other CPUs' programs (emulators) are turned off" in r for r in refused.values())
+              and sandbox.package_extras("apt", ["qemu-utils", "nmap"]) == []
+              and sandbox.package_extras("apk", ["qemu-riscv64"]) == ["cpus"]
+              and sandbox.package_extras("pip", ["qemu"]) == [],
+              "with other CPUs off, installing an emulator is refused (QEMU's disk tools aren't emulators)")
+        check(sandbox.package_extras("pacman", ["wine"]) == ["windows"]
+              and sandbox.package_extras("apt", ["winetricks", "winehq-stable"]) == ["windows"]
+              and sandbox.package_extras("apt", ["winexe"]) == []
+              and "Windows programs (Wine) are turned off" in mcp_sandbox.install_tools("apt", ["wine64"]),
+              "with Windows off, installing Wine is refused anywhere (Samba's winexe isn't Wine)")
+        off_list = mcp_sandbox.list_systems()
+        check("OFF: needs Intel (x86_64) programs and Windows programs (Wine)" in off_list
+              and "Intel (x86_64) programs: turned off by the user." in off_list
+              and "Other CPUs' programs (emulators such as qemu-user): turned off" in off_list
+              and "Settings › Sandbox" in off_list and "qemu-<cpu>" not in off_list,
+              "list_systems tells the model what is turned off, and where the user turns it on")
+        sandbox.EXTRAS_ON = {"intel"}
+        check(mcp_sandbox.pick("arch", "")[3] == "" and mcp_sandbox.pick("kali", "x86_64")[3] == ""
+              and "Windows programs (Wine) are turned off" in mcp_sandbox.pick("windows", "")[3],
+              "with Intel on, Intel runs go; Windows still needs its own switch")
+        sandbox.EXTRAS_ON = set()
 
         listing = await call(s, "list_files")
         check("main.sh" in listing, "list_files shows the workspace")

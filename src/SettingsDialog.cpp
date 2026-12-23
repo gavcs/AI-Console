@@ -1,6 +1,8 @@
 #include "SettingsDialog.h"
 
 #include <QButtonGroup>
+#include <QCheckBox>
+#include <QProcess>
 #include <QComboBox>
 #include <QDesktopServices>
 #include <QDialogButtonBox>
@@ -140,14 +142,75 @@ SettingsDialog::SettingsDialog(const AppSettings &current, QWidget *parent) : QD
     m_sandbox->addItem("Docker only", "docker");
     m_sandbox->addItem("macOS Seatbelt only", "seatbelt");
     m_sandbox->setCurrentIndex(qMax(0, m_sandbox->findData(current.sandbox)));
-    programForm->addRow("Code runner sandbox:", m_sandbox);
-    programForm->addRow(QString(), hint(
+
+    // ---- sandbox ------------------------------------------------------------
+    auto *sandboxBox  = new QWidget;
+    auto *sandboxForm = new QFormLayout(sandboxBox);
+    sandboxForm->addRow("Code runner sandbox:", m_sandbox);
+    sandboxForm->addRow(QString(), hint(
         "Where the model's code runs when a chat has Run code on. An Apple container is a small Linux virtual "
         "machine of its own for each run (macOS 26 or later on Apple silicon; set it up once from a chat's Run "
         "code section: a 29 MB download). Docker (if you have Docker Desktop, and only while it is running: the "
         "app never starts it) runs each program in a Linux container. macOS Seatbelt needs nothing. All of them: "
         "no network unless you allow it for a run, none of your files. New chats, and chats started again, use "
         "the new choice."));
+
+    // Emulation: each is off until you turn it on, as each downloads a lot and runs code another way.
+    auto *emulation = new QLabel("<b>Emulation</b>");
+    sandboxForm->addRow(emulation);
+    sandboxForm->addRow(QString(), hint(
+        "Each is off until you turn it on. While one is off, the model is told so and its runs and installs "
+        "are refused. Apple containers only."));
+    m_intel = new QCheckBox("Intel (x86_64) programs, through Rosetta");
+    m_intel->setObjectName("extraIntel");
+    sandboxForm->addRow(m_intel);
+    auto *rosetta = hint("Rosetta for Linux: checking…");
+    rosetta->setObjectName("rosettaState");
+    sandboxForm->addRow(QString(), hint(
+        "Runs an Intel build of a system (and Arch Linux, which is Intel only) through Apple's Rosetta for "
+        "Linux. Each system's Intel image is a separate download the first time it is used (a few hundred MB "
+        "each), and each chat gets a separate Intel box. Slower than this Mac's own programs."));
+    sandboxForm->addRow(QString(), rosetta);
+    m_cpus = new QCheckBox("Other CPUs' programs (ARM 32-bit, MIPS, RISC-V, PowerPC …), through emulators");
+    m_cpus->setObjectName("extraCpus");
+    sandboxForm->addRow(m_cpus);
+    sandboxForm->addRow(QString(), hint(
+        "Lets the model install an emulator (QEMU's user mode, box64, FEX) in a chat's box, which you approve "
+        "like any install: up to about 500 MB in that box. Much slower than this Mac's own programs."));
+    m_windows = new QCheckBox("Windows programs, through Wine");
+    m_windows->setObjectName("extraWindows");
+    sandboxForm->addRow(m_windows);
+    sandboxForm->addRow(QString(), hint(
+        "⚠ Lets the model install Wine in the windows system (Arch Linux, Intel, so it needs Intel programs "
+        "on): about 900 MB in each chat that uses it, besides Arch's Intel image. 64-bit console programs "
+        "only: not 32-bit, .NET or programs with windows. Wine is not a sandbox: the virtual machine is."));
+    m_intel->setChecked(current.sandboxExtras.contains("intel"));
+    m_cpus->setChecked(current.sandboxExtras.contains("cpus"));
+    m_windows->setChecked(current.sandboxExtras.contains("windows") && m_intel->isChecked());
+    connect(m_windows, &QCheckBox::toggled, this, [this](bool on) { if (on) m_intel->setChecked(true); });
+    connect(m_intel, &QCheckBox::toggled, this, [this](bool on) { if (!on) m_windows->setChecked(false); });
+    sandboxForm->addRow(QString(), hint("Chats started from now on, and chats started again, get the new choice."));
+    // Whether this Mac has Rosetta for Linux (the helper asks Virtualization), without holding the dialog up.
+    if (const QString helper = commands::vmHelper(); helper.isEmpty()) {
+        rosetta->setText("Rosetta for Linux: this Mac can't run Apple containers, so Intel programs can't run.");
+    } else {
+        auto *ask = new QProcess(this);
+        connect(ask, &QProcess::finished, this, [ask, rosetta] {
+            const QString state = QString::fromUtf8(ask->readAllStandardOutput()).trimmed();
+            rosetta->setText(state == QLatin1String("installed")
+                ? QStringLiteral("Rosetta for Linux is installed on this Mac.")
+                : state == QLatin1String("not installed")
+                    ? QStringLiteral("Rosetta for Linux is not installed on this Mac. To install it, run this in "
+                                     "Terminal: softwareupdate --install-rosetta")
+                    : QStringLiteral("Rosetta for Linux: this Mac can't run it, so Intel programs can't run."));
+            ask->deleteLater();
+        });
+        connect(ask, &QProcess::errorOccurred, this, [ask, rosetta](QProcess::ProcessError) {
+            rosetta->setText(QStringLiteral("Rosetta for Linux: couldn't check."));
+            ask->deleteLater();
+        });
+        ask->start(helper, {QStringLiteral("rosetta")});
+    }
 
     // ---- buttons ----------------------------------------------------------
     auto *dataFolder = new QPushButton("Open data folder");
@@ -156,7 +219,7 @@ SettingsDialog::SettingsDialog(const AppSettings &current, QWidget *parent) : QD
             [] { QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(settings::path()).absolutePath())); });
     auto *reset = new QPushButton("Defaults");
     reset->setToolTip("Put the original values back in every field (nothing is saved until OK)");
-    reset->setToolTip("Put the original appearance, programs and folders back (providers are left as they are; "
+    reset->setToolTip("Put the original appearance, programs, folders and sandbox back (providers are left as they are; "
                       "nothing is saved until OK)");
     connect(reset, &QPushButton::clicked, this, [this] {
         const AppSettings d = settings::defaults();
@@ -168,6 +231,9 @@ SettingsDialog::SettingsDialog(const AppSettings &current, QWidget *parent) : QD
         m_appearance->setCurrentIndex(qMax(0, m_appearance->findData(d.appearance)));
         m_recentHours->setValue(d.recentHours);
         m_sandbox->setCurrentIndex(qMax(0, m_sandbox->findData(d.sandbox)));
+        m_intel->setChecked(d.sandboxExtras.contains("intel"));
+        m_cpus->setChecked(d.sandboxExtras.contains("cpus"));
+        m_windows->setChecked(d.sandboxExtras.contains("windows"));
         preview();
     });
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
@@ -182,7 +248,8 @@ SettingsDialog::SettingsDialog(const AppSettings &current, QWidget *parent) : QD
     // One tab per kind of setting, so the dialog fits on a small screen.
     auto *tabs = m_tabs = new QTabWidget;
     for (auto [page, form, title] : {std::tuple{lookBox, lookForm, "Appearance"},
-                                     std::tuple{programBox, programForm, "Programs and folders"}}) {
+                                     std::tuple{programBox, programForm, "Programs and folders"},
+                                     std::tuple{sandboxBox, sandboxForm, "Sandbox"}}) {
         form->setContentsMargins(16, 16, 16, 16);
         form->setVerticalSpacing(10);
         form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
@@ -221,6 +288,10 @@ void SettingsDialog::accept() {
     m_result.appearance = m_appearance->currentData().toString();
     m_result.recentHours = m_recentHours->value();
     m_result.sandbox     = m_sandbox->currentData().toString();
+    m_result.sandboxExtras.clear();
+    for (auto [box, id] : {std::pair{m_intel, "intel"}, std::pair{m_cpus, "cpus"}, std::pair{m_windows, "windows"}})
+        if (box->isChecked())
+            m_result.sandboxExtras << QString::fromLatin1(id);
     QDialog::accept();
 }
 

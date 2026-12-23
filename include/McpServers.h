@@ -599,11 +599,37 @@ inline QJsonArray sandboxSystems() {
     return out;
 }
 
+// The emulation a system needs turned on (Settings → Sandbox), as python/sandbox.py
+// system_extras() works it out: "intel" if it is Intel only, "windows" if it needs Wine.
+inline QStringList systemExtras(const QJsonObject &system) {
+    QStringList need;
+    const QString arch = system.value("arch").toString().toLower();
+    if (arch == "x86_64" || arch == "amd64" || arch == "x64" || arch == "intel" || arch == "x86-64")
+        need << QStringLiteral("intel");
+    for (const QJsonValue &n : system.value("needs").toArray())
+        if (const QString name = n.toString().toLower();
+            (name.startsWith("wine") && !name.startsWith("winexe")) || name.startsWith("winehq")) {
+            need << QStringLiteral("windows");
+            break;
+        }
+    return need;
+}
+
+// The extras of `need` that are off in Settings.
+inline QStringList extrasOff(const QStringList &need) {
+    QStringList off;
+    for (const QString &e : need)
+        if (!settings::current().sandboxExtras.contains(e))
+            off << e;
+    return off;
+}
+
 inline QJsonObject codeRunnerServer(const QString &messagesPath) {
     const CodeRunnerPaths p = codeRunnerPaths(messagesPath);
     QJsonArray args{pythonDir() + "/mcp_sandbox.py", "--workspace", p.workspace, "--approvals", p.approvals,
                     "--allow-file", p.allowFile, "--box", p.box, "--system-file", p.systemFile,
-                    "--systems", userSandboxSystems(), "--sandbox", settings::current().sandbox};
+                    "--systems", userSandboxSystems(), "--sandbox", settings::current().sandbox,
+                    "--extras", settings::current().sandboxExtras.join(',')};
     if (!vmHelper().isEmpty())
         for (const QString &a : {QStringLiteral("--vm-helper"), vmHelper(), QStringLiteral("--vm-dir"), vmDir()})
             args.append(a);

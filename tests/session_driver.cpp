@@ -38,6 +38,8 @@
 
 #include <QApplication>
 #include <QComboBox>
+#include <QStandardItemModel>
+#include <QTabWidget>
 #include <QElapsedTimer>
 #include <QKeyEvent>
 #include <QLabel>
@@ -523,6 +525,13 @@ static void checkCodeRunner() {
         const QStringList args = QVariant(a.toVariantList()).toStringList();
         check(args.contains("--sandbox") && args.value(args.indexOf("--sandbox") + 1) == "auto",
               "...and the sandbox chosen in Settings (Automatic at first)");
+        check(args.contains("--extras") && args.value(args.indexOf("--extras") + 1).isEmpty(),
+              "...and no emulation until it is turned on in Settings");
+        const AppSettings before = settings::current();
+        settings::current().sandboxExtras = QStringList{"intel", "cpus"};
+        const QStringList on = QVariant(commands::codeRunnerServer(messages)["args"].toArray().toVariantList()).toStringList();
+        settings::current() = before;
+        check(on.value(on.indexOf("--extras") + 1) == "intel,cpus", "...and then the emulation turned on");
     }
     c.runCode = false;
     servers = readJson(commands::writeSessionConfig(c, messages))["mcp_servers"].toArray();
@@ -913,6 +922,20 @@ static void checkCodeRunner() {
                   system->findData("kali") >= 0 && system->findData("standard") == 1 &&
                   system->itemText(system->findData("alpine")) == "Alpine Linux",
               "the Chat tab offers the systems; by default the model chooses");
+        {
+            auto *items = qobject_cast<QStandardItemModel *>(system->model());
+            const auto item = [&](const char *id) { return items->item(system->findData(QString::fromLatin1(id))); };
+            check(items && !item("windows")->isEnabled() && !item("arch")->isEnabled() && item("kali")->isEnabled() &&
+                      item("windows")->text() == "Windows programs (Wine) (off in Settings → Sandbox)",
+                  "a system whose emulation is off is listed greyed, saying where to turn it on");
+            const AppSettings before = settings::current();
+            settings::current().sandboxExtras = QStringList{"intel"};
+            pick("ubuntu");
+            check(item("arch")->isEnabled() && item("arch")->text() == "Arch Linux (Intel)" &&
+                      !item("windows")->isEnabled(),
+                  "...and offered once it is on (Windows needs its own switch)");
+            settings::current() = before;
+        }
         pick("ubuntu");
         pick("kali");
         check(readJson(p.systemFile)["system"] == "kali", "a system you pick is kept for the chat");
@@ -1092,6 +1115,21 @@ static void checkSettings() {
                   migrated.python == "/x/python" && migrated.theme == "rose" && migrated.setupDone,
               "settings from an earlier version: its server becomes a provider, nothing is asked again");
     }
+    {
+        QFile f(settings::path());
+        f.open(QIODevice::WriteOnly | QIODevice::Truncate);
+        f.write(R"({"sandboxExtras": ["windows", "cpus", "beos", "cpus"]})");
+        f.close();
+        const AppSettings noIntel = settings::load();
+        f.open(QIODevice::WriteOnly | QIODevice::Truncate);
+        f.write(R"({"sandboxExtras": ["intel", "windows"]})");
+        f.close();
+        const AppSettings both = settings::load();
+        QFile::remove(settings::path());
+        check(settings::defaults().sandboxExtras.isEmpty() && noIntel.sandboxExtras == QStringList{"cpus"} &&
+                  both.sandboxExtras == (QStringList{"intel", "windows"}),
+              "settings: emulation is off by default; Windows is kept only with Intel; unknown names are dropped");
+    }
 
     // Workers: the session gets the delegate MCP server, with the workers' keys in a file only you can read.
     {
@@ -1134,6 +1172,31 @@ static void checkSettings() {
           "Settings: a provider added from a preset (Ollama) gets its address, command and a model");
     check(settings::presets().size() >= 7 && settings::preset("openai").cloud() && settings::preset("anthropic").cloud(),
           "presets for cloud APIs and local servers");
+
+    // The Sandbox tab: the code runner's sandbox, and emulation, each off until turned on.
+    {
+        SettingsDialog sb(d);
+        auto *tabs = sb.findChild<QTabWidget *>();
+        QStringList titles;
+        for (int i = 0; tabs && i < tabs->count(); ++i)
+            titles << tabs->tabText(i);
+        auto *intel = sb.findChild<QCheckBox *>("extraIntel");
+        auto *cpus = sb.findChild<QCheckBox *>("extraCpus");
+        auto *windows = sb.findChild<QCheckBox *>("extraWindows");
+        check(titles.contains("Sandbox") && sb.findChild<QComboBox *>("sandboxChoice") && intel && cpus && windows &&
+                  !intel->isChecked() && !cpus->isChecked() && !windows->isChecked() &&
+                  sb.findChild<QLabel *>("rosettaState"),
+              "Settings has a Sandbox tab: the sandbox, and Intel, other CPUs and Windows, all off at first");
+        windows->setChecked(true);
+        const bool pulled = intel->isChecked();
+        intel->setChecked(false);
+        const bool dropped = !windows->isChecked();
+        windows->setChecked(true);
+        cpus->setChecked(true);
+        static_cast<QDialog &>(sb).accept();
+        check(pulled && dropped && sb.settings().sandboxExtras == (QStringList{"intel", "cpus", "windows"}),
+              "...Windows turns Intel on (Wine runs Intel programs), Intel off turns Windows off; OK keeps them");
+    }
 
     // First start: the setup window. Pick OpenAI with a key, use this Python.
     {

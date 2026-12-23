@@ -782,6 +782,67 @@ def arch_line(arch: str) -> dict:
             else "this Mac's own (arm64)"}
 
 
+# ---- extras: emulation the user turns on (Settings › Sandbox) ----------------------------
+#
+# Each is off until the user turns it on, as each downloads a lot and runs code a different way:
+# intel (Intel programs through Rosetta: the systems' Intel images, Intel-only systems), cpus
+# (emulators for other CPUs installed in a box: QEMU's user mode, box64, FEX) and windows
+# (Wine, which needs intel). mcp_sandbox.py sets EXTRAS_ON from the app's --extras, and refuses
+# runs and installs that need one that is off. An install is what it gates: it does not stop a
+# run that has the network from fetching an emulator itself.
+
+EXTRAS = {"intel": "Intel (x86_64) programs", "cpus": "other CPUs' programs (emulators)",
+          "windows": "Windows programs (Wine)"}
+EXTRAS_ON: set[str] = set()
+EXTRAS_WHERE = "Settings › Sandbox"
+_EMULATORS = re.compile(r"^(qemu|box64|box86|fex)", re.I)
+_NOT_EMULATORS = {"qemu-utils", "qemu-img", "qemu-tools", "qemu-guest-agent"}   # disk-image tools
+_WINE = re.compile(r"^(wine(?!xe)|winehq)", re.I)                                # (winexe is Samba's)
+
+
+def parse_extras(text: str) -> set[str]:
+    """The extras in "intel,cpus" (unknown names left out; windows only with intel)."""
+    on = {e.strip().lower() for e in (text or "").split(",")} & set(EXTRAS)
+    return on - {"windows"} if "intel" not in on else on
+
+
+def _package_name(p: str) -> str:
+    return re.split(r"[=<>~!@\[]", str(p), maxsplit=1)[0].lower()
+
+
+def system_extras(system: "System | None") -> list[str]:
+    """The extras a system needs: intel if it is Intel only, windows if it needs Wine."""
+    if system is None:
+        return []
+    need = ["intel"] if system.arch == INTEL else []
+    return need + (["windows"] if any(_WINE.match(n) for n in system.needs) else [])
+
+
+def package_extras(manager: str, packages) -> list[str]:
+    """The extras installing these packages needs: cpus for an emulator, windows for Wine
+    (a system's own package manager only: pip and npm have neither)."""
+    if manager in ("pip", "npm"):
+        return []
+    names = [_package_name(p) for p in packages]
+    need = ["cpus"] if any(_EMULATORS.match(n) and n not in _NOT_EMULATORS for n in names) else []
+    return need + (["windows"] if any(_WINE.match(n) for n in names) else [])
+
+
+def extras_refused(need) -> str:
+    """Why something needing these extras can't go ("" if they are all on)."""
+    off = [e for e in dict.fromkeys(need) if e not in EXTRAS_ON]
+    if not off:
+        return ""
+    what = " and ".join(EXTRAS[e] for e in off)
+    return (f"{what} are turned off in this app: the user can turn them on in {EXTRAS_WHERE} "
+            "(then start the chat again). Tell the user if the task needs them")
+
+
+def run_extras_refused(system: "System | None", arch: str) -> str:
+    """Why a run in this system, for this CPU, can't go ("" if the extras it needs are on)."""
+    return extras_refused(system_extras(system) + (["intel"] if arch == INTEL else []))
+
+
 def image_for(lang: str, system: System | None = None) -> tuple[str, str]:
     """(image, program) a run of `lang` uses: the language's own image, or the system's."""
     image, program = DOCKER_IMAGES[lang]

@@ -431,7 +431,7 @@ only the chat's workspace mounted, at `/workspace` (and a folder you allow for
 a run, at its own path). It runs in Docker's Linux VM, apart from this Mac's system. The app
 never starts Docker: when it is installed but not running, runs use Seatbelt
 and the chat's **Run code** section offers **Start Docker**. **Settings →
-Programs and folders → Code runner sandbox** chooses Automatic (the default),
+Sandbox → Code runner sandbox** chooses Automatic (the default),
 Apple containers only, Docker only (runs are refused while that one can't run
 them) or macOS Seatbelt only. zsh always runs in Seatbelt. Each run's result
 says which sandbox ran it, and why when a stronger one was not used.
@@ -553,7 +553,23 @@ packages come from, shown before an install), `shell` (bash or sh) and
 with the id of the app's replaces it. Systems need an Apple container or
 Docker: Seatbelt runs on the Mac itself.
 
-**Emulation: programs for other CPUs.** A run can ask for `arch: "x86_64"`:
+**Emulation is opt-in.** **Settings → Sandbox** has three switches, all off
+until you turn them on, because each downloads a lot and runs code another way:
+
+| Switch | What it allows | Size |
+|---|---|---|
+| Intel (x86_64) programs | `arch: "x86_64"` runs, and the Intel-only systems (`arch`, `windows`) | each system's Intel image (a few hundred MB), and an Intel box per chat |
+| Other CPUs' programs | installing an emulator in a box (`qemu-user` and other `qemu-*` emulators, `box64`, `box86`, `fex-emu`) | up to about 500 MB in that box |
+| Windows programs | installing Wine (`wine*`, `winehq*`) and the `windows` system; needs Intel on | about 900 MB per chat, besides Arch's Intel image |
+
+While one is off, `list_systems` tells the model so, and a run or install that
+needs it is refused, saying where you turn it on. The switches gate runs and
+installs: a run you allow the network could still download an emulator
+itself. The tab also says whether Rosetta for Linux is installed. Chats get
+the new choice when they start (or start again). QEMU's disk tools
+(`qemu-utils`, `qemu-img`) aren't emulators and need no switch.
+
+**Emulation: programs for other CPUs.** With Intel programs on, a run can ask for `arch: "x86_64"`:
 it then runs in the system's **Intel** variant, through Apple's **Rosetta**
 inside the VM. That is for an Intel binary (a CTF's, a sample's) or a tool
 built only for Intel, and it is slower than this Mac's own. The card says so
@@ -563,12 +579,12 @@ container (not Docker or Seatbelt) and Rosetta installed on this Mac. The app
 never installs Rosetta itself: without it, the run is refused, saying that
 you can install it with `softwareupdate --install-rosetta` in Terminal.
 
-For other CPUs (ARM 32-bit, MIPS, RISC-V, PowerPC, s390x), the model installs
+For other CPUs (ARM 32-bit, MIPS, RISC-V, PowerPC, s390x), with other CPUs on, the model installs
 `qemu-user` in the box and runs the program with `qemu-<cpu>`
 (`qemu-riscv64 ./prog`, with `-L` and the cross libc for one that isn't
 static). That is an ordinary program in the box, with nothing more allowed.
 
-**Windows programs: Wine.** The `windows` system is Wine 11 in Arch Linux
+**Windows programs: Wine** (with Windows programs on). The `windows` system is Wine 11 in Arch Linux
 (Intel), through Rosetta. The model installs `wine` there once (its card, as
 any install's: about 670 MB, a minute), then runs Windows programs with
 `wine program.exe` in its shell. Until Wine is installed, a run there is

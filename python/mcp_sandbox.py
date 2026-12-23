@@ -32,6 +32,11 @@ whose image every run, shell, job and install then uses, each with a box of its 
 user set one for the chat (--system-file, {"system": "<id>"}, which the app writes), every
 run uses it and a request naming another is refused. --systems adds the user's own.
 
+Emulation is opt-in (--extras, from Settings › Sandbox): intel (Intel programs through
+Rosetta, and the systems that are Intel only), cpus (installing emulators for other CPUs:
+qemu-user, box64, FEX) and windows (installing Wine, and the systems that need it). A run
+or install that needs one that is off is refused, saying where the user turns it on.
+
 install_tools asks too (a request with "kind": "install"), and only Allow all
 lets one go ahead without asking. It installs into the chat's box (--box, by
 default "box" next to the workspace): as root and with the network, for the
@@ -101,6 +106,8 @@ mcp = FastMCP("sandbox", log_level="WARNING", instructions=(
     "(list_systems: Kali Linux, Ubuntu, Alpine, Fedora ...), which every run, shell, job and install then "
     "uses; each system has its own box, so install into the one you will run in. The user may set one "
     "system for the chat: then every run uses it. "
+    "Emulation is opt-in: Intel programs, other CPUs' programs and Windows programs each work only once "
+    "the user turns them on in the app's Settings (list_systems says which are on). "
     "Programs for other CPUs: `arch: \"x86_64\"` runs the system's Intel variant through Rosetta (an Intel "
     "binary, an x86-only tool; slower, with a box of its own); for ARM 32-bit, MIPS, RISC-V or PowerPC "
     "programs, install qemu-user (apt) and run them with qemu-<cpu> (e.g. qemu-mipsel ./a.out, with -L and "
@@ -171,7 +178,7 @@ def pick(system: str, arch: str) -> tuple[bool, "sandbox.System | None", str, st
     if why:
         return fixed, chosen, sandbox.NATIVE, why
     arch, why = sandbox.pick_arch(arch, chosen)
-    return fixed, chosen, arch, why
+    return fixed, chosen, arch, why or sandbox.run_extras_refused(chosen, arch)
 
 
 def missing(chosen: "sandbox.System | None") -> str:
@@ -594,7 +601,8 @@ def install_tools(manager: str, packages: list[str], purpose: str = "", system: 
     fixed, chosen, cpu, why = pick(system, arch)
     if why:
         return f"NOT INSTALLED: {why}"
-    if refused := sandbox.install_refused(manager, packages, chosen):
+    if refused := sandbox.install_refused(manager, packages, chosen) or \
+            sandbox.extras_refused(sandbox.package_extras(manager, packages)):
         return f"NOT INSTALLED: {refused}"
     lang = sandbox.install_language(manager, chosen)
     use, why = sandbox.choose(BACKEND, lang)
@@ -648,16 +656,27 @@ def list_systems() -> str:
                      "it; leave `system` out.")
     lines.append(f"{sandbox.STANDARD}: the language's own image (Debian, with python, node, ruby or perl ready; "
                  "installs with apt, pip or npm). The default.")
+    off = lambda need: [sandbox.EXTRAS[e] for e in need if e not in sandbox.EXTRAS_ON]
     for s in sandbox.systems().values():
         lines.append(f"{s.id}: {s.name} ({s.image}) · installs with {s.manager} · shell {s.shell}"
                      + (" · Intel (x86_64) only, through Rosetta" if s.arch == sandbox.INTEL else "")
-                     + (f" · {s.about}" if s.about else "") + (" · added by the user" if s.own else ""))
-    rosetta = sandbox.rosetta_state()
-    lines.append("Any of them can also run as Intel (x86_64), through Rosetta, with arch=\"x86_64\": "
-                 + {"installed": "Rosetta is installed.",
-                    "not installed": "but Rosetta is not installed on this Mac (the user can install it)."}
-                 .get(rosetta, "not on this Mac.")
-                 + " Other CPUs (ARM 32-bit, MIPS, RISC-V, PowerPC): install qemu-user and use qemu-<cpu>.")
+                     + (f" · {s.about}" if s.about else "") + (" · added by the user" if s.own else "")
+                     + (f" · OFF: needs {' and '.join(off(sandbox.system_extras(s)))}, which the user has not "
+                        f"turned on" if off(sandbox.system_extras(s)) else ""))
+    if "intel" in sandbox.EXTRAS_ON:
+        rosetta = sandbox.rosetta_state()
+        lines.append("Any of them can also run as Intel (x86_64), through Rosetta, with arch=\"x86_64\": "
+                     + {"installed": "Rosetta is installed.",
+                        "not installed": "but Rosetta is not installed on this Mac (the user can install it)."}
+                     .get(rosetta, "not on this Mac."))
+    else:
+        lines.append("Intel (x86_64) programs: turned off by the user.")
+    lines.append("Other CPUs (ARM 32-bit, MIPS, RISC-V, PowerPC): install qemu-user and use qemu-<cpu>."
+                 if "cpus" in sandbox.EXTRAS_ON else "Other CPUs' programs (emulators such as qemu-user): turned off "
+                 "by the user.")
+    if any(off(sandbox.system_extras(s)) for s in sandbox.systems().values()) or len(sandbox.EXTRAS_ON) < 3:
+        lines.append(f"What is turned off works once the user turns it on in {sandbox.EXTRAS_WHERE} and starts "
+                     "the chat again.")
     return "\n".join(lines)
 
 
@@ -718,6 +737,8 @@ def main(argv=None):
     ap.add_argument("--path", default="/mcp", help="with --http: the URL path to serve it at")
     ap.add_argument("--sandbox", choices=["auto", "apple", "docker", "seatbelt"], default="auto",
                     help="auto: an Apple container if this Mac can, else Docker if it is running, else Seatbelt")
+    ap.add_argument("--extras", default="", help="emulation the user turned on: intel, cpus, windows "
+                    "(comma-separated; Settings › Sandbox)")
     ap.add_argument("--vm-helper", default="", help="the aiconsole-vm helper (Apple containers)")
     ap.add_argument("--vm-dir", default="", help="where its kernel and images are kept")
     a = ap.parse_args(argv)
@@ -732,6 +753,7 @@ def main(argv=None):
     BOX = str(Path(a.box).expanduser() if a.box else WORKSPACE.parent / "box")
     JOBS_DIR = str(WORKSPACE.parent / "sandbox_jobs")
     BACKEND = a.sandbox
+    sandbox.EXTRAS_ON = sandbox.parse_extras(a.extras)
     if a.vm_helper:
         sandbox.VM_HELPER = a.vm_helper
     if a.vm_dir:

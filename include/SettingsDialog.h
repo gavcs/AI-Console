@@ -3,6 +3,7 @@
 #include "Settings.h"
 
 class QButtonGroup;
+class QCheckBox;
 class QComboBox;
 class QSpinBox;
 class QTabWidget;
@@ -38,6 +39,9 @@ private:
     QComboBox      *m_appearance = nullptr;
     QSpinBox       *m_recentHours = nullptr;   // recent chats on the folded sidebar
     QComboBox      *m_sandbox     = nullptr;   // the code runner's sandbox
+    QCheckBox      *m_intel       = nullptr;   // emulation, each off until turned on (Settings.h sandboxExtras)
+    QCheckBox      *m_cpus        = nullptr;
+    QCheckBox      *m_windows     = nullptr;
     ProvidersPanel *m_providers = nullptr;
     bool            m_runSetup  = false;
     QLineEdit      *m_python   = nullptr;

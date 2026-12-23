@@ -531,6 +531,7 @@ and its shell commands, jobs and installs then use that system's image:
 | `alpine` | Alpine Linux | `alpine:3` | apk (its shell is sh, not bash) |
 | `fedora` | Fedora | `fedora:latest` | dnf |
 | `opensuse` | openSUSE Tumbleweed | `opensuse/tumbleweed` | zypper |
+| `arch` | Arch Linux (Intel) | `archlinux` | pacman (Intel only: through Rosetta, below) |
 
 They are all official images for Apple silicon and share the one kernel, so
 each system costs only its own download, the first time it is used. A system
@@ -547,9 +548,24 @@ Add your own systems in `sandbox_systems.json` in the data folder, in the
 same form as the app's (`python/sandbox_systems.json`): `id`, `name`,
 `image`, `manager` (apt, apk, dnf, zypper or pacman), `source` (where its
 packages come from, shown before an install), `shell` (bash or sh) and
-`about`. One with the id of the app's replaces it. An image must have a
-`linux/arm64` variant for Apple containers. Systems need an Apple container or
+`about`, and `arch` (`x86_64` for an image with only an Intel variant). One
+with the id of the app's replaces it. Systems need an Apple container or
 Docker: Seatbelt runs on the Mac itself.
+
+**Emulation: programs for other CPUs.** A run can ask for `arch: "x86_64"`:
+it then runs in the system's **Intel** variant, through Apple's **Rosetta**
+inside the VM. That is for an Intel binary (a CTF's, a sample's) or a tool
+built only for Intel, and it is slower than this Mac's own. The card says so
+on a **CPU** line. The Intel variant has a box of its own, and Arch Linux,
+whose official image is Intel only, always runs this way. It needs an Apple
+container (not Docker or Seatbelt) and Rosetta installed on this Mac. The app
+never installs Rosetta itself: without it, the run is refused, saying that
+you can install it with `softwareupdate --install-rosetta` in Terminal.
+
+For other CPUs (ARM 32-bit, MIPS, RISC-V, PowerPC, s390x), the model installs
+`qemu-user` in the box and runs the program with `qemu-<cpu>`
+(`qemu-riscv64 ./prog`, with `-L` and the cross libc for one that isn't
+static). That is an ordinary program in the box, with nothing more allowed.
 
 What a run can do:
 

@@ -311,7 +311,15 @@ async def server_checks():
 
         out = await call(s, "list_systems")
         check(out.startswith("standard:") and "kali: Kali Linux (kalilinux/kali-rolling:latest) · installs with apt"
-              in out, "list_systems lists the standard images and every system")
+              in out and "arch: Arch Linux (Intel) (archlinux:latest) · installs with pacman · shell bash · Intel "
+              "(x86_64) only, through Rosetta" in out and "qemu-<cpu>" in out,
+              "list_systems lists the standard images and every system, and how other CPUs' programs run")
+        n = len(ap.seen)
+        out = await call(s, "run_code", language="sh", code="echo i", arch="x86_64")
+        check(out.startswith("NOT RUN: Intel (x86_64) programs need an Apple container") and len(ap.seen) == n,
+              "an Intel run in Seatbelt is refused before asking")
+        out = await call(s, "run_code", language="sh", code="echo i", arch="sparc")
+        check(out.startswith("NOT RUN: unknown arch 'sparc'"), "so is a CPU it doesn't know")
         n = len(ap.seen)
         out = await call(s, "run_code", language="sh", code="echo k", system="kali")
         check(out.startswith("NOT RUN") and "Kali Linux needs an Apple container or Docker" in out and len(ap.seen) == n,
@@ -749,6 +757,51 @@ def apple_checks():
           and not any(x["label"] == "System" for x in sandbox.permissions(
               "apple", "x", network=False, folder="", root=False, powers=[], timeout=5)),
           "a run's card names its system (and that you set it), right after the sandbox; a plain run has no line")
+    # Emulation: a system's Intel variant through Rosetta, with a box of its own.
+    arch_sys, _ = sandbox.find_system("arch")
+    check(sandbox.pick_arch("") == ("arm64", "") and sandbox.pick_arch("amd64") == ("x86_64", "")
+          and sandbox.pick_arch("Intel") == ("x86_64", "") and "qemu-user" in sandbox.pick_arch("mips")[1]
+          and sandbox.pick_arch("", arch_sys) == ("x86_64", "")
+          and "Intel (x86_64) only" in sandbox.pick_arch("arm64", arch_sys)[1],
+          "a run is for this Mac's CPU unless it asks for Intel (or the system is Intel only); others point to QEMU")
+    sandbox._rosetta_seen = (0.0, "")
+    r = sandbox.run("bash", "echo intel", str(ws), backend="apple", box=str(box), system=kali, arch="x86_64")
+    args = runs()[-1]
+    check(r.exit_code == 0 and "intel" in r.stdout and args[args.index("--platform") + 1] == "linux/amd64"
+          and args[args.index("--image") + 1] == "docker.io/kalilinux/kali-rolling:latest"
+          and r.sandbox == "Apple container · kalilinux/kali-rolling:latest (Intel, through Rosetta)",
+          "an Intel run asks the helper for the image's Intel variant, and says so")
+    r = sandbox.install("apt", ["nmap"], str(ws), str(box), backend="apple", system=kali, arch="x86_64")
+    args = runs()[-1]
+    intel_layer = sandbox.box_layer(str(box), kali.image, "x86_64")
+    check(r.exit_code == 0 and args[args.index("--layer") + 1] == str(intel_layer)
+          and intel_layer.name == "kalilinux-kali-rolling-latest-amd64.ext4"
+          and intel_layer != sandbox.box_layer(str(box), kali.image),
+          "the Intel variant has a box of its own")
+    sandbox.run("bash", "true", str(ws), backend="apple", system=arch_sys)
+    check(runs()[-1][runs()[-1].index("--platform") + 1] == "linux/amd64", "an Intel-only system always runs as Intel")
+    sandbox.run("bash", "true", str(ws), backend="apple", system=kali)
+    check("--platform" not in runs()[-1], "...and the others as this Mac's own")
+    sh_job, _ = sandbox.start_job("j5", "echo j", str(ws), str(TMP / "apple_jobs"), backend="apple", arch="x86_64")
+    sandbox.finish_job(sh_job)
+    check(runs()[-1][runs()[-1].index("--platform") + 1] == "linux/amd64", "a job can be Intel too")
+    os.environ["FAKE_VM_NO_ROSETTA"] = "1"
+    sandbox._rosetta_seen = (0.0, "")
+    r = sandbox.run("bash", "true", str(ws), backend="apple", arch="x86_64")
+    os.environ.pop("FAKE_VM_NO_ROSETTA")
+    sandbox._rosetta_seen = (0.0, "")
+    check("Rosetta is not installed on this Mac" in r.error and "softwareupdate --install-rosetta" in r.error,
+          "without Rosetta an Intel run is refused, saying how the user can install it (never installed from here)")
+    check("need an Apple container" in sandbox.arch_refused("docker", "x86_64")
+          and "need an Apple container" in sandbox.arch_refused("seatbelt", "x86_64")
+          and sandbox.arch_refused("docker", "arm64") == "",
+          "Intel runs only in Apple containers: not Docker, not Seatbelt")
+    perms = sandbox.permissions("apple", "x", network=False, folder="", root=False, powers=[], timeout=5,
+                                system=kali, image=kali.image, arch="x86_64")
+    check([x["label"] for x in perms[:3]] == ["Sandbox", "System", "CPU"] and "Rosetta" in perms[2]["value"]
+          and not any(x["label"] == "CPU" for x in sandbox.permissions(
+              "apple", "x", network=False, folder="", root=False, powers=[], timeout=5)),
+          "an Intel run's card says so (CPU), after its system; a native run has no line")
     sh_ws = TMP / "sh_shell"
     sh_ws.mkdir(exist_ok=True)
     for shell in ("/bin/sh", "/bin/bash"):

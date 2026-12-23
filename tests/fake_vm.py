@@ -5,6 +5,7 @@ Point the code runner at it with AI_CONSOLE_VM_HELPER=/path/to/fake_vm.py. It
 appends each command line to $FAKE_VM_DIR/calls.jsonl.
 
   check            "ok" ($FAKE_VM_UNSUPPORTED: "needs macOS 26 or later", exit 1)
+  rosetta          "installed" ($FAKE_VM_NO_ROSETTA: "not installed")
   fetch-kernel     writes 2 MB to --out after "downloading" ($FAKE_VM_404: fails as a
                    release without the file would)
   run ... -- CMD   (an install, "sh -c '... install ...'", is only noted in the --layer
@@ -36,6 +37,10 @@ if args[:1] == ["check"]:
         print("needs macOS 26 or later")
         sys.exit(1)
     print("ok")
+    sys.exit(0)
+
+if args[:1] == ["rosetta"]:                    # $FAKE_VM_NO_ROSETTA: not installed on this Mac
+    print("not installed" if os.environ.get("FAKE_VM_NO_ROSETTA") else "installed")
     sys.exit(0)
 
 if args[:1] == ["fetch-kernel"]:

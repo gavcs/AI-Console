@@ -17,7 +17,8 @@ Mac is in the VM: not even its kernel.
 
 A run in an Apple container or Docker may name a system instead (systems(): Kali,
 Ubuntu, Debian, Alpine, Fedora, openSUSE, and the user's own): that Linux's image,
-with the same walls, and a box of its own.
+with the same walls, and a box of its own. In an Apple container a run may also be for
+Intel (x86_64): the image's Intel variant, through Rosetta (pick_arch()).
 
 Docker: a container of a small official image for the language (pulled the
 first time), with no network, a read-only system, your user id (not root), no
@@ -150,7 +151,7 @@ def system_refused(use: str, system: "System | None") -> str:
 
 def permissions(use: str, sandbox_name: str, *, network: bool, folder: str, root: bool, powers,
                 timeout: float, memory_mb: int = MAX_MEMORY_MB, system: "System | None" = None,
-                image: str = "", fixed: bool = False) -> list[dict]:
+                image: str = "", fixed: bool = False, arch: str = "arm64") -> list[dict]:
     """What a run asks for, one line each, for the user to see before allowing it:
     [{"label", "value", "warn"}]. Every line is there, risky or not. A System line when the
     run names one (or the chat has one set: `fixed`)."""
@@ -158,6 +159,8 @@ def permissions(use: str, sandbox_name: str, *, network: bool, folder: str, root
     lines = [{"label": "Sandbox", "value": sandbox_name, "warn": False}]
     if system is not None or fixed:
         lines.append(system_line(system, image, fixed))
+    if arch == INTEL:
+        lines.append(arch_line(arch))
     lines.append({"label": "Network", "warn": network,
                   "value": "the internet and your local network (it could send data anywhere)" if network
                   else "none"})
@@ -216,8 +219,10 @@ INSTALLERS.update({
                "command": lambda pk: "zypper --non-interactive --quiet install --no-recommends " +
                                      " ".join(map(shlex.quote, pk)) + " && zypper --quiet clean --all"},
     "pacman": {"name": _PLAIN,
-               "command": lambda pk: "pacman -Sy --noconfirm --needed --noprogressbar " +
-                                     " ".join(map(shlex.quote, pk)) + " && pacman -Scc --noconfirm"},
+               # (pacman's own sandbox uses seccomp, which Rosetta lacks: the VM is the sandbox here)
+               "command": lambda pk: "pacman -Sy --noconfirm --needed --noprogressbar --disable-sandbox " +
+                                     " ".join(map(shlex.quote, pk)) +
+                                     " && find /var/cache/pacman/pkg -type f -delete"},
 })
 INSTALL_TIMEOUT = 900
 MAX_PACKAGES = 20
@@ -268,9 +273,10 @@ def _slug(image: str) -> str:
     return image.replace("/", "-").replace(":", "-")
 
 
-def box_layer(box: str, image: str) -> Path:
-    """An Apple container box: the layer over `image` that keeps what was installed."""
-    return Path(box) / f"{_slug(image)}.ext4"
+def box_layer(box: str, image: str, arch: str = "arm64") -> Path:
+    """An Apple container box: the layer over `image` (its Intel variant: a layer of its own)
+    that keeps what was installed."""
+    return Path(box) / f"{_slug(image)}{'-amd64' if arch == 'x86_64' else ''}.ext4"
 
 
 def docker_box_tag(box: str, image: str) -> str:
@@ -288,13 +294,13 @@ def box_size(box: str) -> int:
 
 
 @contextlib.contextmanager
-def _box_lock(box: str, image: str):
+def _box_lock(box: str, image: str, arch: str = "arm64"):
     """One run at a time in a box's layer (two VMs writing one disk would break it)."""
     if not box:
         yield
         return
     Path(box).mkdir(parents=True, exist_ok=True)
-    with open(Path(box) / f"{_slug(image)}.lock", "a") as f:
+    with open(box_layer(box, image, arch).with_suffix(".lock"), "a") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         try:
             yield
@@ -304,11 +310,13 @@ def _box_lock(box: str, image: str):
 
 def install_permissions(use: str, sandbox_name: str, manager: str, packages, *,
                         timeout: float = INSTALL_TIMEOUT, system: "System | None" = None,
-                        fixed: bool = False) -> list[dict]:
+                        fixed: bool = False, arch: str = "arm64") -> list[dict]:
     """What an install asks for, one line each (as permissions())."""
     lines = [{"label": "Sandbox", "value": sandbox_name, "warn": False}]
     if system is not None or fixed:
         lines.append(system_line(system, image_for(install_language(manager, system), system)[0], fixed))
+    if arch == INTEL:
+        lines.append(arch_line(arch))
     for p in packages:
         lines.append({"label": "Installs", "value": f"{p} ({manager})", "warn": False})
     lines.append({"label": "From", "value": install_source(manager, system), "warn": False})
@@ -334,13 +342,14 @@ def install_language(manager: str, system: "System | None" = None) -> str:
 
 def install(manager: str, packages, workspace: str, box: str, *, backend: str = "auto",
             timeout: float = INSTALL_TIMEOUT, memory_mb: int = MAX_MEMORY_MB,
-            system: "System | None" = None) -> RunResult:
+            system: "System | None" = None, arch: str = "arm64") -> RunResult:
     """Install `packages` with `manager` into the chat's `box`: as root, with the network, for the
     install only. Later runs in the box (run(..., box=)) find them. In `system`, into its box."""
     lang = install_language(manager, system)
+    arch = INTEL if system is not None and system.arch == INTEL else arch
     use, why = choose(backend, lang)
-    res = RunResult(sandbox=kind(backend, lang, system), note=why)
-    if refused := install_refused(manager, packages, system):
+    res = RunResult(sandbox=kind(backend, lang, system, arch), note=why)
+    if refused := install_refused(manager, packages, system) or arch_refused(use, arch):
         res.error = refused
         return res
     if use not in ("apple", "docker"):
@@ -356,10 +365,10 @@ def install(manager: str, packages, workspace: str, box: str, *, backend: str = 
     run_in = _run_docker if use == "docker" else _run_apple
     argv = ["sh", "-c", install_command(manager, packages, system)]
     image, program = image_for(lang, system)
-    with _box_lock(box, image):
+    with _box_lock(box, image, arch):
         res = run_in(res, image, program, ws / ".install", ws, [], stdin="", network=True, memory_mb=memory_mb,
                      timeout=max(1.0, min(float(timeout), INSTALL_TIMEOUT)), as_root=True, caps=ROOT_CAPS,
-                     box=box, keep=True, argv=argv)
+                     box=box, keep=True, argv=argv, **({"arch": arch} if use == "apple" else {}))
     return res
 
 
@@ -434,12 +443,14 @@ def _job_status(job: Job, state: str, **more) -> None:
 
 def start_job(job_id: str, command: str, workspace: str, jobs_dir: str, *, box: str = "", backend: str = "auto",
               network: bool = False, root: bool = False, powers=(), timeout: float = JOB_TIMEOUT,
-              memory_mb: int = MAX_MEMORY_MB, system: "System | None" = None) -> tuple[Job | None, str]:
+              memory_mb: int = MAX_MEMORY_MB, system: "System | None" = None,
+              arch: str = "arm64") -> tuple[Job | None, str]:
     """Start `command` (bash, in the chat's shell's folder) in the background, in a sandbox of its
     own: (the job, "") or (None, why not). Only in an Apple container or Docker. In an Apple
     container it gets a copy of the chat's box (an APFS clone: free until it writes), so other
     runs in the box don't wait for it; what it changes there is not kept."""
     shell = shell_language(system)
+    arch = INTEL if system is not None and system.arch == INTEL else arch
     use, why = choose(backend, shell)
     if use not in ("apple", "docker"):
         return None, ("long jobs need an Apple container or Docker: this chat's runs use macOS Seatbelt"
@@ -447,6 +458,8 @@ def start_job(job_id: str, command: str, workspace: str, jobs_dir: str, *, box: 
     powers, unknown = power_names(powers)
     if unknown:
         return None, f"unknown powers {', '.join(unknown)}"
+    if refused := arch_refused(use, arch):
+        return None, refused
     ws = Path(workspace).expanduser()
     ws.mkdir(parents=True, exist_ok=True)
     ws = Path(_real(str(ws)))
@@ -467,12 +480,13 @@ def start_job(job_id: str, command: str, workspace: str, jobs_dir: str, *, box: 
                "--workdir", GUEST_WS, "--workspace", str(ws),
                "--uid", "0" if as_root else str(os.getuid()), "--gid", "0" if as_root else str(os.getgid()),
                *[a for c in caps for a in ("--cap", c)], "--memory", str(memory_mb), "--cpus", "2",
+               *(["--platform", "linux/amd64"] if arch == INTEL else []),
                "--timeout", f"{timeout:g}", "--status", str(jobs / f"{job_id}.vm.json"),
                "--env", f"HOME={GUEST_WS}", "--env", "TMPDIR=/tmp", "--env", "LANG=C.UTF-8",
                "--env", "PYTHONUNBUFFERED=1", "--env", "TERM=dumb"]
         if network:
             cmd += ["--network"]
-        layer = box_layer(box, image) if box else None
+        layer = box_layer(box, image, arch) if box else None
         if layer and layer.exists():
             copy = jobs / f"{job_id}.ext4"
             if subprocess.run(["/bin/cp", "-c", str(layer), str(copy)], capture_output=True).returncode == 0:
@@ -505,7 +519,7 @@ def start_job(job_id: str, command: str, workspace: str, jobs_dir: str, *, box: 
     except OSError as e:
         return None, f"could not start it: {e}"
     job = Job(job_id, command, proc, out, jobs / f"{job_id}.json", time.time(), timeout,
-              kind(backend, shell, system), cleanup, name)
+              kind(backend, shell, system, arch), cleanup, name)
     _job_status(job, "running")
     return job, ""
 
@@ -565,10 +579,10 @@ def job_output(job: Job, lines: int = 100) -> str:
 
 
 def job_permissions(use: str, sandbox_name: str, *, network: bool, root: bool, powers, timeout: float,
-                    system: "System | None" = None, fixed: bool = False) -> list[dict]:
+                    system: "System | None" = None, fixed: bool = False, arch: str = "arm64") -> list[dict]:
     """What a job asks for, one line each (as permissions(), plus how long it may run)."""
     lines = permissions(use, sandbox_name, network=network, folder="", root=root, powers=powers, timeout=timeout,
-                        system=system, image=image_for(shell_language(system), system)[0], fixed=fixed)
+                        system=system, image=image_for(shell_language(system), system)[0], fixed=fixed, arch=arch)
     for x in lines:
         if x["label"] == "Limits":
             x["value"] = f"runs in the background for up to {timeout / 60:g} min (Stop ends it), " \
@@ -619,6 +633,7 @@ class System:
     shell: str = "bash"           # bash, or sh where it has no bash
     about: str = ""
     own: bool = False             # one of the user's (sandbox_systems.json in the data folder)
+    arch: str = "arm64"           # x86_64: its image has only an Intel variant (run through Rosetta)
 
 
 def _load_systems(path: str, own: bool) -> tuple[list[System], list[str]]:
@@ -636,16 +651,18 @@ def _load_systems(path: str, own: bool) -> tuple[list[System], list[str]]:
             continue
         sid, image = str(x.get("id", "")).strip().lower(), str(x.get("image", "")).strip()
         manager, shell = str(x.get("manager", "")).strip().lower(), str(x.get("shell", "bash")).strip().lower()
+        arch = ARCH_ALIASES.get(str(x.get("arch", "")).strip().lower(), "?")
         why = ("its id must be lowercase letters, digits and -" if not _SYSTEM_ID.match(sid) or sid == STANDARD
                else "its image is not an image reference" if not _IMAGE.match(image)
                else f"its manager must be one of {', '.join(SYSTEM_MANAGERS)}" if manager not in SYSTEM_MANAGERS
-               else "its shell must be bash or sh" if shell not in ("bash", "sh") else "")
+               else "its shell must be bash or sh" if shell not in ("bash", "sh")
+               else "its arch must be arm64 or x86_64" if arch == "?" else "")
         if why:
             bad.append(f"{sid or '?'}: {why}")
             continue
         found.append(System(sid, str(x.get("name") or sid)[:60], image, manager,
                             str(x.get("source") or f"the package servers {image} is set up for")[:120],
-                            shell, str(x.get("about", ""))[:300], own))
+                            shell, str(x.get("about", ""))[:300], own, arch))
     return found, bad
 
 
@@ -672,6 +689,71 @@ def find_system(name: str) -> tuple[System | None, str]:
         if key == s.name.lower():
             return s, ""
     return None, f"no system {name!r}: the ones there are: {', '.join([STANDARD] + list(there))}"
+
+
+# ---- emulation: other CPUs' programs -----------------------------------------------------
+#
+# x86_64: a system's Intel variant, run through Rosetta (Apple's, in the VM: Apple containers
+# only, once Rosetta is installed on this Mac). Its box is its own. Other CPUs (ARM 32-bit,
+# MIPS, RISC-V, PowerPC ...) run through QEMU's user mode, a program the model installs in
+# the box (qemu-user) and runs as `qemu-<cpu> ./program`: nothing for the sandbox to do.
+
+NATIVE = "arm64"
+INTEL = "x86_64"
+ARCH_ALIASES = {"": NATIVE, "arm64": NATIVE, "aarch64": NATIVE, "native": NATIVE,
+                "x86_64": INTEL, "amd64": INTEL, "x86-64": INTEL, "x64": INTEL, "intel": INTEL}
+_rosetta_seen: tuple[float, str] = (0.0, "")
+
+
+def rosetta_state() -> str:
+    """"installed", "not installed" or "unsupported" (the helper is asked once a minute at most)."""
+    global _rosetta_seen
+    if not VM_HELPER or not os.access(VM_HELPER, os.X_OK):
+        return "unsupported"
+    if not (time.monotonic() - _rosetta_seen[0] < 60 and _rosetta_seen[1]):
+        try:
+            out = subprocess.run([VM_HELPER, "rosetta"], capture_output=True, text=True, timeout=10).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            out = ""
+        _rosetta_seen = (time.monotonic(), out if out in ("installed", "not installed") else "unsupported")
+    return _rosetta_seen[1]
+
+
+def pick_arch(asked: str, system: "System | None" = None) -> tuple[str, str]:
+    """(the CPU a run is for, why it can't be ("" if it can)): this Mac's own (arm64) unless
+    asked for x86_64, or the system has only an Intel variant."""
+    key = (asked or "").strip().lower()
+    if key not in ARCH_ALIASES:
+        return NATIVE, (f"unknown arch {asked!r}: arm64 (this Mac's own) or x86_64 (Intel, through Rosetta). "
+                        "For other CPUs install qemu-user and run the program with qemu-<cpu>")
+    arch = ARCH_ALIASES[key]
+    if system is not None and system.arch == INTEL:
+        if key and arch != INTEL:
+            return INTEL, f"{system.name} is Intel (x86_64) only"
+        return INTEL, ""
+    return arch, ""
+
+
+def arch_refused(use: str, arch: str) -> str:
+    """Why an Intel run can't run in sandbox `use` ("" if it can)."""
+    if arch != INTEL:
+        return ""
+    if use != "apple":
+        return ("Intel (x86_64) programs need an Apple container, with Rosetta" +
+                (": this run would use Docker" if use == "docker" else ": this run would use macOS Seatbelt"))
+    state = rosetta_state()
+    if state == "not installed":
+        return ("Rosetta is not installed on this Mac, so Intel programs can't run: the user can install it "
+                "in Terminal with: softwareupdate --install-rosetta")
+    if state != "installed":
+        return "this Mac can't run Intel programs in its containers (no Rosetta)"
+    return ""
+
+
+def arch_line(arch: str) -> dict:
+    return {"label": "CPU", "warn": False,
+            "value": "Intel (x86_64), emulated by Rosetta: slower than this Mac's own" if arch == INTEL
+            else "this Mac's own (arm64)"}
 
 
 def image_for(lang: str, system: System | None = None) -> tuple[str, str]:
@@ -803,11 +885,13 @@ def choose(backend: str, language: str) -> tuple[str, str]:
     return "seatbelt", "; ".join(why)
 
 
-def kind(backend: str = "seatbelt", language: str = "python", system: "System | None" = None) -> str:
+def kind(backend: str = "seatbelt", language: str = "python", system: "System | None" = None,
+         arch: str = "arm64") -> str:
     """The sandbox a run would use, by name: "Docker · python:3.13-slim", "macOS Seatbelt"."""
     use, _ = choose(backend, language)
     if use == "apple":
-        return f"Apple container · {image_for(language_name(language), system)[0]}"
+        return f"Apple container · {image_for(language_name(language), system)[0]}" + \
+            (" (Intel, through Rosetta)" if arch == INTEL else "")
     if use == "docker":
         return f"Docker · {image_for(language_name(language), system)[0]}"
     if use == "seatbelt":
@@ -1012,18 +1096,19 @@ def _reader(stream, sink: list[str], limit: int):
 def run(language: str, code: str, workspace: str, *, files: dict[str, str] | None = None, stdin: str = "",
         timeout: float = DEFAULT_TIMEOUT, network: bool = False, folder: str = "",
         memory_mb: int = MAX_MEMORY_MB, backend: str = "seatbelt", root: bool = False,
-        powers=(), box: str = "", system: "System | None" = None) -> RunResult:
+        powers=(), box: str = "", system: "System | None" = None, arch: str = "arm64") -> RunResult:
     """Run `code` in `language` inside a sandbox (see the top), in `workspace` (made if missing).
     `root` and `powers` (POWERS) only in an Apple container or Docker. `box`: the chat's box,
     used once something was installed in it (install()). `system`: in that system's image, not
     the language's own (only in an Apple container or Docker)."""
     lang = language_name(language)
+    arch = INTEL if system is not None and system.arch == INTEL else arch
     use, why = choose(backend, lang)
-    res = RunResult(sandbox=kind(backend, lang, system), note=why)
+    res = RunResult(sandbox=kind(backend, lang, system, arch), note=why)
     if not use:
         res.error = why
         return res
-    if refused := system_refused(use, system):
+    if refused := system_refused(use, system) or arch_refused(use, arch):
         res.error = refused
         return res
     powers, unknown = power_names(powers)
@@ -1069,12 +1154,13 @@ def run(language: str, code: str, workspace: str, *, files: dict[str, str] | Non
         run_in = _run_docker if use == "docker" else _run_apple
         as_root, caps = run_as(use, root, powers)
         image, program = image_for(lang, system)
-        in_box = bool(box) and (box_layer(box, image).exists() if use == "apple"
+        in_box = bool(box) and (box_layer(box, image, arch).exists() if use == "apple"
                                 else _docker_has(docker_box_tag(box, image)))
-        with _box_lock(box if in_box and use == "apple" else "", image):
+        with _box_lock(box if in_box and use == "apple" else "", image, arch):
             res = run_in(res, image, program, script, ws, writable, stdin=stdin, network=network,
                          memory_mb=memory_mb, timeout=max(1.0, min(float(timeout or DEFAULT_TIMEOUT), MAX_TIMEOUT)),
-                         as_root=as_root, caps=caps, box=box if in_box else "")
+                         as_root=as_root, caps=caps, box=box if in_box else "",
+                         **({"arch": arch} if use == "apple" else {}))
         if system is not None and "failed to find target executable" in res.error:
             # (the helper says so before the program starts; Docker gives exit code 127)
             res.error = (f"{program} is not in {system.name} yet: ask for it with install_tools (manager "
@@ -1315,7 +1401,7 @@ def _remember_docker_box(box: str, tag: str) -> None:
 
 def _run_apple(res: RunResult, image: str, program: str, script: Path, ws: Path, writable: list[str], *, stdin: str,
                network: bool, memory_mb: int, timeout: float, as_root: bool = False,
-               caps: list[str] = (), box: str = "", keep: bool = False, argv=None) -> RunResult:
+               caps: list[str] = (), box: str = "", keep: bool = False, argv=None, arch: str = "arm64") -> RunResult:
     """`box`: run in the chat's box (its layer); with `keep`, the layer is made if it is not there
     yet (an install). `argv`: run that instead of the program."""
     k = vm_kernel()
@@ -1327,6 +1413,7 @@ def _run_apple(res: RunResult, image: str, program: str, script: Path, ws: Path,
            "--uid", "0" if as_root else str(os.getuid()), "--gid", "0" if as_root else str(os.getgid()),
            *[a for c in caps for a in ("--cap", c)],
            "--memory", str(memory_mb), "--cpus", "2",
+           *(["--platform", "linux/amd64"] if arch == INTEL else []),
            "--timeout", f"{timeout:g}", "--status", str(status),
            "--env", f"HOME={GUEST_WS}", "--env", "TMPDIR=/tmp", "--env", "LANG=C.UTF-8", "--env", "PYTHONUNBUFFERED=1",
            "--env", "PYTHONDONTWRITEBYTECODE=1", "--env", "TERM=dumb"]
@@ -1334,8 +1421,8 @@ def _run_apple(res: RunResult, image: str, program: str, script: Path, ws: Path,
         cmd += ["--share", f]                          # at its own path, so the code names it as the user does
     if network:
         cmd += ["--network"]
-    if box and (keep or box_layer(box, image).exists()):
-        cmd += ["--layer", str(box_layer(box, image))]
+    if box and (keep or box_layer(box, image, arch).exists()):
+        cmd += ["--layer", str(box_layer(box, image, arch))]
         if not keep:
             res.note = (res.note + "; " if res.note else "") + "in this chat's box"
     cmd += ["--", *(argv or [program, _in_guest(script, ws)])]
@@ -1378,7 +1465,7 @@ def _run_apple(res: RunResult, image: str, program: str, script: Path, ws: Path,
     lines = "".join(err).splitlines(keepends=True)
     mine = [ln for ln in lines if ln.startswith("aiconsole-vm:")]
     if any("fetching" in ln for ln in mine):
-        res.note = (res.note + "; " if res.note else "") + f"fetched {image} first"
+        res.note = (res.note + "; " if res.note else "") + f"fetched {image}{' (Intel)' if arch == INTEL else ''} first"
     if done.get("error"):
         res.error = "the Apple container could not run it: " + str(done["error"])[:300]
         return res

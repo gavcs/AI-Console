@@ -9,10 +9,13 @@
 //
 //   aiconsole-vm check
 //       Prints "ok" when this Mac can run it (macOS 26 or later, Apple silicon).
+//   aiconsole-vm rosetta
+//       Prints "installed", "not installed" or "unsupported": whether Rosetta can run Intel
+//       (x86_64) Linux programs in the VMs. Never installs it (that asks the user, in macOS).
 //   aiconsole-vm run --root DIR --kernel FILE --init IMAGE --image IMAGE --workdir DIR
 //                    [--workspace DIR] [--share DIR]... [--layer FILE] [--env NAME=VALUE]... [--memory MB] [--cpus N]
 //                    [--timeout SECONDS] [--network] [--uid N] [--gid N] [--cap NAME]...
-//                    [--status FILE]
+//                    [--platform linux/amd64] [--rosetta] [--status FILE]
 //                    -- PROGRAM [ARGS...]
 //       --root      where images and their unpacked file systems are kept
 //       --kernel    the Linux kernel (vmlinux) to boot
@@ -28,6 +31,11 @@
 //                   every box. Without it, each run starts from the image, read-only.
 //       --cap       a Linux capability the program gets, e.g. NET_RAW (none without it).
 //                   For a user other than root they are ambient, so they survive exec.
+//       --platform  linux/amd64: the image's Intel variant, run through Rosetta (implies
+//                   --rosetta). Kept in a store of its own (--root/amd64), so it never mixes
+//                   with the same image's Apple-silicon variant. Default: linux/arm64.
+//       --rosetta   Rosetta in the VM: Intel (x86_64) Linux programs run, emulated. Fails
+//                   (and does not install it) when Rosetta is not installed on this Mac.
 //       --status    a JSON file written at the end: exit code, whether the time
 //                   limit stopped it, an error
 //   aiconsole-vm fetch-kernel --url URL --digest sha256:HEX [--member PATH] --out FILE
@@ -48,6 +56,7 @@ import ContainerizationOS
 import ContainerizationEXT4
 import SystemPackage
 import Foundation
+import Virtualization
 
 // MARK: - arguments
 
@@ -69,6 +78,8 @@ struct Options {
     var caps: [String] = []
     var layer = ""
     var status = ""
+    var amd64 = false
+    var rosetta = false
     var command: [String] = []
 }
 
@@ -105,6 +116,13 @@ func parse(_ args: [String]) -> Options {
         case "--cap": o.caps.append(value())
         case "--layer": o.layer = value()
         case "--status": o.status = value()
+        case "--rosetta": o.rosetta = true
+        case "--platform":
+            switch value() {
+            case "linux/amd64", "amd64": o.amd64 = true; o.rosetta = true
+            case "linux/arm64", "arm64": o.amd64 = false
+            case let other: fail("unknown platform \(other): linux/arm64 or linux/amd64")
+            }
         case "--":
             o.command = Array(args[(i + 1)...])
             i = args.count
@@ -163,32 +181,64 @@ func writeStatus(_ path: String, _ fields: [String: Any]) {
 
 // MARK: - run
 
-/// `reference` from the store, fetched (for this Mac's platform only) the first time.
-func local(_ store: ImageStore, _ reference: String) async throws -> Containerization.Image {
+/// A run refused before it starts, with why (written to --status as its error).
+struct Refused: Error, CustomStringConvertible {
+    let description: String
+    init(_ why: String) { description = why }
+}
+
+let arm64 = Platform(arch: "arm64", os: "linux")
+let amd64 = Platform(arch: "amd64", os: "linux")
+
+/// `reference` from the store, fetched (for `platform` only) the first time.
+func local(_ store: ImageStore, _ reference: String,
+           platform: Platform = arm64) async throws -> Containerization.Image {
     if let image = try? await store.get(reference: reference) {
         return image
     }
-    FileHandle.standardError.write(Data("aiconsole-vm: fetching \(reference) (first run)\n".utf8))
-    return try await store.pull(reference: reference, platform: Platform(arch: "arm64", os: "linux"))
+    let which = platform == amd64 ? " (Intel)" : ""
+    FileHandle.standardError.write(Data("aiconsole-vm: fetching \(reference)\(which) (first run)\n".utf8))
+    return try await store.pull(reference: reference, platform: platform)
 }
 
-/// A chat's box: the image unpacked once (shared by every box, read-only) and the chat's own
-/// layer over it (made empty the first time), which keeps what its runs change.
-func box(store root: String, image: Containerization.Image, reference: String,
-         layer: String) async throws -> (Containerization.Mount, Containerization.Mount) {
+/// Whether Rosetta can run Intel programs in the VMs; it is never installed from here.
+func rosettaState() -> String {
+    #if arch(arm64)
+    switch VZLinuxRosettaDirectoryShare.availability {
+    case .installed: return "installed"
+    case .notInstalled: return "not installed"
+    default: return "unsupported"
+    }
+    #else
+    return "unsupported"
+    #endif
+}
+
+/// `image` unpacked once into --root/bases (for `platform`), shared read-only by every run.
+func base(store root: String, image: Containerization.Image, reference: String,
+          platform: Platform) async throws -> URL {
     let fm = FileManager.default
     let bases = URL(fileURLWithPath: root).appendingPathComponent("bases")
     try fm.createDirectory(at: bases, withIntermediateDirectories: true)
-    let name = image.digest.replacingOccurrences(of: ":", with: "-")
+    let name = image.digest.replacingOccurrences(of: ":", with: "-") + (platform == amd64 ? "-amd64" : "")
     let base = bases.appendingPathComponent("\(name).ext4")
     if !fm.fileExists(atPath: base.path) {
         FileHandle.standardError.write(Data("aiconsole-vm: preparing \(reference) for boxes (once)\n".utf8))
         let part = bases.appendingPathComponent("\(name).\(UUID().uuidString.prefix(8)).part")
-        _ = try await EXT4Unpacker(capacityInBytes: 4.gib()).unpack(image, for: .current, at: part)
+        _ = try await EXT4Unpacker(capacityInBytes: 4.gib()).unpack(image, for: platform, at: part)
         if (try? fm.moveItem(at: part, to: base)) == nil {   // another run made it meanwhile
             try? fm.removeItem(at: part)
         }
     }
+    return base
+}
+
+/// A chat's box: the image unpacked once (shared by every box, read-only) and the chat's own
+/// layer over it (made empty the first time), which keeps what its runs change.
+func box(store root: String, image: Containerization.Image, reference: String, layer: String,
+         platform: Platform = arm64) async throws -> (Containerization.Mount, Containerization.Mount) {
+    let fm = FileManager.default
+    let base = try await base(store: root, image: image, reference: reference, platform: platform)
     if !fm.fileExists(atPath: layer) {
         try fm.createDirectory(at: URL(fileURLWithPath: layer).deletingLastPathComponent(),
                                withIntermediateDirectories: true)
@@ -210,10 +260,22 @@ func run(_ o: Options) async -> Int32 {
         FileHandle.standardError.write(Data("aiconsole-vm: starting\n".utf8))
         // Only the images' Linux-on-Apple-silicon variants (a plain pull takes every platform's).
         let store = try ImageStore(path: URL(fileURLWithPath: o.root))
+        if o.rosetta {
+            // (asked first: the library would otherwise ask macOS to install it, a dialog for the user)
+            let state = rosettaState()
+            if state != "installed" {
+                throw Refused(state == "not installed"
+                    ? "Rosetta is not installed on this Mac: install it (softwareupdate --install-rosetta) to run Intel programs"
+                    : "this Mac can't run Intel programs in its VMs (no Rosetta)")
+            }
+        }
         _ = try await local(store, o.initImage)
-        let image = try await local(store, o.image)
+        // An Intel image lives in a store of its own: a reference names one variant per store.
+        let imageRoot = o.amd64 ? URL(fileURLWithPath: o.root).appendingPathComponent("amd64").path : o.root
+        let imageStore = o.amd64 ? try ImageStore(path: URL(fileURLWithPath: imageRoot)) : store
+        let image = try await local(imageStore, o.image, platform: o.amd64 ? amd64 : arm64)
         var manager = try await ContainerManager(
-            kernel: kernel, initfsReference: o.initImage, imageStore: store, network: nil)
+            kernel: kernel, initfsReference: o.initImage, imageStore: store, network: nil, rosetta: o.rosetta)
         let id = "aiconsole-" + UUID().uuidString.prefix(8).lowercased()
         let memory = o.memoryMB.mib()
         let resources = VMResources(cpus: o.cpus, memoryInBytes: memory + VMResources.guestMemoryOverhead)
@@ -259,7 +321,34 @@ func run(_ o: Options) async -> Int32 {
             }
         }
         let container: LinuxContainer
-        if o.layer.isEmpty {
+        if o.amd64 {
+            // The library builds containers from the image's Apple-silicon variant only: an Intel
+            // one is built here, from its own unpacked file system, in a VM with Rosetta.
+            let vmm = VZVirtualMachineManager(
+                kernel: kernel,
+                initialFilesystem: .block(format: "ext4", source: URL(fileURLWithPath: o.root)
+                    .appendingPathComponent("initfs.ext4").path, destination: "/", options: ["ro"]),
+                rosetta: true)
+            let imageConfig = try await image.config(for: amd64).config
+            let rootfs: Containerization.Mount
+            var upper: Containerization.Mount? = nil
+            if o.layer.isEmpty {
+                rootfs = .block(format: "ext4", source: try await base(store: imageRoot, image: image,
+                                reference: o.image, platform: amd64).path, destination: "/", options: ["ro"])
+            } else {
+                let (b, l) = try await box(store: imageRoot, image: image, reference: o.image, layer: o.layer,
+                                           platform: amd64)
+                rootfs = b
+                upper = l
+            }
+            container = try LinuxContainer(id, rootfs: rootfs, writableLayer: upper, vmm: vmm, vm: resources) {
+                config in
+                if let imageConfig {
+                    config.process = .init(from: imageConfig)
+                }
+                try configure(&config)
+            }
+        } else if o.layer.isEmpty {
             container = try await manager.create(id, image: image, rootfsSizeInBytes: 4.gib(), readOnly: true,
                                                  networking: false, vm: resources, configuration: configure)
         } else {
@@ -421,6 +510,9 @@ case "check":
     print("needs a Mac with Apple silicon")
     exit(1)
     #endif
+case "rosetta":
+    print(rosettaState())
+    exit(0)
 case "fetch-kernel":
     exit(await fetchKernel(Array(args.dropFirst())))
 case "run":

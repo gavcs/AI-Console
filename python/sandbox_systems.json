@@ -1,5 +1,5 @@
 {
-  "about": "The Linux systems a chat's sandbox runs can use (sandbox.py systems()). Only official images, for Apple silicon (linux/arm64). Add your own in sandbox_systems.json in the app's data folder, in the same form: id, name, image, manager (apt, apk, dnf, zypper or pacman), source (where its packages come from, shown before an install), shell (bash or sh), about.",
+  "about": "The Linux systems a chat's sandbox runs can use (sandbox.py systems()). Only official images, for Apple silicon (linux/arm64), except one whose arch is x86_64 (Intel only: run through Rosetta). Add your own in sandbox_systems.json in the app's data folder, in the same form: id, name, image, manager (apt, apk, dnf, zypper or pacman), source (where its packages come from, shown before an install), shell (bash or sh), about, and arch (x86_64 for an Intel-only image).",
   "systems": [
     {"id": "kali", "name": "Kali Linux", "image": "kalilinux/kali-rolling:latest", "manager": "apt",
      "source": "Kali's package servers (http.kali.org)", "shell": "bash",
@@ -18,6 +18,9 @@
      "about": "Fedora's latest release (Red Hat family: dnf, rpm)."},
     {"id": "opensuse", "name": "openSUSE Tumbleweed", "image": "opensuse/tumbleweed:latest", "manager": "zypper",
      "source": "openSUSE's servers (download.opensuse.org)", "shell": "bash",
-     "about": "openSUSE's rolling release (zypper, rpm)."}
+     "about": "openSUSE's rolling release (zypper, rpm)."},
+    {"id": "arch", "name": "Arch Linux (Intel)", "image": "archlinux:latest", "manager": "pacman",
+     "source": "Arch Linux's mirrors (geo.mirror.pkgbuild.com)", "shell": "bash", "arch": "x86_64",
+     "about": "Arch's official image is Intel (x86_64) only: it runs through Rosetta, slower than the others, in Apple containers only."}
   ]
 }

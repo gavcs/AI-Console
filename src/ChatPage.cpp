@@ -2492,10 +2492,13 @@ void ChatPage::drawRunCode() {
             for (const QJsonValue &v : QJsonDocument::fromJson(f.readAll()).array()) {
                 const QJsonObject o = v.toObject();
                 const QString sys = o.value("system").toString();
+                const bool intel = o.value("arch").toString() == QLatin1String("x86_64");
+                QString where = sys.isEmpty() ? QString() : systemNames.value(sys, sys);
+                if (intel && !where.contains(QLatin1String("Intel")))
+                    where += where.isEmpty() ? QStringLiteral("Intel") : QStringLiteral(", Intel");
                 for (const QJsonValue &pk : o.value("packages").toArray()) {
-                    const QString item = sys.isEmpty() ? pk.toString()
-                                                       : QStringLiteral("%1 (%2)").arg(pk.toString(),
-                                                                                       systemNames.value(sys, sys));
+                    const QString item = where.isEmpty() ? pk.toString()
+                                                         : QStringLiteral("%1 (%2)").arg(pk.toString(), where);
                     if (!installed.contains(item))
                         installed << item;
                 }

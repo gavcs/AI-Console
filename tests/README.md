@@ -72,7 +72,10 @@ Requires the same toolchain as the app (Qt 6 via Homebrew, `clang++`) plus a
   aren't safe left out, full image names, each system's own package manager
   and box, sh where there is no bash, the shell's state in bash and POSIX sh,
   the System line on a card, a system set for the chat that the model can't
-  change, refused in Seatbelt). The chat page's cards (the
+  change, refused in Seatbelt); emulation (an Intel run asks the helper for
+  the image's Intel variant with a box of its own, an Intel-only system always
+  runs as Intel, refused without Rosetta, in Docker and in Seatbelt, the CPU
+  line on a card, an unknown CPU pointed to QEMU). The chat page's cards (the
   permission lines, Always, Allow all, Ask again, an install's card, the box
   and Reset box, the System picker and its note to the model, folding) are checked in
   `session_driver.cpp`. Docker and Apple containers are checked through

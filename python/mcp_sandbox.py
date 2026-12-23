@@ -101,6 +101,10 @@ mcp = FastMCP("sandbox", log_level="WARNING", instructions=(
     "(list_systems: Kali Linux, Ubuntu, Alpine, Fedora ...), which every run, shell, job and install then "
     "uses; each system has its own box, so install into the one you will run in. The user may set one "
     "system for the chat: then every run uses it. "
+    "Programs for other CPUs: `arch: \"x86_64\"` runs the system's Intel variant through Rosetta (an Intel "
+    "binary, an x86-only tool; slower, with a box of its own); for ARM 32-bit, MIPS, RISC-V or PowerPC "
+    "programs, install qemu-user (apt) and run them with qemu-<cpu> (e.g. qemu-mipsel ./a.out, with -L and "
+    "the cross libc, e.g. libc6-mipsel-cross, if they are not static). "
     "For step-by-step work use run_shell: each command starts in the folder the last one ended in, with "
     "the variables it exported. For something long (a listener, a scan) use start_job, then job_output "
     "to see how it is going, and stop_job when done. The user has no way to run code in this sandbox themselves: when they ask "
@@ -156,6 +160,15 @@ def pick_system(asked: str) -> tuple[bool, "sandbox.System | None", str]:
         return True, chosen, ""
     found, why = sandbox.find_system(asked)
     return False, found, why
+
+
+def pick(system: str, arch: str) -> tuple[bool, "sandbox.System | None", str, str]:
+    """pick_system() and the CPU: (set for the chat?, system, arch, why it can't ("" if it can))."""
+    fixed, chosen, why = pick_system(system)
+    if why:
+        return fixed, chosen, sandbox.NATIVE, why
+    arch, why = sandbox.pick_arch(arch, chosen)
+    return fixed, chosen, arch, why
 
 
 def always_asks(request: dict) -> str:
@@ -257,7 +270,8 @@ def _inside(rel: str) -> Path:
 @mcp.tool()
 def run_code(language: str, code: str, purpose: str = "", files: dict[str, str] | None = None,
              stdin: str = "", timeout_seconds: int = sandbox.DEFAULT_TIMEOUT, network: bool = False,
-             folder: str = "", root: bool = False, powers: list[str] | None = None, system: str = "") -> str:
+             folder: str = "", root: bool = False, powers: list[str] | None = None, system: str = "",
+             arch: str = "") -> str:
     """Run a program in the sandbox, once the user approves it. Returns its output and exit code.
 
     language: python, bash, sh, zsh, javascript (Node), ruby or perl (what this Mac has).
@@ -274,42 +288,44 @@ def run_code(language: str, code: str, purpose: str = "", files: dict[str, str] 
         net_bind_service (ports below 1024). In Docker these make the run root.
     system: a Linux system to run in (list_systems), e.g. kali; leave it out for the standard image.
         The language's program must be in it (a system starts small: install python3 first).
+    arch: x86_64 to run the system's Intel variant (through Rosetta: Intel binaries, x86-only
+        tools), with a box of its own; leave it out for this Mac's own (arm64).
     """
     return _run(language, code, purpose, files=files, stdin=stdin, timeout_seconds=timeout_seconds,
-                network=network, folder=folder, root=root, powers=powers, system=system)
+                network=network, folder=folder, root=root, powers=powers, system=system, arch=arch)
 
 
 @mcp.tool()
 def run_shell(command: str, purpose: str = "", timeout_seconds: int = sandbox.DEFAULT_TIMEOUT,
               network: bool = False, folder: str = "", root: bool = False, powers: list[str] | None = None,
-              system: str = "") -> str:
+              system: str = "", arch: str = "") -> str:
     """Run a bash command (sh in a system without bash) in this chat's shell, once the user approves it: it starts in the folder
     the last one ended in, with the variables it exported (use `export`), so you can work step by
     step (cd into a folder, set a variable, run a tool you installed). Each command still runs in
     a sandbox of its own, with only what it is allowed; background processes end with it (use
-    start_job for long ones). Same options as run_code, system included.
+    start_job for long ones). Same options as run_code, system and arch included.
     """
     cwd = sandbox.shell_cwd(str(WORKSPACE))
     fixed, chosen, why = pick_system(system)
     return _run(sandbox.shell_language(chosen) if not why else "bash", sandbox.shell_script(command), purpose,
                 timeout_seconds=timeout_seconds, network=network, folder=folder, root=root, powers=powers,
-                shown=command, kind="shell", cwd=cwd, system=system)
+                shown=command, kind="shell", cwd=cwd, system=system, arch=arch)
 
 
 def _run(language: str, code: str, purpose: str = "", *, files: dict[str, str] | None = None, stdin: str = "",
          timeout_seconds: int = sandbox.DEFAULT_TIMEOUT, network: bool = False, folder: str = "",
          root: bool = False, powers: list[str] | None = None, shown: str | None = None, kind: str = "",
-         cwd: str = "", system: str = "") -> str:
+         cwd: str = "", system: str = "", arch: str = "") -> str:
     """run_code and run_shell: ask, run, report. `shown`: what the user sees as the code (the
     shell's command, not its wrapper)."""
     lang = sandbox.language_name(language)
-    fixed, chosen, why = pick_system(system)
+    fixed, chosen, cpu, why = pick(system, arch)
     if why:
         return f"NOT RUN: {why}"
     use, why = sandbox.choose(BACKEND, lang)
     if not use:
         return f"NOT RUN: {why}"
-    if refused := sandbox.system_refused(use, chosen):
+    if refused := sandbox.system_refused(use, chosen) or sandbox.arch_refused(use, cpu):
         return f"NOT RUN: {refused}"
     if use == "seatbelt" and sandbox.program_for(lang) is None:
         return f"NOT RUN: {language!r} is not available. This Mac has: {', '.join(sandbox.languages())}"
@@ -328,19 +344,20 @@ def _run(language: str, code: str, purpose: str = "", *, files: dict[str, str] |
         return f"NOT RUN: {refused}"
     timeout = max(1, min(int(timeout_seconds or sandbox.DEFAULT_TIMEOUT), sandbox.MAX_TIMEOUT))
     shown = code if shown is None else shown
-    name = sandbox.kind(BACKEND, lang, chosen)
-    request = {"language": lang, "code": shown[:CODE_SHOWN], "code_cut": len(shown) > CODE_SHOWN,
+    name = sandbox.kind(BACKEND, lang, chosen, cpu)
+    request = {"language": lang, "arch": cpu, "code": shown[:CODE_SHOWN], "code_cut": len(shown) > CODE_SHOWN,
                "purpose": purpose.strip()[:500], "files": sorted((files or {}).keys())[:50],
                "network": bool(network), "folder": folder, "root": root, "powers": names, "use": use,
                "timeout": timeout, "sandbox": name, "system": chosen.id if chosen else "",
                "permissions": sandbox.permissions(use, name, network=bool(network), folder=folder, root=root,
                                                   powers=names, timeout=timeout, system=chosen,
-                                                  image=sandbox.image_for(lang, chosen)[0], fixed=fixed)}
+                                                  image=sandbox.image_for(lang, chosen)[0], fixed=fixed,
+                                                  arch=cpu)}
     if kind:
         request["kind"] = kind
     if kind == "shell":
         request["cwd"] = cwd
-        request["permissions"].insert(2 if chosen or fixed else 1, {"label": "Starts in", "warn": False,
+        request["permissions"].insert(1 + bool(chosen or fixed) + (cpu == sandbox.INTEL), {"label": "Starts in", "warn": False,
                                           "value": f"{cwd} (the shell's folder: where the last command ended)"})
     allowed, how, rid = ask(request)
     if not allowed:
@@ -348,11 +365,11 @@ def _run(language: str, code: str, purpose: str = "", *, files: dict[str, str] |
     else:
         res = sandbox.run(lang, code, str(WORKSPACE), files=files, stdin=stdin, timeout=request["timeout"],
                           network=bool(network), folder=folder, backend=BACKEND, root=root, powers=names,
-                          box=BOX, system=chosen)
+                          box=BOX, system=chosen, arch=cpu)
         report = sandbox.report(res, network=bool(network), folder=folder, note=how, root=root, powers=names)
     with _recent_lock:
         RECENT.append({"when": time.strftime("%H:%M:%S"), "language": ("shell" if kind == "shell" else lang) +
-                       (f" ({chosen.id})" if chosen else ""),
+                       (f" ({chosen.id})" if chosen else "") + (" (Intel)" if cpu == sandbox.INTEL else ""),
                        "purpose": request["purpose"], "report": report})
     report = reset_note() + report
     if rid and APPROVALS is not None and allowed:
@@ -382,14 +399,14 @@ def _watch(job: "sandbox.Job") -> None:
 
 @mcp.tool()
 def start_job(command: str, purpose: str = "", timeout_minutes: int = 30, network: bool = False,
-              root: bool = False, powers: list[str] | None = None, system: str = "") -> str:
+              root: bool = False, powers: list[str] | None = None, system: str = "", arch: str = "") -> str:
     """Start a long bash command (sh in a system without bash) in the background, once the user approves it: a listener, a scan,
     a build. Returns its job id at once; read its output with job_output, end it with stop_job.
     It starts in the chat's shell's folder, with its exported variables, and sees what was
     installed in the box. timeout_minutes: it is stopped after this long (at most 240). network,
-    root, powers, system: as for run_code. Only in an Apple container or Docker.
+    root, powers, system, arch: as for run_code. Only in an Apple container or Docker.
     """
-    fixed, chosen, why = pick_system(system)
+    fixed, chosen, cpu, why = pick(system, arch)
     if why:
         return f"NOT STARTED: {why}"
     shell = sandbox.shell_language(chosen)
@@ -402,14 +419,16 @@ def start_job(command: str, purpose: str = "", timeout_minutes: int = 30, networ
     names, unknown = sandbox.power_names(powers)
     if unknown:
         return f"NOT STARTED: unknown powers {', '.join(unknown)}. The ones there are: {', '.join(sandbox.POWERS)}"
+    if refused := sandbox.arch_refused(use, cpu):
+        return f"NOT STARTED: {refused}"
     timeout = max(60, min(int(timeout_minutes or 30) * 60, sandbox.MAX_JOB_TIMEOUT))
     cwd = sandbox.shell_cwd(str(WORKSPACE))
-    name = sandbox.kind(BACKEND, shell, chosen)
+    name = sandbox.kind(BACKEND, shell, chosen, cpu)
     perms = sandbox.job_permissions(use, name, network=bool(network), root=bool(root), powers=names, timeout=timeout,
-                                    system=chosen, fixed=fixed)
-    perms.insert(2 if chosen or fixed else 1, {"label": "Starts in", "value": f"{cwd} (the shell's folder)",
+                                    system=chosen, fixed=fixed, arch=cpu)
+    perms.insert(1 + bool(chosen or fixed) + (cpu == sandbox.INTEL), {"label": "Starts in", "value": f"{cwd} (the shell's folder)",
                                                "warn": False})
-    request = {"kind": "job", "language": shell, "sandbox": name, "system": chosen.id if chosen else "", "code": command[:CODE_SHOWN], "code_cut": len(command) > CODE_SHOWN,
+    request = {"kind": "job", "language": shell, "sandbox": name, "system": chosen.id if chosen else "", "arch": cpu, "code": command[:CODE_SHOWN], "code_cut": len(command) > CODE_SHOWN,
                "purpose": purpose.strip()[:500], "files": [], "network": bool(network), "folder": "",
                "root": bool(root), "powers": names, "use": use, "timeout": timeout, "cwd": cwd,
                "permissions": perms}
@@ -420,7 +439,7 @@ def start_job(command: str, purpose: str = "", timeout_minutes: int = 30, networ
         job_id = "job-" + uuid.uuid4().hex[:6]
         job, why = sandbox.start_job(job_id, command, str(WORKSPACE), JOBS_DIR, box=BOX, backend=BACKEND,
                                      network=bool(network), root=bool(root), powers=names, timeout=timeout,
-                                     system=chosen)
+                                     system=chosen, arch=cpu)
         if not job:
             report = f"sandbox: {name}\nNOT STARTED: {why}"
         else:
@@ -518,7 +537,7 @@ def reset_note() -> str:
             "if you need a tool again.\n")
 
 
-def _note_installed(manager: str, packages: list[str], system: str = "") -> None:
+def _note_installed(manager: str, packages: list[str], system: str = "", arch: str = "arm64") -> None:
     """What the box has, for the chat to show (<box>/installed.json)."""
     f = Path(BOX) / "installed.json"
     try:
@@ -526,14 +545,14 @@ def _note_installed(manager: str, packages: list[str], system: str = "") -> None
     except (OSError, ValueError):
         done = []
     done.append({"manager": manager, "packages": packages, "when": time.strftime("%Y-%m-%d %H:%M"),
-                 **({"system": system} if system else {})})
+                 **({"system": system} if system else {}), **({"arch": arch} if arch == sandbox.INTEL else {})})
     with contextlib.suppress(OSError):
         Path(BOX).mkdir(parents=True, exist_ok=True)
         _write_json(f, done)
 
 
 @mcp.tool()
-def install_tools(manager: str, packages: list[str], purpose: str = "", system: str = "") -> str:
+def install_tools(manager: str, packages: list[str], purpose: str = "", system: str = "", arch: str = "") -> str:
     """Ask the user to install tools in this chat's box, so later runs can use them. Returns how it went.
 
     manager: in the standard images: apt (Debian packages: nmap, binwalk, gdb, radare2 ...; for
@@ -541,6 +560,7 @@ def install_tools(manager: str, packages: list[str], purpose: str = "", system: 
         packages; for javascript runs). In a system: its own manager (list_systems: apt, apk,
         dnf, zypper or pacman), or pip and npm once python3 or node is installed in it.
     system: install into that system's box (list_systems); leave it out for the standard images.
+    arch: x86_64 to install into the Intel variant's box (as run_code's arch).
     packages: plain package names, optionally with a version (apt: name=version, pip: name==1.2,
         npm: name@1.2). No web addresses, paths or options.
     purpose: one line for the user: what the tools are for.
@@ -551,7 +571,7 @@ def install_tools(manager: str, packages: list[str], purpose: str = "", system: 
     if isinstance(packages, str):
         packages = packages.replace(",", " ").split()
     packages = [str(p).strip() for p in packages or [] if str(p).strip()]
-    fixed, chosen, why = pick_system(system)
+    fixed, chosen, cpu, why = pick(system, arch)
     if why:
         return f"NOT INSTALLED: {why}"
     if refused := sandbox.install_refused(manager, packages, chosen):
@@ -561,27 +581,30 @@ def install_tools(manager: str, packages: list[str], purpose: str = "", system: 
     if use not in ("apple", "docker"):
         return ("NOT INSTALLED: installing tools needs an Apple container or Docker; this chat's runs use "
                 "macOS Seatbelt" if use == "seatbelt" else f"NOT INSTALLED: {why}")
-    name = sandbox.kind(BACKEND, lang, chosen)
+    if refused := sandbox.arch_refused(use, cpu):
+        return f"NOT INSTALLED: {refused}"
+    name = sandbox.kind(BACKEND, lang, chosen, cpu)
     command = sandbox.install_command(manager, packages, chosen)
     request = {"kind": "install", "language": lang, "manager": manager, "packages": packages,
-               "sandbox": name, "system": chosen.id if chosen else "",
+               "sandbox": name, "system": chosen.id if chosen else "", "arch": cpu,
                "code": command, "code_cut": False, "purpose": purpose.strip()[:500], "files": [],
                "network": True, "folder": "", "root": True, "powers": [], "use": use,
                "timeout": sandbox.INSTALL_TIMEOUT,
                "permissions": sandbox.install_permissions(use, name, manager, packages, system=chosen,
-                                                          fixed=fixed)}
+                                                          fixed=fixed, arch=cpu)}
     allowed, how, rid = ask(request)
     what = f"{manager}: {', '.join(packages)}"
     if not allowed:
         report = f"sandbox: {name}\nNOT INSTALLED ({what}): {how}"
     else:
-        res = sandbox.install(manager, packages, str(WORKSPACE), BOX, backend=BACKEND, system=chosen)
+        res = sandbox.install(manager, packages, str(WORKSPACE), BOX, backend=BACKEND, system=chosen, arch=cpu)
         report = sandbox.report(res, network=True, root=True, note=how)
         if not res.error:
             ok = res.exit_code == 0 and not res.stopped
             if ok:
-                _note_installed(manager, packages, chosen.id if chosen else "")
-            box = f"the {chosen.name} box" if chosen else "this chat's box"
+                _note_installed(manager, packages, chosen.id if chosen else "", cpu)
+            box = (f"the {chosen.name} box" if chosen else "this chat's box") + \
+                (" (its Intel variant's)" if cpu == sandbox.INTEL and not (chosen and chosen.arch == sandbox.INTEL) else "")
             report += ("\n" + (f"INSTALLED ({what}) in {box}: later runs can use it."
                                if ok else f"THE INSTALL FAILED ({what}): see its output above."))
     report = reset_note() + report
@@ -607,7 +630,14 @@ def list_systems() -> str:
                  "installs with apt, pip or npm). The default.")
     for s in sandbox.systems().values():
         lines.append(f"{s.id}: {s.name} ({s.image}) · installs with {s.manager} · shell {s.shell}"
+                     + (" · Intel (x86_64) only, through Rosetta" if s.arch == sandbox.INTEL else "")
                      + (f" · {s.about}" if s.about else "") + (" · added by the user" if s.own else ""))
+    rosetta = sandbox.rosetta_state()
+    lines.append("Any of them can also run as Intel (x86_64), through Rosetta, with arch=\"x86_64\": "
+                 + {"installed": "Rosetta is installed.",
+                    "not installed": "but Rosetta is not installed on this Mac (the user can install it)."}
+                 .get(rosetta, "not on this Mac.")
+                 + " Other CPUs (ARM 32-bit, MIPS, RISC-V, PowerPC): install qemu-user and use qemu-<cpu>.")
     return "\n".join(lines)
 
 

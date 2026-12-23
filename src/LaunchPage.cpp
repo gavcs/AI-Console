@@ -38,6 +38,23 @@
 #include "ServerDialog.h"
 #include "Style.h"
 
+// The plugin a server's location needs (its name), and why it can't serve now ("" if it can).
+static std::pair<QString, QString> neededPlugin(const QString &server, const QString &locationId) {
+    for (const ServerConfig &s : mcp::load()) {
+        if (s.name != server || s.locations.isEmpty())
+            continue;
+        const LocationConfig *loc = &s.locations.first();
+        for (const LocationConfig &l : s.locations)
+            if (l.id == locationId)
+                loc = &l;
+        const QString id = mcp::pluginNeeded(*loc);
+        QString pluginName;
+        const QString why = mcp::pluginMissing(id, &pluginName);
+        return {id.isEmpty() ? QString() : pluginName, why};
+    }
+    return {};
+}
+
 namespace {
 constexpr int     kProbeIntervalMs = 2000;
 const char        kGreenDot[] = "<span style='color:#2e9e44'>●</span>";
@@ -752,6 +769,10 @@ void LaunchPage::layoutToolRows() {
         label->setObjectName("toolName");
         label->setMinimumWidth(nameWidth);
         label->setToolTip(tool->description.isEmpty() ? name : QStringLiteral("%1 — %2").arg(name, tool->description));
+        if (const QString plugin = neededPlugin(name, row.location).first; !plugin.isEmpty()) {
+            label->setText(label->text() + QStringLiteral(" ◆"));
+            label->setToolTip(label->toolTip() + QStringLiteral("\nUses the %1 plugin (◆).").arg(plugin));
+        }
 
         // Where it runs, in a word ("Local", "Remote"): the rest of a location's
         // label ("Local · Ghidra on this Mac") repeats the name, so it is in the tooltip.
@@ -1357,11 +1378,28 @@ void LaunchPage::setToolStatus(const QString &name, bool up) {
     ToolRow &row = m_tools[name];
     const McpTool *tool = commands::findTool(name);
     const ToolLocation *loc = tool ? tool->location(toolLocationId(name)) : nullptr;
+    // A server made from a plugin's preset needs the plugin: said on its row, with ⚠ if it can't.
+    const auto [plugin, missing] = neededPlugin(name, toolLocationId(name));
+    const auto pluginNote = [&, plugin = plugin, missing = missing] {
+        if (!row.status || plugin.isEmpty())
+            return;
+        if (!missing.isEmpty()) {
+            row.status->setText(QStringLiteral("%1 ⚠ needs the %2 plugin: %3")
+                                    .arg(kRedDot, plugin.toHtmlEscaped(), missing.toHtmlEscaped()));
+            row.status->setToolTip(QStringLiteral("This server runs files of the %1 plugin. Settings → Plugins "
+                                                  "installs it or turns it on.").arg(plugin));
+        } else {
+            row.status->setToolTip((row.status->toolTip().isEmpty() ? QString() : row.status->toolTip() + '\n') +
+                                   QStringLiteral("Uses the %1 plugin.").arg(plugin));
+        }
+    };
     if (!loc || loc->healthUrl.isEmpty()) {   // the MCP server is the tool; nothing to run first
         row.up = true;
         if (row.status) {
             row.status->setText(QStringLiteral("%1 starts with the session").arg(kGreenDot));
+            row.status->setToolTip(QString());
             row.button->hide();
+            pluginNote();
         }
         return;
     }
@@ -1375,4 +1413,5 @@ void LaunchPage::setToolStatus(const QString &name, bool up) {
     row.status->setToolTip(QStringLiteral("%1 service at %2").arg(loc->label, addr));
     row.button->setText(up ? "Log" : "Start");
     row.button->setVisible(up || loc->start.isValid());
+    pluginNote();
 }

@@ -342,8 +342,9 @@ warnings, and whether it has a program.
 
 **Off until turned on.** A plugin installs turned off. Its switches (if any)
 start off too. Plugins that come with the app (in the app's own `plugins/`
-folder, signed with it) are the exception: they start on, can be turned off,
-and can't be removed.
+folder, signed with it) would be the exception: they start on, can be turned
+off, and can't be removed. None does: the Reverse engineering plugin, which
+did for a while, is developed in a repository of its own like any other.
 
 **Presets stay yours.** A server you add from a plugin's preset is saved in
 your MCP servers like any other. Its `${PLUGIN_DIR}` and `${PLUGIN_DATA}`
@@ -414,7 +415,7 @@ Not pluggable, so every plugin can rely on them:
 | Phase | Work |
 |---|---|
 | 0 | **Done.** Inside the app: each sandbox is a `Backend` in `python/sandbox.py` (`BACKENDS`, `AUTO_ORDER`), and what a run may ask for goes by what its backend can do; `include/Contributions.h` is the one place the app takes presets, systems and switches from; the switches are data (`python/sandbox_switches.json`) |
-| 1 | **Done.** Manifest, `plugins.json`, the loader (`include/Plugins.h`), Settings → Plugins (`PluginsPanel`), installing from an archive or a folder, pinning, updates and going back, clashes; the kinds that are nearly free (`tool-server`, `system`, `switch`), fed in through `include/Contributions.h` and, for the code runner, `--plugin`. Ghidra and HexStrike moved from the built-in presets into the first-party Reverse engineering plugin (`plugins/gavcs.reverse-engineering/`). |
+| 1 | **Done.** Manifest, `plugins.json`, the loader (`include/Plugins.h`), Settings → Plugins (`PluginsPanel`), installing from an archive or a folder, pinning, updates and going back, clashes; the kinds that are nearly free (`tool-server`, `system`, `switch`), fed in through `include/Contributions.h` and, for the code runner, `--plugin`. Ghidra and HexStrike moved from the built-in presets into the first-party Reverse engineering plugin, which then moved out of the app into a repository of its own. Servers that need a plugin are marked on the start page. |
 | 2 | The program and the protocol (handshake, events, requests), outside apps, and the RE plugin's kinds (`chat-preset`, `command`, `file-action`, `panel`, `card`, `settings`); the RE workbench is built with them. The Python library and test harness. |
 | 3 | `sandbox-backend`, its probes, then the Windows VM and macOS VM plugins |
 | 4 | The community index, signing, API 1.0 |

@@ -1234,22 +1234,55 @@ static void checkSettings() {
             return ServerConfig{};
         };
         QString why;
-        plugins::Plugin re;
-        const bool hasRe = plugins::find("gavcs.reverse-engineering", &re);
-        const ServerConfig ghidra = presetNamed("ghidra");
-        const QString bridgeArg = ghidra.locations.isEmpty() ? QString() : ghidra.locations.first().args.value(0);
-        check(hasRe && re.origin == "app" && re.usable() && presetNames().contains("hexstrike") &&
-                  ghidra.description.endsWith("(from the Reverse engineering plugin)") &&
-                  bridgeArg == "${PLUGIN:gavcs.reverse-engineering}/ghidra_bridge.py" &&
-                  QFileInfo(mcp::expand(bridgeArg, ghidra.locations.first())).isFile() &&
-                  !presetNames().contains("ghidra-mcp"),
-              "plugins: Reverse engineering comes with the app, on, and its Ghidra and HexStrike presets are offered "
-              "(the bridge found in the plugin's folder)");
-        plugins::setOn("gavcs.reverse-engineering", false, &why);
-        const bool offWhenOff = !presetNames().contains("ghidra");
-        plugins::setOn("gavcs.reverse-engineering", true, &why);
-        check(offWhenOff && presetNames().contains("ghidra") && !plugins::remove("gavcs.reverse-engineering", true, &why),
-              "...turned off, its presets aren't offered; it can be turned off but not removed");
+        check(plugins::all().isEmpty() && !presetNames().contains("ghidra") && !presetNames().contains("hexstrike") &&
+                  presetNames().contains("files"),
+              "plugins: none comes with the app; Ghidra and HexStrike are no longer the app's presets");
+
+        // A plugin that comes with the app (none does now, but the app keeps the way): on, can't be removed.
+        const QString bundled = QDir::cleanPath(paths::dataDir() + "/../bundled-plugins");
+        QDir(bundled).removeRecursively();
+        write(bundled + "/tester.bundled/plugin.json", QJsonDocument(QJsonObject{
+            {"manifest", 1}, {"id", "tester.bundled"}, {"name", "Bundled"}, {"version", "1.0.0"},
+            {"description", "Comes with the app."}, {"author", "tester"}, {"license", "MIT"},
+            {"source", "https://example.com/bundled"}, {"api", "0.1"},
+            {"contributes", QJsonArray{QJsonObject{{"kind", "tool-server"}, {"version", 1}, {"id", "bundled-tool"},
+                                                   {"server", QJsonObject{{"command", "true"}}}}}}}).toJson());
+        qputenv("AI_CONSOLE_PLUGINS_DIR", bundled.toLocal8Bit());
+        plugins::Plugin b;
+        const bool hasBundled = plugins::find("tester.bundled", &b);
+        const ServerConfig bundledTool = presetNamed("bundled-tool");
+        plugins::setOn("tester.bundled", false, &why);
+        const bool offWhenOff = !presetNames().contains("bundled-tool");
+        plugins::setOn("tester.bundled", true, &why);
+        check(hasBundled && b.origin == "app" && b.usable() &&
+                  bundledTool.description == "(from the Bundled plugin)" && offWhenOff &&
+                  presetNames().contains("bundled-tool") && !plugins::remove("tester.bundled", true, &why),
+              "plugins: one that comes with the app is on, its preset offered (marked); off, it isn't; "
+              "it can't be removed");
+        qunsetenv("AI_CONSOLE_PLUGINS_DIR");
+        QDir(bundled).removeRecursively();
+        QFile::remove(plugins::recordPath());
+
+        // Servers that need a plugin: the Ghidra server set up before the plugin moved out of the app.
+        LocationConfig oldGhidra;
+        oldGhidra.command = "python3";
+        oldGhidra.args = QStringList{"${APP_PYTHON}/ghidra_bridge.py", "--bridge-dir", "x"};
+        QString needName;
+        check(mcp::pluginNeeded(oldGhidra) == "gavcs.reverse-engineering" &&
+                  mcp::pluginMissing("gavcs.reverse-engineering", &needName) == "not installed" &&
+                  needName == "Reverse engineering" && mcp::pluginNeeded(LocationConfig{}).isEmpty(),
+              "plugins: a server using the Ghidra bridge's old path needs the Reverse engineering plugin");
+        {
+            QProcess shim;
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert("AI_CONSOLE_DATA_DIR", paths::dataDir());
+            shim.setProcessEnvironment(env);
+            shim.start("python3", {commands::pythonDir() + "/ghidra_bridge.py", "--help"});
+            shim.waitForFinished(20000);
+            check(shim.exitCode() == 2 && QString::fromUtf8(shim.readAllStandardError())
+                                              .contains("the Reverse engineering plugin is not installed"),
+                  "...and the old path says so when it isn't installed");
+        }
 
         // A plugin of our own, written in a folder.
         const QString src = QDir::cleanPath(paths::dataDir() + "/../plugin-src/toolbox");
@@ -1309,7 +1342,7 @@ static void checkSettings() {
             check(installed && tb.origin == "installed" && !tb.on && tb.problem.isEmpty() &&
                       QFileInfo(plugins::installDir() + "/tester.toolbox/notes.py").isFile() &&
                       !QFileInfo::exists(arch.root) && QFileInfo(plugins::dataFolder("tester.toolbox")).isDir() &&
-                      list && list->count() == 2 && list->currentItem() &&
+                      list && list->count() == 1 && list->currentItem() &&
                       list->currentItem()->data(Qt::UserRole).toString() == "tester.toolbox" &&
                       list->currentItem()->checkState() == Qt::Unchecked,
                   "plugins: Install puts it in the data folder, off, with a storage folder; the Plugins tab lists it");
@@ -1341,6 +1374,43 @@ static void checkSettings() {
                   runnerArgs.contains("--plugin") &&
                   runnerArgs.value(runnerArgs.indexOf("--plugin") + 1) == plugins::installDir() + "/tester.toolbox",
               "plugins: off, it adds nothing; on, its system, switch and preset are there, and the code runner gets it");
+        {
+            LocationConfig fromPreset = notes.locations.value(0);
+            const bool needsOn = mcp::pluginNeeded(fromPreset) == "tester.toolbox" &&
+                                 mcp::pluginMissing("tester.toolbox").isEmpty();
+            plugins::setOn("tester.toolbox", false, &why);
+            const bool saysOff = mcp::pluginMissing("tester.toolbox") == "turned off";
+            plugins::setOn("tester.toolbox", true, &why);
+            check(needsOn && saysOff, "plugins: a server made from its preset needs it, and says when it is off");
+        }
+        {
+            // The Ghidra bridge's old path runs the plugin's, wherever it is installed.
+            const QString re = QDir::cleanPath(paths::dataDir() + "/../plugin-src/re");
+            QDir(re).removeRecursively();
+            QJsonObject m = QJsonDocument::fromJson(manifest("0.1.0", "")).object();
+            m["id"] = "gavcs.reverse-engineering";
+            m["name"] = "Reverse engineering";
+            m["contributes"] = QJsonArray{QJsonObject{{"kind", "tool-server"}, {"version", 1}, {"id", "ghidra"},
+                                                      {"server", QJsonObject{{"command", "python3"}}}}};
+            write(re + "/plugin.json", QJsonDocument(m).toJson());
+            write(re + "/ghidra_bridge.py", "import sys\nprint('bridge', *sys.argv[1:])\n");
+            const bool linked = plugins::install(plugins::stageFolder(re), &why) &&
+                                plugins::setOn("gavcs.reverse-engineering", true, &why);
+            QProcess shim;
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert("AI_CONSOLE_DATA_DIR", paths::dataDir());
+            shim.setProcessEnvironment(env);
+            shim.start("python3", {commands::pythonDir() + "/ghidra_bridge.py", "--url", "u"});
+            shim.waitForFinished(20000);
+            const QString ran = QString::fromUtf8(shim.readAllStandardOutput()).trimmed();
+            plugins::setOn("gavcs.reverse-engineering", false, &why);
+            shim.start("python3", {commands::pythonDir() + "/ghidra_bridge.py"});
+            shim.waitForFinished(20000);
+            const QString off = QString::fromUtf8(shim.readAllStandardError());
+            plugins::remove("gavcs.reverse-engineering", false, &why);
+            check(linked && ran == "bridge --url u" && off.contains("plugin is off"),
+                  "...and runs the plugin's bridge once it is installed and on (and says so when it is off)");
+        }
 
         // Pinned: a changed file turns it off until it is installed again.
         write(plugins::installDir() + "/tester.toolbox/notes.py", "print('changed')\n");

@@ -329,6 +329,40 @@ inline QList<ServerConfig> presets() {
     return list;
 }
 
+// ---- servers that need a plugin -------------------------------------------------
+// The plugin a saved server's location needs: one whose command, arguments, folder or
+// environment name ${PLUGIN:<id>} or ${PLUGIN_DATA:<id>} (a server made from the plugin's
+// preset), or the Ghidra bridge's old path (the Reverse engineering plugin's now). "" if none.
+inline QString pluginNeeded(const LocationConfig &l) {
+    static const QRegularExpression var(QStringLiteral("\\$\\{PLUGIN(?:_DATA)?:([a-z0-9.-]+)\\}"));
+    QStringList texts{l.command, l.cwd};
+    texts << l.args << l.env.values();
+    for (const QString &t : texts) {
+        if (const QRegularExpressionMatch m = var.match(t); m.hasMatch())
+            return m.captured(1);
+        if (t.endsWith(QLatin1String("${APP_PYTHON}/ghidra_bridge.py")))
+            return QStringLiteral("gavcs.reverse-engineering");
+    }
+    return {};
+}
+
+// Why that plugin can't serve it now ("" if it can, or none is needed): not installed, off, a
+// problem (a changed file ...).
+inline QString pluginMissing(const QString &id, QString *name = nullptr) {
+    plugins::Plugin p;
+    const bool found = !id.isEmpty() && plugins::find(id, &p);
+    if (name)
+        *name = found && !p.m.name.isEmpty() ? p.m.name
+                : id == QLatin1String("gavcs.reverse-engineering") ? QStringLiteral("Reverse engineering") : id;
+    if (id.isEmpty())
+        return {};
+    if (!found)
+        return QStringLiteral("not installed");
+    if (!p.problem.isEmpty())
+        return QStringLiteral("can't be used: ") + p.problem;
+    return p.on ? QString() : QStringLiteral("turned off");
+}
+
 // ---- config -> what the app runs -------------------------------------------
 inline QString expand(QString s, const LocationConfig &l) {
     if (s.startsWith(QLatin1String("~/")))

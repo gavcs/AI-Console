@@ -5,6 +5,7 @@
 #include "Settings.h"
 #include "Style.h"
 #include "TextKeys.h"
+#include "Plugins.h"
 
 #ifdef Q_OS_UNIX
 #include <csignal>
@@ -51,6 +52,7 @@ int main(int argc, char *argv[]) {
     app.installEventFilter(new TextKeys(&app));   // macOS text shortcuts Qt lacks
     quitOnSignals(app);
 
+    plugins::all(true);     // read every installed plugin's files once: later checks compare with this
     MainWindow window;
     window.show();
     if (!settings::current().setupDone)       // the first start: choose providers, fetch what is needed

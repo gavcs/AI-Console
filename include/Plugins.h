@@ -6,6 +6,7 @@
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -228,7 +229,12 @@ inline bool readManifest(const QString &dir, Manifest *m, QString *error) {
 
 // ---- where plugins are -----------------------------------------------------------------------
 
-inline QString bundledDir() { return QDir::cleanPath(commands::pythonDir() + QStringLiteral("/../plugins")); }
+// The plugins that come with the app (none for now). AI_CONSOLE_PLUGINS_DIR: elsewhere (tests).
+inline QString bundledDir() {
+    const QByteArray override = qgetenv("AI_CONSOLE_PLUGINS_DIR");
+    return !override.isEmpty() ? QString::fromLocal8Bit(override)
+                               : QDir::cleanPath(commands::pythonDir() + QStringLiteral("/../plugins"));
+}
 inline QString installDir() { return paths::dataDir() + QStringLiteral("/plugins"); }
 inline QString dataFolder(const QString &id) { return paths::dataDir() + QStringLiteral("/plugin-data/") + id; }
 inline QString recordPath() { return paths::dataDir() + QStringLiteral("/plugins.json"); }
@@ -248,9 +254,26 @@ inline bool writeRecord(const QJsonObject &r, QString *error) {
     return true;
 }
 
+// A file's SHA-256, remembered by its size and modification time so that checking plugins
+// often (the start page, each chat's Run code section) costs a stat per file. `full` reads it
+// again whatever: done when the app starts and before a plugin's program starts.
+inline QString cachedSha256(const QString &path, bool full) {
+    struct Seen { qint64 size; QDateTime modified; QString sha; };
+    static QHash<QString, Seen> seen;
+    const QFileInfo fi(path);
+    const auto it = seen.constFind(path);
+    if (!full && it != seen.cend() && it->size == fi.size() && it->modified == fi.lastModified())
+        return it->sha;
+    QFile f(path);
+    QCryptographicHash h(QCryptographicHash::Sha256);
+    const QString sha = f.open(QIODevice::ReadOnly) && h.addData(&f) ? QString::fromLatin1(h.result().toHex()) : QString();
+    seen.insert(path, Seen{fi.size(), fi.lastModified(), sha});
+    return sha;
+}
+
 // Every file under `dir` with its SHA-256 (paths relative to it). A link is not allowed in a
 // plugin: `problem` says so.
-inline QMap<QString, QString> hashFiles(const QString &dir, QString *problem = nullptr) {
+inline QMap<QString, QString> hashFiles(const QString &dir, QString *problem = nullptr, bool full = true) {
     QMap<QString, QString> out;
     QDirIterator it(dir, QDir::Files | QDir::Dirs | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot,
                     QDirIterator::Subdirectories);
@@ -265,12 +288,7 @@ inline QMap<QString, QString> hashFiles(const QString &dir, QString *problem = n
         }
         if (!fi.isFile())
             continue;
-        QFile f(path);
-        QCryptographicHash h(QCryptographicHash::Sha256);
-        if (f.open(QIODevice::ReadOnly) && h.addData(&f))
-            out.insert(rel, QString::fromLatin1(h.result().toHex()));
-        else
-            out.insert(rel, QString());
+        out.insert(rel, cachedSha256(path, full));
     }
     return out;
 }
@@ -294,8 +312,9 @@ struct Plugin {
     bool usable() const { return on && problem.isEmpty(); }
 };
 
-// Every plugin: those that come with the app, then those installed, by id.
-inline QList<Plugin> all() {
+// Every plugin: those that come with the app, then those installed, by id. `full`: read every
+// installed file again rather than trusting what was read before (see cachedSha256).
+inline QList<Plugin> all(bool full = false) {
     QList<Plugin> out;
     const QJsonObject record = readRecord();
     const QJsonObject appState = record.value("app").toObject();
@@ -336,7 +355,7 @@ inline QList<Plugin> all() {
         if (p.problem.isEmpty() && p.origin == QLatin1String("installed")) {
             // Pinned: every file as it was when you installed it, and no more.
             QString link;
-            const QMap<QString, QString> now = hashFiles(p.dir, &link);
+            const QMap<QString, QString> now = hashFiles(p.dir, &link, full);
             QMap<QString, QString> then;
             const QJsonObject files = r.value("files").toObject();
             for (auto f = files.begin(); f != files.end(); ++f)

@@ -374,20 +374,28 @@ and a `label`:
 ```
 
 Give each location its own port on this Mac (as above), so two can be up at
-once and one is never reported as the other. See the `ghidra` server in
-`plugins/gavcs.reverse-engineering/plugin.json` for a complete example.
+once and one is never reported as the other. The `ghidra` server of the
+Reverse engineering plugin (below) is a complete example.
 
 ### Presets
 
 | Preset | What it is |
 |---|---|
 | `files` | A small read-only files server that ships with this project (`python/mcp_files.py`): list, read and search under your home folder. |
-| `ghidra` | [bethington/ghidra-mcp](https://github.com/bethington/ghidra-mcp) 7.x, with a local and a remote location. From the **Reverse engineering** plugin, which comes with the app. |
-| `hexstrike` | [HexStrike AI](https://github.com/0x4m4/hexstrike-ai) running on another machine, reached over ssh. Security testing tools: only point them at systems you are authorised to test. From the **Reverse engineering** plugin. |
+Plugins add presets of their own, offered while the plugin is on (**Settings →
+Plugins**) and marked with its name. The **Reverse engineering** plugin (its
+own repository, `aiconsole-reverse-engineering`) has two:
+[bethington/ghidra-mcp](https://github.com/bethington/ghidra-mcp) 7.x, with a
+local and a remote location, and [HexStrike AI](https://github.com/0x4m4/hexstrike-ai)
+on another machine over ssh (security testing tools: only point them at systems
+you are authorised to test).
 
-A plugin's presets are offered while the plugin is on (**Settings →
-Plugins**), marked with its name. A server you add from one is yours: it stays
-in your list if the plugin is turned off.
+A server you add from a plugin's preset is yours: it stays in your list if the
+plugin is turned off. Its row on the start page is marked ◆ (the tooltip names
+the plugin), and says **⚠ needs the … plugin** when that plugin is off or not
+installed. A Ghidra server set up before the bridge moved into the plugin
+(`${APP_PYTHON}/ghidra_bridge.py`) keeps working: that path now runs the
+plugin's bridge, wherever the plugin is installed.
 
 For the Ghidra preset, the "service" is the GhidraMCP plugin inside a running
 Ghidra; the location chooses *which Ghidra* the tools talk to. You need a
@@ -969,9 +977,8 @@ or network is needed and none of your settings are touched. See [tests/README.md
 
 ## Plugins
 
-**Settings → Plugins** lists the plugins there are: those that come with the
-app (the **Reverse engineering** plugin, with the Ghidra and HexStrike
-presets), those you installed, and those you are developing. Each can be
+**Settings → Plugins** lists the plugins there are: those you installed and
+those you are developing (none comes with the app). Each can be
 turned on and off; the list says what each adds, what it asks for and where
 its code is.
 
@@ -1010,7 +1017,7 @@ VS Code, and permissions.
 | `vm/` (Swift) | `aiconsole-vm`: one program in a lightweight Linux VM of its own (Apple's Containerization), for the code runner; it also fetches the kernel. |
 | `python/sandbox.py`, `python/mcp_sandbox.py` | The code runner: one run in an Apple container, Docker or Seatbelt (the profile, limits, clean-up), and the MCP server that asks you (through files in the chat's `approvals/` folder) before each run. Each sandbox is a `Backend` in `sandbox.py`, and what a run may ask for goes by what its backend can do. |
 | `python/sandbox_systems.json`, `python/sandbox_switches.json` | The code runner's Linux systems and its opt-in switches (Settings → Sandbox), read by both the app and `sandbox.py`. |
-| `plugins/gavcs.reverse-engineering/` | The Reverse engineering plugin that comes with the app: the Ghidra and HexStrike presets, and `ghidra_bridge.py`, which starts the GhidraMCP bridge pointed at one specific Ghidra (`python/ghidra_bridge.py` runs it for servers set up before it moved). |
+| `python/ghidra_bridge.py` | Runs the Reverse engineering plugin's `ghidra_bridge.py` (which starts the GhidraMCP bridge pointed at one specific Ghidra), for Ghidra servers set up before it moved into the plugin. |
 | `presets/*.json` | Ready-made server entries offered in the Add dialog. |
 | `include/Settings.h` | The settings and the provider presets. |
 | `include/Plugins.h`, `src/PluginsPanel.cpp` | Plugins: reading manifests, installing, pinning, updating and removing them, and Settings → Plugins. |

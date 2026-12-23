@@ -91,7 +91,9 @@ Requires the same toolchain as the app (Qt 6 via Homebrew, `clang++`) plus a
   while their emulation is off, folding) and Settings → Sandbox (its switches,
   Windows needing Intel, what is saved, the server's --extras; the switches read
   from sandbox_switches.json, and what a system needs from them) and plugins
-  (the Reverse engineering plugin that comes with the app and its presets, a
+  (none comes with the app; one that would is on, offered and can't be
+  removed; a server that needs a plugin, and the Ghidra bridge's old path
+  saying the plugin is missing or off and running it once it is on; a
   folder read for development, an archive unpacked, installed off from the
   install page, turned on to add its system, switch and preset and reach the
   code runner, a changed file turning it off, clashes, an update asking for

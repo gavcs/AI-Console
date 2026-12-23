@@ -15,6 +15,10 @@ VM's memory and CPUs as its limits, and only the workspace (at /workspace)
 and an allowed folder shared in. No network unless the run is allowed it. Nothing of this
 Mac is in the VM: not even its kernel.
 
+A run in an Apple container or Docker may name a system instead (systems(): Kali,
+Ubuntu, Debian, Alpine, Fedora, openSUSE, and the user's own): that Linux's image,
+with the same walls, and a box of its own.
+
 Docker: a container of a small official image for the language (pulled the
 first time), with no network, a read-only system, your user id (not root), no
 Linux capabilities, a 256 MB /tmp, memory, CPU and process limits, and only
@@ -136,12 +140,24 @@ def run_as(use: str, root: bool, powers) -> tuple[bool, list[str]]:
     return False, caps
 
 
+def system_refused(use: str, system: "System | None") -> str:
+    """Why a run in `system` can't run in sandbox `use` ("" if it can)."""
+    if system is not None and use not in ("apple", "docker"):
+        return (f"{system.name} needs an Apple container or Docker: this run would use macOS Seatbelt, "
+                "which runs on your Mac itself")
+    return ""
+
+
 def permissions(use: str, sandbox_name: str, *, network: bool, folder: str, root: bool, powers,
-                timeout: float, memory_mb: int = MAX_MEMORY_MB) -> list[dict]:
+                timeout: float, memory_mb: int = MAX_MEMORY_MB, system: "System | None" = None,
+                image: str = "", fixed: bool = False) -> list[dict]:
     """What a run asks for, one line each, for the user to see before allowing it:
-    [{"label", "value", "warn"}]. Every line is there, risky or not."""
+    [{"label", "value", "warn"}]. Every line is there, risky or not. A System line when the
+    run names one (or the chat has one set: `fixed`)."""
     as_root, caps = run_as(use, root, powers)
     lines = [{"label": "Sandbox", "value": sandbox_name, "warn": False}]
+    if system is not None or fixed:
+        lines.append(system_line(system, image, fixed))
     lines.append({"label": "Network", "warn": network,
                   "value": "the internet and your local network (it could send data anywhere)" if network
                   else "none"})
@@ -188,16 +204,41 @@ INSTALLERS = {
             "name": re.compile(r"^(@[a-z0-9][a-z0-9._~-]{0,60}/)?[a-z0-9][a-z0-9._~-]{0,99}(@[A-Za-z0-9.^~<>=*-]{1,40})?$"),
             "command": lambda pk: "npm install -g --no-fund --no-audit --loglevel=error " + " ".join(map(shlex.quote, pk))},
 }
+_PLAIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9+._-]{0,99}$")
+# The systems' own package managers (a system's "manager"): its source is the system's.
+INSTALLERS.update({
+    "apk": {"name": re.compile(r"^[a-z0-9][a-z0-9+._-]{0,99}(=[A-Za-z0-9.+_~-]{1,60})?$"),
+            "command": lambda pk: "apk add --no-cache -q " + " ".join(map(shlex.quote, pk))},
+    "dnf": {"name": _PLAIN,
+            "command": lambda pk: "dnf install -y -q --setopt=install_weak_deps=False " +
+                                  " ".join(map(shlex.quote, pk)) + " && dnf clean all -q"},
+    "zypper": {"name": _PLAIN,
+               "command": lambda pk: "zypper --non-interactive --quiet install --no-recommends " +
+                                     " ".join(map(shlex.quote, pk)) + " && zypper --quiet clean --all"},
+    "pacman": {"name": _PLAIN,
+               "command": lambda pk: "pacman -Sy --noconfirm --needed --noprogressbar " +
+                                     " ".join(map(shlex.quote, pk)) + " && pacman -Scc --noconfirm"},
+})
 INSTALL_TIMEOUT = 900
 MAX_PACKAGES = 20
 
 
-def install_refused(manager: str, packages) -> str:
-    """Why this install can't be asked for ("" if it can): an unknown manager, a name that is not
-    a plain package name (no URLs, paths or options), too many."""
+def install_managers(system: "System | None" = None) -> list[str]:
+    """The package managers an install can use: apt, pip and npm in the standard images; in a
+    system, its own manager, pip and npm (which need python3 and node in it)."""
+    return ["apt", "pip", "npm"] if system is None else [system.manager, "pip", "npm"]
+
+
+def install_refused(manager: str, packages, system: "System | None" = None) -> str:
+    """Why this install can't be asked for ("" if it can): a manager this system doesn't have,
+    a name that is not a plain package name (no URLs, paths or options), too many."""
     how = INSTALLERS.get(manager)
-    if not how:
-        return f"unknown package manager {manager!r}: the ones there are: {', '.join(INSTALLERS)}"
+    there = install_managers(system)
+    if not how or manager not in there:
+        owners = [s.name for s in systems().values() if s.manager == manager]
+        where = f"{system.name}" if system else "the standard images"
+        hint = f" ({manager} is for {', '.join(owners[:3])}: name that system)" if owners and not system else ""
+        return f"{where} can't install with {manager!r}: use {', '.join(there)}{hint}"
     if not packages:
         return "no packages named"
     if len(packages) > MAX_PACKAGES:
@@ -209,8 +250,18 @@ def install_refused(manager: str, packages) -> str:
     return ""
 
 
-def install_command(manager: str, packages) -> str:
-    return INSTALLERS[manager]["command"](list(packages))
+def install_command(manager: str, packages, system: "System | None" = None) -> str:
+    command = INSTALLERS[manager]["command"](list(packages))
+    if system is not None and manager == "pip":
+        # A system's own Python is "externally managed" (PEP 668): the box is only this chat's.
+        command = command.replace("pip install ", "python3 -m pip install --break-system-packages ", 1)
+    return command
+
+
+def install_source(manager: str, system: "System | None" = None) -> str:
+    if system is not None and manager == system.manager:
+        return system.source
+    return INSTALLERS[manager].get("source", "its package servers")
 
 
 def _slug(image: str) -> str:
@@ -252,12 +303,15 @@ def _box_lock(box: str, image: str):
 
 
 def install_permissions(use: str, sandbox_name: str, manager: str, packages, *,
-                        timeout: float = INSTALL_TIMEOUT) -> list[dict]:
+                        timeout: float = INSTALL_TIMEOUT, system: "System | None" = None,
+                        fixed: bool = False) -> list[dict]:
     """What an install asks for, one line each (as permissions())."""
     lines = [{"label": "Sandbox", "value": sandbox_name, "warn": False}]
+    if system is not None or fixed:
+        lines.append(system_line(system, image_for(install_language(manager, system), system)[0], fixed))
     for p in packages:
         lines.append({"label": "Installs", "value": f"{p} ({manager})", "warn": False})
-    lines.append({"label": "From", "value": INSTALLERS[manager]["source"], "warn": False})
+    lines.append({"label": "From", "value": install_source(manager, system), "warn": False})
     lines.append({"label": "Network", "warn": True,
                   "value": "the internet and your local network, for the install only"})
     lines.append({"label": "Runs as", "value": "root, for the install only", "warn": True})
@@ -273,14 +327,20 @@ def install_permissions(use: str, sandbox_name: str, manager: str, packages, *,
     return lines
 
 
+def install_language(manager: str, system: "System | None" = None) -> str:
+    """Whose image an install goes into: in a system, the system's (every language shares it)."""
+    return "bash" if system is not None else INSTALLERS.get(manager, {}).get("language", "bash")
+
+
 def install(manager: str, packages, workspace: str, box: str, *, backend: str = "auto",
-            timeout: float = INSTALL_TIMEOUT, memory_mb: int = MAX_MEMORY_MB) -> RunResult:
+            timeout: float = INSTALL_TIMEOUT, memory_mb: int = MAX_MEMORY_MB,
+            system: "System | None" = None) -> RunResult:
     """Install `packages` with `manager` into the chat's `box`: as root, with the network, for the
-    install only. Later runs in the box (run(..., box=)) find them."""
-    lang = INSTALLERS.get(manager, {}).get("language", "bash")
+    install only. Later runs in the box (run(..., box=)) find them. In `system`, into its box."""
+    lang = install_language(manager, system)
     use, why = choose(backend, lang)
-    res = RunResult(sandbox=kind(backend, lang), note=why)
-    if refused := install_refused(manager, packages):
+    res = RunResult(sandbox=kind(backend, lang, system), note=why)
+    if refused := install_refused(manager, packages, system):
         res.error = refused
         return res
     if use not in ("apple", "docker"):
@@ -294,9 +354,10 @@ def install(manager: str, packages, workspace: str, box: str, *, backend: str = 
     ws.mkdir(parents=True, exist_ok=True)
     ws = Path(_real(str(ws)))
     run_in = _run_docker if use == "docker" else _run_apple
-    argv = ["sh", "-c", install_command(manager, packages)]
-    with _box_lock(box, DOCKER_IMAGES[lang][0]):
-        res = run_in(res, lang, ws / ".install", ws, [], stdin="", network=True, memory_mb=memory_mb,
+    argv = ["sh", "-c", install_command(manager, packages, system)]
+    image, program = image_for(lang, system)
+    with _box_lock(box, image):
+        res = run_in(res, image, program, ws / ".install", ws, [], stdin="", network=True, memory_mb=memory_mb,
                      timeout=max(1.0, min(float(timeout), INSTALL_TIMEOUT)), as_root=True, caps=ROOT_CAPS,
                      box=box, keep=True, argv=argv)
     return res
@@ -312,12 +373,12 @@ SHELL_SKIP = ("PWD", "OLDPWD", "SHLVL", "_", "HOME", "PATH", "TMPDIR", "LANG", "
 
 
 def shell_script(command: str, save: bool = True) -> str:
-    """`command` as a bash program that starts where the last one ended (its folder, the
+    """`command` as a shell program (bash or POSIX sh) that starts where the last one ended (its folder, the
     variables it exported) and leaves the same for the next (unless `save` is false: a job,
     which must not move the shell while other commands run). The workspace is its HOME, in
     every sandbox, so this needs no path of its own."""
     skip = "|".join(SHELL_SKIP) + "|AI_CONSOLE_[A-Z_]*"
-    keep = f"""__save() {{ __rc=$?; pwd > "$__st/cwd"; export -p | grep -v -E '^declare -x ({skip})(=|$)' > "$__st/env"; exit $__rc; }}
+    keep = f"""__save() {{ __rc=$?; pwd > "$__st/cwd"; export -p | sed 's/^declare -x /export /' | grep -v -E '^export ({skip})(=|$)' > "$__st/env"; exit $__rc; }}
 trap __save EXIT
 """ if save else ""
     return f"""__st="$HOME/{SHELL_STATE}"; mkdir -p "$__st"
@@ -373,12 +434,13 @@ def _job_status(job: Job, state: str, **more) -> None:
 
 def start_job(job_id: str, command: str, workspace: str, jobs_dir: str, *, box: str = "", backend: str = "auto",
               network: bool = False, root: bool = False, powers=(), timeout: float = JOB_TIMEOUT,
-              memory_mb: int = MAX_MEMORY_MB) -> tuple[Job | None, str]:
+              memory_mb: int = MAX_MEMORY_MB, system: "System | None" = None) -> tuple[Job | None, str]:
     """Start `command` (bash, in the chat's shell's folder) in the background, in a sandbox of its
     own: (the job, "") or (None, why not). Only in an Apple container or Docker. In an Apple
     container it gets a copy of the chat's box (an APFS clone: free until it writes), so other
     runs in the box don't wait for it; what it changes there is not kept."""
-    use, why = choose(backend, "bash")
+    shell = shell_language(system)
+    use, why = choose(backend, shell)
     if use not in ("apple", "docker"):
         return None, ("long jobs need an Apple container or Docker: this chat's runs use macOS Seatbelt"
                       if use == "seatbelt" else why or "no sandbox for it")
@@ -390,7 +452,7 @@ def start_job(job_id: str, command: str, workspace: str, jobs_dir: str, *, box: 
     ws = Path(_real(str(ws)))
     jobs = Path(jobs_dir)
     jobs.mkdir(parents=True, exist_ok=True)
-    image, program = DOCKER_IMAGES["bash"]
+    image, program = image_for(shell, system)
     timeout = max(1.0, min(float(timeout or JOB_TIMEOUT), MAX_JOB_TIMEOUT))
     as_root, caps = run_as(use, root, powers)
     script = ws / f".job-{job_id}.sh"
@@ -401,7 +463,7 @@ def start_job(job_id: str, command: str, workspace: str, jobs_dir: str, *, box: 
     if use == "apple":
         k = vm_kernel()
         cmd = [VM_HELPER, "run", "--root", str(Path(VM_DIR) / "store"), "--kernel", str(Path(VM_DIR) / k["file"]),
-               "--init", k["init_image"], "--image", f"docker.io/library/{image}",
+               "--init", k["init_image"], "--image", image_ref(image),
                "--workdir", GUEST_WS, "--workspace", str(ws),
                "--uid", "0" if as_root else str(os.getuid()), "--gid", "0" if as_root else str(os.getgid()),
                *[a for c in caps for a in ("--cap", c)], "--memory", str(memory_mb), "--cpus", "2",
@@ -443,7 +505,7 @@ def start_job(job_id: str, command: str, workspace: str, jobs_dir: str, *, box: 
     except OSError as e:
         return None, f"could not start it: {e}"
     job = Job(job_id, command, proc, out, jobs / f"{job_id}.json", time.time(), timeout,
-              kind(backend, "bash"), cleanup, name)
+              kind(backend, shell, system), cleanup, name)
     _job_status(job, "running")
     return job, ""
 
@@ -502,9 +564,11 @@ def job_output(job: Job, lines: int = 100) -> str:
     return "\n".join(kept[-max(1, min(int(lines or 100), 2000)):])
 
 
-def job_permissions(use: str, sandbox_name: str, *, network: bool, root: bool, powers, timeout: float) -> list[dict]:
+def job_permissions(use: str, sandbox_name: str, *, network: bool, root: bool, powers, timeout: float,
+                    system: "System | None" = None, fixed: bool = False) -> list[dict]:
     """What a job asks for, one line each (as permissions(), plus how long it may run)."""
-    lines = permissions(use, sandbox_name, network=network, folder="", root=root, powers=powers, timeout=timeout)
+    lines = permissions(use, sandbox_name, network=network, folder="", root=root, powers=powers, timeout=timeout,
+                        system=system, image=image_for(shell_language(system), system)[0], fixed=fixed)
     for x in lines:
         if x["label"] == "Limits":
             x["value"] = f"runs in the background for up to {timeout / 60:g} min (Stop ends it), " \
@@ -527,6 +591,121 @@ DOCKER_IMAGES = {                       # language: (image, its program)
     "bash":       ("python:3.13-slim", "bash"),
     "sh":         ("python:3.13-slim", "sh"),
 }
+
+
+# ---- systems: the Linux a run uses, when it is not the language's own image ------------
+#
+# Without one, a run uses its language's image (DOCKER_IMAGES: Debian with the language
+# ready). With one (the model names it, or the user set it for the chat), every run, shell,
+# job and install uses that system's image; its box is its own (box_layer is per image).
+
+STANDARD = "standard"             # the id meaning "the language's own image"
+SYSTEMS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sandbox_systems.json")
+USER_SYSTEMS = os.environ.get("AI_CONSOLE_SANDBOX_SYSTEMS", "")   # the user's own, in the data folder
+SYSTEM_MANAGERS = ("apt", "apk", "dnf", "zypper", "pacman")
+_SYSTEM_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+# An image reference: [registry/]name[:tag][@sha256:digest], nothing that could be an option.
+_IMAGE = re.compile(r"^[a-z0-9][a-z0-9._-]*(:[0-9]{1,5})?(/[a-z0-9][a-z0-9._-]*)*(:[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?"
+                    r"(@sha256:[0-9a-f]{64})?$")
+
+
+@dataclass(frozen=True)
+class System:
+    id: str
+    name: str
+    image: str
+    manager: str                  # its package manager (SYSTEM_MANAGERS)
+    source: str                   # where its packages come from, shown before an install
+    shell: str = "bash"           # bash, or sh where it has no bash
+    about: str = ""
+    own: bool = False             # one of the user's (sandbox_systems.json in the data folder)
+
+
+def _load_systems(path: str, own: bool) -> tuple[list[System], list[str]]:
+    """The systems in one file, and what was wrong with any left out."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return [], []
+    except (OSError, ValueError) as e:
+        return [], [f"{path}: {e}"]
+    found, bad = [], []
+    for x in data.get("systems", []) if isinstance(data, dict) else []:
+        if not isinstance(x, dict):
+            continue
+        sid, image = str(x.get("id", "")).strip().lower(), str(x.get("image", "")).strip()
+        manager, shell = str(x.get("manager", "")).strip().lower(), str(x.get("shell", "bash")).strip().lower()
+        why = ("its id must be lowercase letters, digits and -" if not _SYSTEM_ID.match(sid) or sid == STANDARD
+               else "its image is not an image reference" if not _IMAGE.match(image)
+               else f"its manager must be one of {', '.join(SYSTEM_MANAGERS)}" if manager not in SYSTEM_MANAGERS
+               else "its shell must be bash or sh" if shell not in ("bash", "sh") else "")
+        if why:
+            bad.append(f"{sid or '?'}: {why}")
+            continue
+        found.append(System(sid, str(x.get("name") or sid)[:60], image, manager,
+                            str(x.get("source") or f"the package servers {image} is set up for")[:120],
+                            shell, str(x.get("about", ""))[:300], own))
+    return found, bad
+
+
+def systems() -> dict[str, System]:
+    """Every system there is: the app's own (sandbox_systems.json next to this file), then the
+    user's, which may add more or replace one of the app's by its id."""
+    out: dict[str, System] = {}
+    for path, own in ((SYSTEMS_FILE, False), (USER_SYSTEMS, True)):
+        if path:
+            for s in _load_systems(path, own)[0]:
+                out[s.id] = s
+    return out
+
+
+def find_system(name: str) -> tuple[System | None, str]:
+    """(the system, "") for an id or name; (None, "") for none or "standard"; (None, why) if unknown."""
+    key = (name or "").strip().lower()
+    if not key or key == STANDARD:
+        return None, ""
+    there = systems()
+    if key in there:
+        return there[key], ""
+    for s in there.values():
+        if key == s.name.lower():
+            return s, ""
+    return None, f"no system {name!r}: the ones there are: {', '.join([STANDARD] + list(there))}"
+
+
+def image_for(lang: str, system: System | None = None) -> tuple[str, str]:
+    """(image, program) a run of `lang` uses: the language's own image, or the system's."""
+    image, program = DOCKER_IMAGES[lang]
+    return (image, program) if system is None else (system.image, program)
+
+
+def shell_language(system: System | None) -> str:
+    """What the chat's shell and jobs run with: bash, or sh in a system without bash."""
+    return "sh" if system and system.shell == "sh" else "bash"
+
+
+def image_ref(image: str) -> str:
+    """`image` as a full reference, as Apple's library wants it: docker.io/library/debian:stable-slim."""
+    first = image.split("/")[0]
+    if "/" in image and ("." in first or ":" in first or first == "localhost"):
+        ref = image
+    elif "/" in image:
+        ref = "docker.io/" + image
+    else:
+        ref = "docker.io/library/" + image
+    if "@" not in ref and ":" not in ref.rsplit("/", 1)[-1]:
+        ref += ":latest"
+    return ref
+
+
+def system_line(system: System | None, image: str, fixed: bool = False) -> dict:
+    """The card's System line."""
+    name = f"{system.name} ({image})" if system else f"standard: Debian with the language ready ({image})"
+    return {"label": "System", "warn": False,
+            "value": name + (" · set for this chat by you" if fixed else "")}
+
+
 VM_HELPER = os.environ.get("AI_CONSOLE_VM_HELPER", "")   # aiconsole-vm (set by mcp_sandbox.py)
 VM_DIR = os.environ.get("AI_CONSOLE_VM_DIR", "")         # its kernel and image store
 _apple_seen: tuple[float, str] = (0.0, "")
@@ -624,13 +803,13 @@ def choose(backend: str, language: str) -> tuple[str, str]:
     return "seatbelt", "; ".join(why)
 
 
-def kind(backend: str = "seatbelt", language: str = "python") -> str:
+def kind(backend: str = "seatbelt", language: str = "python", system: "System | None" = None) -> str:
     """The sandbox a run would use, by name: "Docker · python:3.13-slim", "macOS Seatbelt"."""
     use, _ = choose(backend, language)
     if use == "apple":
-        return f"Apple container · {DOCKER_IMAGES[language_name(language)][0]}"
+        return f"Apple container · {image_for(language_name(language), system)[0]}"
     if use == "docker":
-        return f"Docker · {DOCKER_IMAGES[language_name(language)][0]}"
+        return f"Docker · {image_for(language_name(language), system)[0]}"
     if use == "seatbelt":
         return "macOS Seatbelt" if available() else "none"
     return "none"
@@ -833,15 +1012,19 @@ def _reader(stream, sink: list[str], limit: int):
 def run(language: str, code: str, workspace: str, *, files: dict[str, str] | None = None, stdin: str = "",
         timeout: float = DEFAULT_TIMEOUT, network: bool = False, folder: str = "",
         memory_mb: int = MAX_MEMORY_MB, backend: str = "seatbelt", root: bool = False,
-        powers=(), box: str = "") -> RunResult:
+        powers=(), box: str = "", system: "System | None" = None) -> RunResult:
     """Run `code` in `language` inside a sandbox (see the top), in `workspace` (made if missing).
     `root` and `powers` (POWERS) only in an Apple container or Docker. `box`: the chat's box,
-    used once something was installed in it (install())."""
+    used once something was installed in it (install()). `system`: in that system's image, not
+    the language's own (only in an Apple container or Docker)."""
     lang = language_name(language)
     use, why = choose(backend, lang)
-    res = RunResult(sandbox=kind(backend, lang), note=why)
+    res = RunResult(sandbox=kind(backend, lang, system), note=why)
     if not use:
         res.error = why
+        return res
+    if refused := system_refused(use, system):
+        res.error = refused
         return res
     powers, unknown = power_names(powers)
     if unknown:
@@ -853,7 +1036,7 @@ def run(language: str, code: str, workspace: str, *, files: dict[str, str] | Non
     if use == "seatbelt" and not available():
         res.error = "no sandbox is available on this computer (it needs macOS's sandbox-exec)"
         return res
-    program = program_for(lang) if use == "seatbelt" else DOCKER_IMAGES[lang][1]
+    program = program_for(lang) if use == "seatbelt" else image_for(lang, system)[1]
     if program is None:
         known = ", ".join(languages())
         res.error = f"can't run {language!r} here: the languages this Mac has are {known}"
@@ -885,13 +1068,22 @@ def run(language: str, code: str, workspace: str, *, files: dict[str, str] | Non
     if use in ("docker", "apple"):
         run_in = _run_docker if use == "docker" else _run_apple
         as_root, caps = run_as(use, root, powers)
-        image = DOCKER_IMAGES[lang][0]
+        image, program = image_for(lang, system)
         in_box = bool(box) and (box_layer(box, image).exists() if use == "apple"
                                 else _docker_has(docker_box_tag(box, image)))
         with _box_lock(box if in_box and use == "apple" else "", image):
-            return run_in(res, lang, script, ws, writable, stdin=stdin, network=network, memory_mb=memory_mb,
-                          timeout=max(1.0, min(float(timeout or DEFAULT_TIMEOUT), MAX_TIMEOUT)),
-                          as_root=as_root, caps=caps, box=box if in_box else "")
+            res = run_in(res, image, program, script, ws, writable, stdin=stdin, network=network,
+                         memory_mb=memory_mb, timeout=max(1.0, min(float(timeout or DEFAULT_TIMEOUT), MAX_TIMEOUT)),
+                         as_root=as_root, caps=caps, box=box if in_box else "")
+        if system is not None and "failed to find target executable" in res.error:
+            # (the helper says so before the program starts; Docker gives exit code 127)
+            res.error = (f"{program} is not in {system.name} yet: ask for it with install_tools (manager "
+                         f"{system.manager}, the package that has {program}; a system starts small)")
+        elif system is not None and res.exit_code == 127 and not res.error and not res.stopped:
+            res.note = (res.note + "; " if res.note else "") + \
+                f"exit code 127 is \"not found\": if {program} or a tool isn't in {system.name}, ask for it " \
+                f"with install_tools (manager {system.manager})"
+        return res
     try:
         prof = profile(str(ws), read=[program_root(program)], write=writable, network=network)
     except ValueError as e:
@@ -1005,12 +1197,11 @@ def _docker_has(image: str) -> bool:
     return False
 
 
-def _run_docker(res: RunResult, lang: str, script: Path, ws: Path, writable: list[str], *, stdin: str,
+def _run_docker(res: RunResult, image: str, program: str, script: Path, ws: Path, writable: list[str], *, stdin: str,
                 network: bool, memory_mb: int, timeout: float, as_root: bool = False,
                 caps: list[str] = (), box: str = "", keep: bool = False, argv=None) -> RunResult:
     """`box`: run in the chat's box (its image, if it has one); with `keep`, what the run changes
     is kept in it (`docker commit`: an install). `argv`: run that instead of the program."""
-    image, program = DOCKER_IMAGES[lang]
     cli = docker_cli() or "docker"
     try:
         if _docker("image", "inspect", image).returncode != 0:
@@ -1121,17 +1312,16 @@ def _remember_docker_box(box: str, tag: str) -> None:
         f.write_text(json.dumps(tags + [tag]))
 
 
-def _run_apple(res: RunResult, lang: str, script: Path, ws: Path, writable: list[str], *, stdin: str,
+def _run_apple(res: RunResult, image: str, program: str, script: Path, ws: Path, writable: list[str], *, stdin: str,
                network: bool, memory_mb: int, timeout: float, as_root: bool = False,
                caps: list[str] = (), box: str = "", keep: bool = False, argv=None) -> RunResult:
     """`box`: run in the chat's box (its layer); with `keep`, the layer is made if it is not there
     yet (an install). `argv`: run that instead of the program."""
-    image, program = DOCKER_IMAGES[lang]
     k = vm_kernel()
     status = Path(VM_DIR) / "runs" / f"{uuid.uuid4().hex}.json"
     status.parent.mkdir(parents=True, exist_ok=True)
     cmd = [VM_HELPER, "run", "--root", str(Path(VM_DIR) / "store"), "--kernel", str(Path(VM_DIR) / k["file"]),
-           "--init", k["init_image"], "--image", f"docker.io/library/{image}",
+           "--init", k["init_image"], "--image", image_ref(image),
            "--workdir", GUEST_WS, "--workspace", str(ws),
            "--uid", "0" if as_root else str(os.getuid()), "--gid", "0" if as_root else str(os.getgid()),
            *[a for c in caps for a in ("--cap", c)],

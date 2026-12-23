@@ -93,7 +93,7 @@ if args[:1] == ["run"]:
         sys.exit(137)
     if cmd[:3] == ["timeout", "-s", "KILL"]:
         cmd = cmd[4:]
-    if cmd[:2] == ["sh", "-c"] and any(w in cmd[2] for w in ("apt-get install", "pip install", "npm install")):
+    if cmd[:2] == ["sh", "-c"] and any(w in cmd[2] for w in ("apt-get install", "pip install", "npm install", "apk add", "dnf install", "zypper", "pacman -S")):
         containers[name] = {"oom": False, "code": 0, "image": image, "installed": cmd[2]}
         save("containers.json", containers)
         print("installed")

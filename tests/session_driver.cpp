@@ -879,7 +879,8 @@ static void checkCodeRunner() {
         QDir().mkpath(p.box);
         QFile f(p.box + "/installed.json");
         f.open(QIODevice::WriteOnly);
-        f.write(R"([{"manager": "apt", "packages": ["nmap", "binwalk"], "when": "2026-12-22 11:40"}])");
+        f.write(R"([{"manager": "apt", "packages": ["nmap", "binwalk"], "when": "2026-12-22 11:40"},
+                    {"manager": "apk", "packages": ["nmap"], "system": "alpine", "when": "2026-12-22 11:50"}])");
         f.close();
         QFile layer(p.box + "/python-3.13-slim.ext4");
         layer.open(QIODevice::WriteOnly);
@@ -889,9 +890,9 @@ static void checkCodeRunner() {
         waitFor([&] { return card(&chat, "r11") != nullptr; }, 5000);
         auto *boxLine = chat.findChild<QLabel *>("boxLine");
         auto *reset = chat.findChild<QPushButton *>("resetBox");
-        check(boxLine && !boxLine->isHidden() && boxLine->text().contains("nmap, binwalk") &&
+        check(boxLine && !boxLine->isHidden() && boxLine->text().contains("nmap, binwalk, nmap (Alpine Linux)") &&
                   boxLine->text().contains("3 MB") && !reset->isHidden(),
-              "the Chat tab shows what the chat's box has and what it takes on disk");
+              "the Chat tab shows what the chat's box has (by system) and what it takes on disk");
         QTimer::singleShot(300, [] {
             if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget()))
                 box->button(QMessageBox::Yes)->click();
@@ -901,6 +902,23 @@ static void checkCodeRunner() {
                   readJson(QFileInfo(p.box).absolutePath() + "/box_reset.json")["had"].toArray() ==
                       QJsonArray({"nmap", "binwalk"}),
               "Reset box (once you say yes) deletes it, and leaves word of it for the code runner");
+        // The chat's system: the model chooses, or one you set (its runs then all use it).
+        auto *system = chat.findChild<QComboBox *>("chatSystem");
+        const auto pick = [system](const QString &id) {
+            const int i = system->findData(id);
+            system->setCurrentIndex(i);
+            emit system->activated(i);
+        };
+        check(system && !system->isHidden() && system->currentData().toString().isEmpty() &&
+                  system->findData("kali") >= 0 && system->findData("standard") == 1 &&
+                  system->itemText(system->findData("alpine")) == "Alpine Linux",
+              "the Chat tab offers the systems; by default the model chooses");
+        pick("ubuntu");
+        pick("kali");
+        check(readJson(p.systemFile)["system"] == "kali", "a system you pick is kept for the chat");
+        pick("");
+        check(!QFileInfo::exists(p.systemFile), "\"The model chooses\" lets it choose again");
+        pick("kali");
         card(&chat, "r11")->findChild<QPushButton *>("approveDeny")->click();
         QFile::remove(p.approvals + "/r11.json");
         QFile::remove(p.approvals + "/r11.answer.json");
@@ -934,10 +952,12 @@ static void checkCodeRunner() {
             const QList<QByteArray> sent = f.readAll().trimmed().split('\n');
             const QJsonObject last = QJsonDocument::fromJson(sent.last()).object();
             const QJsonObject first = QJsonDocument::fromJson(sent.first()).object();
-            check(last["content"] == "run something again" && last["notes"].toArray().size() == 1 &&
+            check(last["content"] == "run something again" && last["notes"].toArray().size() == 2 &&
                       last["notes"][0].toString().contains("reset this chat's sandbox box") &&
                       last["notes"][0].toString().contains("nmap, binwalk") && !first.contains("notes"),
                   "after a reset, the next message carries a note for the model saying so (once)");
+            check(last["notes"][1].toString().contains("sandbox system to Kali Linux (kalilinux/kali-rolling:latest)"),
+                  "...and one saying which system you set (only the last of your picks)");
         }
         shot(chat, "coderunner-folded");
         card(&chat, "r9")->findChild<QPushButton *>("approveDeny")->click();

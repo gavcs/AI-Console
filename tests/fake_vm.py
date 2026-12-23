@@ -11,7 +11,8 @@ appends each command line to $FAKE_VM_DIR/calls.jsonl.
                    file, made empty if missing; $FAKE_VM_INSTALL_FAILS: it fails)
                    runs CMD on this machine instead of in a VM, in --workspace (paths
                    under --workdir mean that folder), with the --env variables; stops it at --timeout; writes --status.
-                   $FAKE_VM_OOM: "killed for memory" (exit 137).
+                   $FAKE_VM_OOM: "killed for memory" (exit 137); $FAKE_VM_NO_PROGRAM: the image
+                   lacks the program.
 """
 import json
 import os
@@ -73,9 +74,12 @@ if args[:1] == ["run"]:
     if layer and not os.path.exists(layer):    # a box's layer, made empty the first time
         os.makedirs(os.path.dirname(layer), exist_ok=True)
         open(layer, "w").close()
-    installing = cmd[:2] == ["sh", "-c"] and any(w in cmd[2] for w in ("apt-get install", "pip install", "npm install"))
+    installing = cmd[:2] == ["sh", "-c"] and any(w in cmd[2] for w in ("apt-get install", "pip install", "npm install", "apk add", "dnf install", "zypper", "pacman -S"))
     if os.environ.get("FAKE_VM_OOM"):
         done["exit_code"] = 137
+    elif os.environ.get("FAKE_VM_NO_PROGRAM"):           # as the helper says when the image lacks it
+        done["error"] = f'internalError: "failed to find target executable {cmd[0]}"'
+        done["exit_code"] = 125
     elif installing:                           # nothing to install on this Mac: note it in the layer
         if os.environ.get("FAKE_VM_INSTALL_FAILS"):
             sys.stderr.write("E: Unable to locate package\n")

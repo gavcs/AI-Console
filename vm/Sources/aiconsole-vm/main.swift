@@ -196,7 +196,9 @@ func box(store root: String, image: Containerization.Image, reference: String,
         try formatter.close()
     }
     return (Containerization.Mount.block(format: "ext4", source: base.path, destination: "/", options: ["ro"]),
-            Containerization.Mount.block(format: "ext4", source: layer, destination: "/"))
+            // discard: what a run deletes (a package manager's downloads) is given back to the Mac's
+            // disk at once, so the box's sparse file holds only what is kept.
+            Containerization.Mount.block(format: "ext4", source: layer, destination: "/", options: ["discard"]))
 }
 
 func run(_ o: Options) async -> Int32 {

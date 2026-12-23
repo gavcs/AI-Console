@@ -68,9 +68,13 @@ Requires the same toolchain as the app (Qt 6 via Homebrew, `clang++`) plus a
   asking even after Always; the chat's shell (its folder and exported
   variables kept, never the run's own marker); background jobs (output as it
   comes, Stop, exit codes, a copy of the box, refused in Seatbelt); a box reset
-  told to the model. The chat page's cards (the
+  told to the model; systems (the app's list and the user's own, ones that
+  aren't safe left out, full image names, each system's own package manager
+  and box, sh where there is no bash, the shell's state in bash and POSIX sh,
+  the System line on a card, a system set for the chat that the model can't
+  change, refused in Seatbelt). The chat page's cards (the
   permission lines, Always, Allow all, Ask again, an install's card, the box
-  and Reset box, folding) are checked in
+  and Reset box, the System picker and its note to the model, folding) are checked in
   `session_driver.cpp`. Docker and Apple containers are checked through
   stand-ins: **`fake_docker.py`** (the `docker` CLI: records each command line,
   runs the program on this Mac) and **`fake_vm.py`** (the `aiconsole-vm`

@@ -1,0 +1,23 @@
+{
+  "about": "The Linux systems a chat's sandbox runs can use (sandbox.py systems()). Only official images, for Apple silicon (linux/arm64). Add your own in sandbox_systems.json in the app's data folder, in the same form: id, name, image, manager (apt, apk, dnf, zypper or pacman), source (where its packages come from, shown before an install), shell (bash or sh), about.",
+  "systems": [
+    {"id": "kali", "name": "Kali Linux", "image": "kalilinux/kali-rolling:latest", "manager": "apt",
+     "source": "Kali's package servers (http.kali.org)", "shell": "bash",
+     "about": "Debian-based, made for security work: its packages have the usual tools (nmap, sqlmap, hydra, metasploit-framework ...). Starts nearly empty: install what a task needs."},
+    {"id": "ubuntu", "name": "Ubuntu 24.04", "image": "ubuntu:24.04", "manager": "apt",
+     "source": "Ubuntu's package servers (ports.ubuntu.com)", "shell": "bash",
+     "about": "Ubuntu's long-term release."},
+    {"id": "debian", "name": "Debian", "image": "debian:stable-slim", "manager": "apt",
+     "source": "Debian's package servers (deb.debian.org)", "shell": "bash",
+     "about": "Debian stable, small."},
+    {"id": "alpine", "name": "Alpine Linux", "image": "alpine:3", "manager": "apk",
+     "source": "Alpine's package servers (dl-cdn.alpinelinux.org)", "shell": "sh",
+     "about": "Very small, musl and BusyBox: sh, not bash (install bash for it)."},
+    {"id": "fedora", "name": "Fedora", "image": "fedora:latest", "manager": "dnf",
+     "source": "Fedora's mirrors (mirrors.fedoraproject.org)", "shell": "bash",
+     "about": "Fedora's latest release (Red Hat family: dnf, rpm)."},
+    {"id": "opensuse", "name": "openSUSE Tumbleweed", "image": "opensuse/tumbleweed:latest", "manager": "zypper",
+     "source": "openSUSE's servers (download.opensuse.org)", "shell": "bash",
+     "about": "openSUSE's rolling release (zypper, rpm)."}
+  ]
+}

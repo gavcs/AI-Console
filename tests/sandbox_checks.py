@@ -309,6 +309,29 @@ async def server_checks():
         check(like == "" and "Allow all" in every and mcp_sandbox.always_asks(dict(inst, use="docker")) != "",
               "an install asks even after Always (each is a new thing); Allow all lets it through, but not in Docker")
 
+        out = await call(s, "list_systems")
+        check(out.startswith("standard:") and "kali: Kali Linux (kalilinux/kali-rolling:latest) · installs with apt"
+              in out, "list_systems lists the standard images and every system")
+        n = len(ap.seen)
+        out = await call(s, "run_code", language="sh", code="echo k", system="kali")
+        check(out.startswith("NOT RUN") and "Kali Linux needs an Apple container or Docker" in out and len(ap.seen) == n,
+              "a system in Seatbelt is refused before asking")
+        out = await call(s, "run_code", language="sh", code="echo k", system="windows")
+        check(out.startswith("NOT RUN: no system 'windows'") and len(ap.seen) == n, "so is a system that isn't there")
+        mcp_sandbox.SYSTEM_FILE = TMP / "system.json"
+        mcp_sandbox.SYSTEM_FILE.write_text(json.dumps({"system": "kali"}))
+        fixed = mcp_sandbox.pick_system("")
+        other = mcp_sandbox.pick_system("ubuntu")
+        same = mcp_sandbox.pick_system("kali")
+        mcp_sandbox.SYSTEM_FILE.write_text(json.dumps({"system": "standard"}))
+        std = mcp_sandbox.pick_system("alpine")
+        mcp_sandbox.SYSTEM_FILE.unlink()
+        free = mcp_sandbox.pick_system("alpine")
+        check(fixed[:2] == (True, sandbox.find_system("kali")[0]) and fixed[2] == "" and same[2] == ""
+              and "the user set this chat's system to Kali Linux" in other[2]
+              and "standard images" in std[2] and free[:2] == (False, sandbox.find_system("alpine")[0]),
+              "a system you set for the chat is every run's; the model can't name another; otherwise it chooses")
+
         listing = await call(s, "list_files")
         check("main.sh" in listing, "list_files shows the workspace")
         text = await call(s, "read_file", path="main.sh")
@@ -635,7 +658,7 @@ def apple_checks():
     check(r.exit_code == 100 and "Unable to locate" in r.stderr, "a failed install says why")
     for bad in (["https://x.example/t.deb"], ["-o", "APT::x"], ["../etc"], ["a;rm -rf /"]):
         check("not a plain apt package name" in sandbox.install_refused("apt", bad), f"refused: {bad[0]}")
-    check("unknown package manager" in sandbox.install_refused("brew", ["x"])
+    check("can't install with 'brew'" in sandbox.install_refused("brew", ["x"])
           and "not a plain pip" in sandbox.install_refused("pip", ["git+https://x"])
           and sandbox.install_refused("pip", ["requests==2.32.3"]) == ""
           and sandbox.install_refused("npm", ["@scope/pkg@1.2"]) == "",
@@ -649,6 +672,93 @@ def apple_checks():
           and any(x["label"] == "Keeps it" for x in perms),
           "an install lists each package, where it comes from, root and the network for it, and that it stays")
     check(sandbox.box_size(str(box)) >= 0 and sandbox.box_size("") == 0, "a box's size can be read")
+
+    # Systems: a Linux of the model's (or the chat's) choosing instead of the language's image.
+    there = sandbox.systems()
+    kali, _ = sandbox.find_system("kali")
+    alpine, _ = sandbox.find_system("Alpine Linux")
+    check({"kali", "ubuntu", "debian", "alpine", "fedora", "opensuse"} <= set(there)
+          and kali.image == "kalilinux/kali-rolling:latest" and kali.manager == "apt"
+          and alpine.manager == "apk" and alpine.shell == "sh",
+          "the app's systems are listed, found by id or by name")
+    check(sandbox.find_system("") == (None, "") and sandbox.find_system("standard") == (None, "")
+          and "no system 'windows'" in sandbox.find_system("windows")[1],
+          "no system (or \"standard\") is the language's own image; an unknown one is refused")
+    check(sandbox.image_ref("python:3.13-slim") == "docker.io/library/python:3.13-slim"
+          and sandbox.image_ref("kalilinux/kali-rolling:latest") == "docker.io/kalilinux/kali-rolling:latest"
+          and sandbox.image_ref("alpine") == "docker.io/library/alpine:latest"
+          and sandbox.image_ref("ghcr.io/o/i:1") == "ghcr.io/o/i:1"
+          and sandbox.image_ref("localhost:5000/x") == "localhost:5000/x:latest",
+          "images are named in full for Apple's library: Docker Hub's library, other accounts, other registries")
+    mine = TMP / "my_systems.json"
+    mine.write_text(json.dumps({"systems": [
+        {"id": "arch", "name": "Arch", "image": "menci/archlinuxarm:base", "manager": "pacman",
+         "source": "Arch Linux ARM's mirrors"},
+        {"id": "kali", "name": "My Kali", "image": "kalilinux/kali-last-release", "manager": "apt"},
+        {"id": "bad", "image": "--privileged", "manager": "apt"},
+        {"id": "bad2", "image": "x", "manager": "brew"},
+        {"id": "standard", "image": "x", "manager": "apt"}]}))
+    sandbox.USER_SYSTEMS = str(mine)
+    there = sandbox.systems()
+    _, bad = sandbox._load_systems(str(mine), True)
+    check(there["arch"].own and there["arch"].manager == "pacman" and there["kali"].name == "My Kali"
+          and "bad" not in there and "bad2" not in there and len(bad) == 3,
+          "the user's own systems are added (one may replace the app's); ones that aren't safe to use are left out")
+    sandbox.USER_SYSTEMS = ""
+    check(sandbox.install_refused("apk", ["nmap"], alpine) == "" and sandbox.install_refused("pip", ["x"], alpine) == ""
+          and "can't install with 'apt'" in sandbox.install_refused("apt", ["nmap"], alpine)
+          and "apk is for Alpine Linux" in sandbox.install_refused("apk", ["nmap"])
+          and "not a plain apk" in sandbox.install_refused("apk", ["--allow-untrusted"], alpine),
+          "a system installs with its own manager (and pip, npm); the standard images say which system has another")
+    check(sandbox.install_command("apk", ["nmap"], alpine) == "apk add --no-cache -q nmap"
+          and "--break-system-packages" in sandbox.install_command("pip", ["requests"], kali)
+          and "--break-system-packages" not in sandbox.install_command("pip", ["requests"]),
+          "each manager's command; pip in a system's own Python is allowed to install (the box is the chat's)")
+    r = sandbox.run("python", "print('kali run')", str(ws), backend="apple", box=str(box), system=kali)
+    args = runs()[-1]
+    check(r.exit_code == 0 and "kali run" in r.stdout and args[args.index("--image") + 1] ==
+          "docker.io/kalilinux/kali-rolling:latest" and r.sandbox == "Apple container · kalilinux/kali-rolling:latest"
+          and "--layer" not in args,
+          "a run in a system uses its image (and not another image's box), and says so")
+    r = sandbox.install("apk", ["nmap"], str(ws), str(box), backend="apple", system=alpine)
+    args = runs()[-1]
+    layer = sandbox.box_layer(str(box), "alpine:3")
+    check(r.exit_code == 0 and args[args.index("--layer") + 1] == str(layer) and args[-1] == "apk add --no-cache -q nmap"
+          and args[args.index("--image") + 1] == "docker.io/library/alpine:3",
+          "an install in a system goes into that system's own box")
+    sandbox.run("sh", "echo boxed", str(ws), backend="apple", box=str(box), system=alpine)
+    check(runs()[-1][runs()[-1].index("--layer") + 1] == str(layer), "...which its later runs use")
+    r = sandbox.run("bash", "exit 127", str(ws), backend="apple", system=alpine)
+    check("ask for it with install_tools (manager apk)" in sandbox.report(r),
+          "\"not found\" in a system says how to install what is missing")
+    os.environ["FAKE_VM_NO_PROGRAM"] = "1"
+    r = sandbox.run("python", "print(1)", str(ws), backend="apple", system=kali)
+    os.environ.pop("FAKE_VM_NO_PROGRAM")
+    check(r.error.startswith("python3 is not in Kali Linux yet: ask for it with install_tools (manager apt"),
+          "a program a system lacks says how to get it")
+    r = sandbox.run("python", "print(1)", str(ws), backend="seatbelt", system=kali)
+    check("Kali Linux needs an Apple container or Docker" in r.error, "Seatbelt can't run a system")
+    perms = sandbox.install_permissions("apple", "x", "apk", ["nmap"], system=alpine)
+    check(any(x["label"] == "System" and x["value"].startswith("Alpine Linux (alpine:3)") for x in perms)
+          and any(x["label"] == "From" and "alpinelinux.org" in x["value"] for x in perms),
+          "an install's card names the system and its own package servers")
+    perms = sandbox.permissions("apple", "x", network=False, folder="", root=False, powers=[], timeout=5,
+                                system=kali, image=kali.image, fixed=True)
+    check(perms[1] == {"label": "System", "warn": False,
+                       "value": "Kali Linux (kalilinux/kali-rolling:latest) · set for this chat by you"}
+          and not any(x["label"] == "System" for x in sandbox.permissions(
+              "apple", "x", network=False, folder="", root=False, powers=[], timeout=5)),
+          "a run's card names its system (and that you set it), right after the sandbox; a plain run has no line")
+    sh_ws = TMP / "sh_shell"
+    sh_ws.mkdir(exist_ok=True)
+    for shell in ("/bin/sh", "/bin/bash"):
+        import subprocess as sp
+        env = {"HOME": str(sh_ws), "PATH": "/usr/bin:/bin"}
+        sp.run([shell, "-c", sandbox.shell_script("mkdir -p d && cd d && export STEP=one")], env=env)
+        out = sp.run([shell, "-c", sandbox.shell_script("echo $STEP $(basename $PWD)")], env=env,
+                     capture_output=True, text=True).stdout
+        kept = (sh_ws / ".shell" / "env").read_text()
+        check(out.strip() == "one d" and "declare -x" not in kept, f"the shell keeps its folder and variables in {shell}")
 
     # Long jobs: in the background, each in a sandbox of its own, with a copy of the box.
     jobs = TMP / "apple_jobs"
@@ -668,6 +778,12 @@ def apple_checks():
           "Stop ends it at once and says so; its copy of the box goes")
     job, _ = sandbox.start_job("j2", "echo done-quick; exit 3", str(ws), str(jobs), backend="apple")
     end = sandbox.finish_job(job)
+    sh_job, _ = sandbox.start_job("j4", "echo in-alpine", str(ws), str(jobs), backend="apple", system=alpine)
+    sandbox.finish_job(sh_job)
+    args = runs()[-1]
+    check(args[args.index("--image") + 1] == "docker.io/library/alpine:3" and args[-2] == "sh"
+          and "in-alpine" in sandbox.job_output(sh_job),
+          "a job in a system without bash runs with sh, in that system")
     check(end["state"] == "failed" and end["exit_code"] == 3 and "done-quick" in sandbox.job_output(job),
           "a job that ends by itself keeps its exit code and output")
     check(sandbox.start_job("j3", "true", str(ws), str(jobs), backend="seatbelt")[0] is None,

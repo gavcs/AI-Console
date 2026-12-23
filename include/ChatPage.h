@@ -171,6 +171,7 @@ private:
     void setRunOpen(Run &run, bool open);
     void foldEarlierRuns();
     void resetBox();
+    void setChatSystem(const QString &id);    // "" lets the model choose
     void refreshSandboxJobs();
     void checkApprovals();                    // new requests -> cards; gone ones -> "no longer waiting"
     enum class Grant { Once, LikeThis, All };
@@ -275,6 +276,8 @@ private:
     QPushButton    *m_openWorkspace = nullptr;
     QLabel         *m_boxLine      = nullptr; // what the chat's box has, and its size
     QPushButton    *m_resetBox     = nullptr;
+    QComboBox      *m_system       = nullptr; // the chat's Linux system: the model chooses, or one you set
+    QLabel         *m_systemLabel  = nullptr;
     QStringList     m_pendingNotes;           // for the model, with your next message (the box was reset)
     QLabel         *m_sandboxLine  = nullptr; // which sandbox runs use, and Docker's state
     QPushButton    *m_startDocker  = nullptr;

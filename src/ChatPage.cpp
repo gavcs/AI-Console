@@ -652,6 +652,18 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent) {
     m_resetBox->setToolTip("Delete what was installed in this chat's box: later runs start from the plain image "
                            "again. The workspace's files stay.");
     connect(m_resetBox, &QPushButton::clicked, this, &ChatPage::resetBox);
+    m_systemLabel = new QLabel("System:");
+    m_systemLabel->setObjectName("subtle");
+    m_system = new QComboBox;
+    m_system->setObjectName("chatSystem");
+    m_system->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+    m_system->setToolTip("The Linux system this chat's runs use. \"The model chooses\": the standard image unless "
+                         "the model names a system for a run (shown on its card). Any other: every run uses that "
+                         "one. Each system has its own box. Add your own in sandbox_systems.json in the app's data "
+                         "folder.");
+    connect(m_system, &QComboBox::activated, this, [this](int i) {
+        setChatSystem(m_system->itemData(i).toString());
+    });
     m_sandboxLine = new QLabel;
     m_sandboxLine->setObjectName("sandboxLine");
     m_sandboxLine->setWordWrap(true);
@@ -696,6 +708,12 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent) {
     runCodeButtons->addWidget(m_openWorkspace);
     runCodeButtons->addStretch(1);
     chatCol->addLayout(runCodeButtons);
+    auto *systemRow = new QHBoxLayout;
+    systemRow->setContentsMargins(0, 0, 0, 0);
+    systemRow->addWidget(m_systemLabel);
+    systemRow->addWidget(m_system);
+    systemRow->addStretch(1);
+    chatCol->addLayout(systemRow);
     auto *boxRow = new QHBoxLayout;
     boxRow->setContentsMargins(0, 0, 0, 0);
     boxRow->addWidget(m_boxLine, 1);
@@ -2429,6 +2447,42 @@ void ChatPage::drawRunCode() {
     m_askAgain->setVisible(on && (how == QLatin1String("like") || how == QLatin1String("all")));
     m_allowAll->setVisible(on && how != QLatin1String("all"));
     m_openWorkspace->setVisible(on && QFileInfo(p.workspace).isDir());
+    // The chat's system: the model chooses, or the one you set (sandbox_system.json).
+    const QJsonArray systems = commands::sandboxSystems();
+    QHash<QString, QString> systemNames;
+    {
+        QStringList want{QString(), QStringLiteral("standard")};
+        for (const QJsonValue &v : systems)
+            want << v.toObject().value("id").toString().toLower();
+        QStringList have;
+        for (int i = 0; i < m_system->count(); ++i)
+            have << m_system->itemData(i).toString();
+        if (have != want) {
+            const QSignalBlocker block(m_system);
+            m_system->clear();
+            m_system->addItem(QStringLiteral("The model chooses"), QString());
+            m_system->addItem(QStringLiteral("Standard: Debian with the language"), QStringLiteral("standard"));
+            for (const QJsonValue &v : systems) {
+                const QJsonObject o = v.toObject();
+                m_system->addItem(o.value("name").toString(), o.value("id").toString().toLower());
+                m_system->setItemData(m_system->count() - 1,
+                                      o.value("image").toString() +
+                                          (o.value("about").toString().isEmpty()
+                                               ? QString() : QStringLiteral("\n") + o.value("about").toString()),
+                                      Qt::ToolTipRole);
+            }
+        }
+        for (const QJsonValue &v : systems)
+            systemNames.insert(v.toObject().value("id").toString().toLower(), v.toObject().value("name").toString());
+        QString chosen;
+        QFile sf(p.systemFile);
+        if (on && sf.open(QIODevice::ReadOnly))
+            chosen = QJsonDocument::fromJson(sf.readAll()).object().value("system").toString();
+        const QSignalBlocker block(m_system);
+        m_system->setCurrentIndex(qMax(0, m_system->findData(chosen)));
+    }
+    m_system->setVisible(on);
+    m_systemLabel->setVisible(on);
     // The chat's box: what was installed in it, and what it takes on disk (its layers are sparse).
     QStringList installed;
     qint64 used = 0;
@@ -2437,9 +2491,14 @@ void ChatPage::drawRunCode() {
         if (f.open(QIODevice::ReadOnly))
             for (const QJsonValue &v : QJsonDocument::fromJson(f.readAll()).array()) {
                 const QJsonObject o = v.toObject();
-                for (const QJsonValue &pk : o.value("packages").toArray())
-                    if (!installed.contains(pk.toString()))
-                        installed << pk.toString();
+                const QString sys = o.value("system").toString();
+                for (const QJsonValue &pk : o.value("packages").toArray()) {
+                    const QString item = sys.isEmpty() ? pk.toString()
+                                                       : QStringLiteral("%1 (%2)").arg(pk.toString(),
+                                                                                       systemNames.value(sys, sys));
+                    if (!installed.contains(item))
+                        installed << item;
+                }
             }
         for (const QFileInfo &fi : QDir(p.box).entryInfoList(QDir::Files)) {
             struct stat st;
@@ -2626,6 +2685,47 @@ void ChatPage::resetBox() {
                                      "you need a tool again.")
                           .arg(QTime::currentTime().toString(QStringLiteral("HH:mm")),
                                had.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(had.join(", ")));
+    drawRunCode();
+}
+
+void ChatPage::setChatSystem(const QString &id) {
+    if (m_messagesPath.isEmpty())
+        return;
+    const commands::CodeRunnerPaths p = commands::codeRunnerPaths(m_messagesPath);
+    QString was;
+    {
+        QFile f(p.systemFile);
+        if (f.open(QIODevice::ReadOnly))
+            was = QJsonDocument::fromJson(f.readAll()).object().value("system").toString();
+    }
+    if (was == id)
+        return;
+    if (id.isEmpty()) {
+        QFile::remove(p.systemFile);
+    } else {
+        QDir().mkpath(QFileInfo(p.systemFile).absolutePath());
+        QSaveFile f(p.systemFile);
+        if (f.open(QIODevice::WriteOnly)) {
+            f.write(QJsonDocument(QJsonObject{{"system", id}}).toJson(QJsonDocument::Compact));
+            f.commit();
+        }
+    }
+    // The model is told with your next message (its runs are refused another system until then too).
+    QString name = id;
+    for (const QJsonValue &v : commands::sandboxSystems())
+        if (v.toObject().value("id").toString().toLower() == id)
+            name = QStringLiteral("%1 (%2)").arg(v.toObject().value("name").toString(),
+                                                 v.toObject().value("image").toString());
+    m_pendingNotes.removeIf([](const QString &n) { return n.startsWith(QLatin1String("The user set this chat's")); });
+    m_pendingNotes << (id.isEmpty()
+                           ? QStringLiteral("The user set this chat's sandbox system back to \"the model chooses\": "
+                                            "runs use the standard image unless you name a `system`.")
+                       : id == QLatin1String("standard")
+                           ? QStringLiteral("The user set this chat's sandbox system to the standard images (Debian "
+                                            "with the run's language): every run uses them; leave `system` out.")
+                           : QStringLiteral("The user set this chat's sandbox system to %1: every run, shell, job "
+                                            "and install uses it; leave `system` out. It starts small: install what "
+                                            "a task needs (list_systems says how).").arg(name));
     drawRunCode();
 }
 

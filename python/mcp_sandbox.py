@@ -27,6 +27,11 @@ server only reads:
 Either way two kinds of run always ask: one that wants a folder of yours, and
 root (or powers, which are root there) in Docker.
 
+A run may name a Linux system (sandbox_systems.json: Kali, Ubuntu, Alpine ...; list_systems),
+whose image every run, shell, job and install then uses, each with a box of its own. If the
+user set one for the chat (--system-file, {"system": "<id>"}, which the app writes), every
+run uses it and a request naming another is refused. --systems adds the user's own.
+
 install_tools asks too (a request with "kind": "install"), and only Allow all
 lets one go ahead without asking. It installs into the chat's box (--box, by
 default "box" next to the workspace): as root and with the network, for the
@@ -67,6 +72,7 @@ CODE_SHOWN = 20_000              # characters of the code put in the request
 WORKSPACE = Path.home() / ".ai-console-sandbox"
 APPROVALS: Path | None = None
 ALLOW_FILE: Path | None = None
+SYSTEM_FILE: Path | None = None    # the chat's system, if the user set one (the app writes it)
 WHO = ""                          # who asks, shown with the request (a worker's name)
 BOX = ""                          # the chat's box (what installs put in the system), see sandbox.py
 STARTED = time.time()
@@ -91,6 +97,10 @@ mcp = FastMCP("sandbox", log_level="WARNING", instructions=(
     "When a task needs a tool the image lacks (nmap, binwalk, a Python or npm package), ask for it with "
     "install_tools: the user approves it, and it stays in this chat's box for later runs (python, bash and "
     "sh share one box; javascript has its own). Don't try to download tools from inside run_code. "
+    "Runs use a standard Debian image with the run's language ready, unless you name a `system` "
+    "(list_systems: Kali Linux, Ubuntu, Alpine, Fedora ...), which every run, shell, job and install then "
+    "uses; each system has its own box, so install into the one you will run in. The user may set one "
+    "system for the chat: then every run uses it. "
     "For step-by-step work use run_shell: each command starts in the folder the last one ended in, with "
     "the variables it exported. For something long (a listener, a scan) use start_job, then job_output "
     "to see how it is going, and stop_job when done. The user has no way to run code in this sandbox themselves: when they ask "
@@ -118,6 +128,34 @@ def allow_mode() -> dict:
     return {"mode": mode if mode in ("ask", "like", "all") else "ask",
             "granted": {"network": bool(g.get("network")), "root": bool(g.get("root")),
                         "powers": [str(x) for x in g.get("powers") or [] if isinstance(x, str)]}}
+
+
+def chat_system() -> tuple[bool, "sandbox.System | None"]:
+    """(whether the user set this chat's system, the system: None for standard). --system-file:
+    {"system": "<id>"}; absent or empty: the model chooses."""
+    try:
+        sid = str(json.loads(SYSTEM_FILE.read_text(encoding="utf-8")).get("system") or "") if SYSTEM_FILE else ""
+    except (OSError, ValueError, AttributeError):
+        sid = ""
+    if not sid:
+        return False, None
+    found, why = sandbox.find_system(sid)
+    return (True, found) if not why else (False, None)
+
+
+def pick_system(asked: str) -> tuple[bool, "sandbox.System | None", str]:
+    """The system a request runs in: (set for the chat?, the system, why it can't ("" if it can))."""
+    fixed, chosen = chat_system()
+    asked = (asked or "").strip()
+    if fixed:
+        found, why = sandbox.find_system(asked)
+        if asked and (why or found != chosen):
+            name = chosen.name if chosen else "the standard images"
+            return True, chosen, (f"the user set this chat's system to {name}: leave `system` out "
+                                  f"(or name {chosen.id if chosen else sandbox.STANDARD})")
+        return True, chosen, ""
+    found, why = sandbox.find_system(asked)
+    return False, found, why
 
 
 def always_asks(request: dict) -> str:
@@ -175,7 +213,8 @@ def ask(request: dict) -> tuple[bool, str, str]:
     request = dict(request, id=rid, pid=os.getpid(), created=time.time(), who=WHO,
                    can_always=not always_asks(request) and request.get("kind") != "install",
                    always_asks=always_asks(request),
-                   sandbox=sandbox.kind(BACKEND, request.get("language", "")), workspace=str(WORKSPACE))
+                   sandbox=request.get("sandbox") or sandbox.kind(BACKEND, request.get("language", "")),
+                   workspace=str(WORKSPACE))
     _pending.add(path)
     _write_json(path, request)
     try:
@@ -218,7 +257,7 @@ def _inside(rel: str) -> Path:
 @mcp.tool()
 def run_code(language: str, code: str, purpose: str = "", files: dict[str, str] | None = None,
              stdin: str = "", timeout_seconds: int = sandbox.DEFAULT_TIMEOUT, network: bool = False,
-             folder: str = "", root: bool = False, powers: list[str] | None = None) -> str:
+             folder: str = "", root: bool = False, powers: list[str] | None = None, system: str = "") -> str:
     """Run a program in the sandbox, once the user approves it. Returns its output and exit code.
 
     language: python, bash, sh, zsh, javascript (Node), ruby or perl (what this Mac has).
@@ -233,35 +272,45 @@ def run_code(language: str, code: str, purpose: str = "", files: dict[str, str] 
     powers: special powers it needs as your user, only these: net_raw (raw sockets: ping, nmap
         SYN scans), net_admin (the box's own network), ptrace (gdb attaching, strace),
         net_bind_service (ports below 1024). In Docker these make the run root.
+    system: a Linux system to run in (list_systems), e.g. kali; leave it out for the standard image.
+        The language's program must be in it (a system starts small: install python3 first).
     """
     return _run(language, code, purpose, files=files, stdin=stdin, timeout_seconds=timeout_seconds,
-                network=network, folder=folder, root=root, powers=powers)
+                network=network, folder=folder, root=root, powers=powers, system=system)
 
 
 @mcp.tool()
 def run_shell(command: str, purpose: str = "", timeout_seconds: int = sandbox.DEFAULT_TIMEOUT,
-              network: bool = False, folder: str = "", root: bool = False, powers: list[str] | None = None) -> str:
-    """Run a bash command in this chat's shell, once the user approves it: it starts in the folder
+              network: bool = False, folder: str = "", root: bool = False, powers: list[str] | None = None,
+              system: str = "") -> str:
+    """Run a bash command (sh in a system without bash) in this chat's shell, once the user approves it: it starts in the folder
     the last one ended in, with the variables it exported (use `export`), so you can work step by
     step (cd into a folder, set a variable, run a tool you installed). Each command still runs in
     a sandbox of its own, with only what it is allowed; background processes end with it (use
-    start_job for long ones). Same options as run_code.
+    start_job for long ones). Same options as run_code, system included.
     """
     cwd = sandbox.shell_cwd(str(WORKSPACE))
-    return _run("bash", sandbox.shell_script(command), purpose, timeout_seconds=timeout_seconds, network=network,
-                folder=folder, root=root, powers=powers, shown=command, kind="shell", cwd=cwd)
+    fixed, chosen, why = pick_system(system)
+    return _run(sandbox.shell_language(chosen) if not why else "bash", sandbox.shell_script(command), purpose,
+                timeout_seconds=timeout_seconds, network=network, folder=folder, root=root, powers=powers,
+                shown=command, kind="shell", cwd=cwd, system=system)
 
 
 def _run(language: str, code: str, purpose: str = "", *, files: dict[str, str] | None = None, stdin: str = "",
          timeout_seconds: int = sandbox.DEFAULT_TIMEOUT, network: bool = False, folder: str = "",
          root: bool = False, powers: list[str] | None = None, shown: str | None = None, kind: str = "",
-         cwd: str = "") -> str:
+         cwd: str = "", system: str = "") -> str:
     """run_code and run_shell: ask, run, report. `shown`: what the user sees as the code (the
     shell's command, not its wrapper)."""
     lang = sandbox.language_name(language)
+    fixed, chosen, why = pick_system(system)
+    if why:
+        return f"NOT RUN: {why}"
     use, why = sandbox.choose(BACKEND, lang)
     if not use:
         return f"NOT RUN: {why}"
+    if refused := sandbox.system_refused(use, chosen):
+        return f"NOT RUN: {refused}"
     if use == "seatbelt" and sandbox.program_for(lang) is None:
         return f"NOT RUN: {language!r} is not available. This Mac has: {', '.join(sandbox.languages())}"
     if use == "seatbelt" and not sandbox.available():
@@ -279,28 +328,31 @@ def _run(language: str, code: str, purpose: str = "", *, files: dict[str, str] |
         return f"NOT RUN: {refused}"
     timeout = max(1, min(int(timeout_seconds or sandbox.DEFAULT_TIMEOUT), sandbox.MAX_TIMEOUT))
     shown = code if shown is None else shown
+    name = sandbox.kind(BACKEND, lang, chosen)
     request = {"language": lang, "code": shown[:CODE_SHOWN], "code_cut": len(shown) > CODE_SHOWN,
                "purpose": purpose.strip()[:500], "files": sorted((files or {}).keys())[:50],
                "network": bool(network), "folder": folder, "root": root, "powers": names, "use": use,
-               "timeout": timeout,
-               "permissions": sandbox.permissions(use, sandbox.kind(BACKEND, lang), network=bool(network),
-                                                  folder=folder, root=root, powers=names, timeout=timeout)}
+               "timeout": timeout, "sandbox": name, "system": chosen.id if chosen else "",
+               "permissions": sandbox.permissions(use, name, network=bool(network), folder=folder, root=root,
+                                                  powers=names, timeout=timeout, system=chosen,
+                                                  image=sandbox.image_for(lang, chosen)[0], fixed=fixed)}
     if kind:
         request["kind"] = kind
     if kind == "shell":
         request["cwd"] = cwd
-        request["permissions"].insert(1, {"label": "Starts in", "warn": False,
+        request["permissions"].insert(2 if chosen or fixed else 1, {"label": "Starts in", "warn": False,
                                           "value": f"{cwd} (the shell's folder: where the last command ended)"})
     allowed, how, rid = ask(request)
     if not allowed:
-        report = f"sandbox: {sandbox.kind(BACKEND, lang)}\nNOT RUN: {how}"
+        report = f"sandbox: {name}\nNOT RUN: {how}"
     else:
         res = sandbox.run(lang, code, str(WORKSPACE), files=files, stdin=stdin, timeout=request["timeout"],
                           network=bool(network), folder=folder, backend=BACKEND, root=root, powers=names,
-                          box=BOX)
+                          box=BOX, system=chosen)
         report = sandbox.report(res, network=bool(network), folder=folder, note=how, root=root, powers=names)
     with _recent_lock:
-        RECENT.append({"when": time.strftime("%H:%M:%S"), "language": "shell" if kind == "shell" else lang,
+        RECENT.append({"when": time.strftime("%H:%M:%S"), "language": ("shell" if kind == "shell" else lang) +
+                       (f" ({chosen.id})" if chosen else ""),
                        "purpose": request["purpose"], "report": report})
     report = reset_note() + report
     if rid and APPROVALS is not None and allowed:
@@ -330,14 +382,18 @@ def _watch(job: "sandbox.Job") -> None:
 
 @mcp.tool()
 def start_job(command: str, purpose: str = "", timeout_minutes: int = 30, network: bool = False,
-              root: bool = False, powers: list[str] | None = None) -> str:
-    """Start a long bash command in the background, once the user approves it: a listener, a scan,
+              root: bool = False, powers: list[str] | None = None, system: str = "") -> str:
+    """Start a long bash command (sh in a system without bash) in the background, once the user approves it: a listener, a scan,
     a build. Returns its job id at once; read its output with job_output, end it with stop_job.
     It starts in the chat's shell's folder, with its exported variables, and sees what was
     installed in the box. timeout_minutes: it is stopped after this long (at most 240). network,
-    root, powers: as for run_code. Only in an Apple container or Docker.
+    root, powers, system: as for run_code. Only in an Apple container or Docker.
     """
-    use, why = sandbox.choose(BACKEND, "bash")
+    fixed, chosen, why = pick_system(system)
+    if why:
+        return f"NOT STARTED: {why}"
+    shell = sandbox.shell_language(chosen)
+    use, why = sandbox.choose(BACKEND, shell)
     if use not in ("apple", "docker"):
         return ("NOT STARTED: long jobs need an Apple container or Docker; this chat's runs use macOS Seatbelt"
                 if use == "seatbelt" else f"NOT STARTED: {why}")
@@ -348,10 +404,12 @@ def start_job(command: str, purpose: str = "", timeout_minutes: int = 30, networ
         return f"NOT STARTED: unknown powers {', '.join(unknown)}. The ones there are: {', '.join(sandbox.POWERS)}"
     timeout = max(60, min(int(timeout_minutes or 30) * 60, sandbox.MAX_JOB_TIMEOUT))
     cwd = sandbox.shell_cwd(str(WORKSPACE))
-    name = sandbox.kind(BACKEND, "bash")
-    perms = sandbox.job_permissions(use, name, network=bool(network), root=bool(root), powers=names, timeout=timeout)
-    perms.insert(1, {"label": "Starts in", "value": f"{cwd} (the shell's folder)", "warn": False})
-    request = {"kind": "job", "language": "bash", "code": command[:CODE_SHOWN], "code_cut": len(command) > CODE_SHOWN,
+    name = sandbox.kind(BACKEND, shell, chosen)
+    perms = sandbox.job_permissions(use, name, network=bool(network), root=bool(root), powers=names, timeout=timeout,
+                                    system=chosen, fixed=fixed)
+    perms.insert(2 if chosen or fixed else 1, {"label": "Starts in", "value": f"{cwd} (the shell's folder)",
+                                               "warn": False})
+    request = {"kind": "job", "language": shell, "sandbox": name, "system": chosen.id if chosen else "", "code": command[:CODE_SHOWN], "code_cut": len(command) > CODE_SHOWN,
                "purpose": purpose.strip()[:500], "files": [], "network": bool(network), "folder": "",
                "root": bool(root), "powers": names, "use": use, "timeout": timeout, "cwd": cwd,
                "permissions": perms}
@@ -361,7 +419,8 @@ def start_job(command: str, purpose: str = "", timeout_minutes: int = 30, networ
     else:
         job_id = "job-" + uuid.uuid4().hex[:6]
         job, why = sandbox.start_job(job_id, command, str(WORKSPACE), JOBS_DIR, box=BOX, backend=BACKEND,
-                                     network=bool(network), root=bool(root), powers=names, timeout=timeout)
+                                     network=bool(network), root=bool(root), powers=names, timeout=timeout,
+                                     system=chosen)
         if not job:
             report = f"sandbox: {name}\nNOT STARTED: {why}"
         else:
@@ -459,25 +518,29 @@ def reset_note() -> str:
             "if you need a tool again.\n")
 
 
-def _note_installed(manager: str, packages: list[str]) -> None:
+def _note_installed(manager: str, packages: list[str], system: str = "") -> None:
     """What the box has, for the chat to show (<box>/installed.json)."""
     f = Path(BOX) / "installed.json"
     try:
         done = json.loads(f.read_text(encoding="utf-8")) if f.exists() else []
     except (OSError, ValueError):
         done = []
-    done.append({"manager": manager, "packages": packages, "when": time.strftime("%Y-%m-%d %H:%M")})
+    done.append({"manager": manager, "packages": packages, "when": time.strftime("%Y-%m-%d %H:%M"),
+                 **({"system": system} if system else {})})
     with contextlib.suppress(OSError):
         Path(BOX).mkdir(parents=True, exist_ok=True)
         _write_json(f, done)
 
 
 @mcp.tool()
-def install_tools(manager: str, packages: list[str], purpose: str = "") -> str:
+def install_tools(manager: str, packages: list[str], purpose: str = "", system: str = "") -> str:
     """Ask the user to install tools in this chat's box, so later runs can use them. Returns how it went.
 
-    manager: apt (Debian packages: nmap, binwalk, gdb, radare2 ...; for python, bash and sh runs),
-        pip (Python packages; for python runs) or npm (global Node packages; for javascript runs).
+    manager: in the standard images: apt (Debian packages: nmap, binwalk, gdb, radare2 ...; for
+        python, bash and sh runs), pip (Python packages; for python runs) or npm (global Node
+        packages; for javascript runs). In a system: its own manager (list_systems: apt, apk,
+        dnf, zypper or pacman), or pip and npm once python3 or node is installed in it.
+    system: install into that system's box (list_systems); leave it out for the standard images.
     packages: plain package names, optionally with a version (apt: name=version, pip: name==1.2,
         npm: name@1.2). No web addresses, paths or options.
     purpose: one line for the user: what the tools are for.
@@ -488,32 +551,38 @@ def install_tools(manager: str, packages: list[str], purpose: str = "") -> str:
     if isinstance(packages, str):
         packages = packages.replace(",", " ").split()
     packages = [str(p).strip() for p in packages or [] if str(p).strip()]
-    if refused := sandbox.install_refused(manager, packages):
+    fixed, chosen, why = pick_system(system)
+    if why:
+        return f"NOT INSTALLED: {why}"
+    if refused := sandbox.install_refused(manager, packages, chosen):
         return f"NOT INSTALLED: {refused}"
-    lang = sandbox.INSTALLERS[manager]["language"]
+    lang = sandbox.install_language(manager, chosen)
     use, why = sandbox.choose(BACKEND, lang)
     if use not in ("apple", "docker"):
         return ("NOT INSTALLED: installing tools needs an Apple container or Docker; this chat's runs use "
                 "macOS Seatbelt" if use == "seatbelt" else f"NOT INSTALLED: {why}")
-    name = sandbox.kind(BACKEND, lang)
-    command = sandbox.install_command(manager, packages)
+    name = sandbox.kind(BACKEND, lang, chosen)
+    command = sandbox.install_command(manager, packages, chosen)
     request = {"kind": "install", "language": lang, "manager": manager, "packages": packages,
+               "sandbox": name, "system": chosen.id if chosen else "",
                "code": command, "code_cut": False, "purpose": purpose.strip()[:500], "files": [],
                "network": True, "folder": "", "root": True, "powers": [], "use": use,
                "timeout": sandbox.INSTALL_TIMEOUT,
-               "permissions": sandbox.install_permissions(use, name, manager, packages)}
+               "permissions": sandbox.install_permissions(use, name, manager, packages, system=chosen,
+                                                          fixed=fixed)}
     allowed, how, rid = ask(request)
     what = f"{manager}: {', '.join(packages)}"
     if not allowed:
         report = f"sandbox: {name}\nNOT INSTALLED ({what}): {how}"
     else:
-        res = sandbox.install(manager, packages, str(WORKSPACE), BOX, backend=BACKEND)
+        res = sandbox.install(manager, packages, str(WORKSPACE), BOX, backend=BACKEND, system=chosen)
         report = sandbox.report(res, network=True, root=True, note=how)
         if not res.error:
             ok = res.exit_code == 0 and not res.stopped
             if ok:
-                _note_installed(manager, packages)
-            report += ("\n" + (f"INSTALLED ({what}) in this chat's box: later runs can use it."
+                _note_installed(manager, packages, chosen.id if chosen else "")
+            box = f"the {chosen.name} box" if chosen else "this chat's box"
+            report += ("\n" + (f"INSTALLED ({what}) in {box}: later runs can use it."
                                if ok else f"THE INSTALL FAILED ({what}): see its output above."))
     report = reset_note() + report
     with _recent_lock:
@@ -523,6 +592,23 @@ def install_tools(manager: str, packages: list[str], purpose: str = "") -> str:
         with contextlib.suppress(OSError):
             _write_json(APPROVALS / f"{rid}.result.json", {"report": report})
     return report
+
+
+@mcp.tool()
+def list_systems() -> str:
+    """The Linux systems runs can use (the `system` of run_code, run_shell, start_job and
+    install_tools), and whether the user set one for this chat. No approval needed."""
+    fixed, chosen = chat_system()
+    lines = []
+    if fixed:
+        lines.append(f"The user set this chat's system to {chosen.name if chosen else 'standard'}: every run uses "
+                     "it; leave `system` out.")
+    lines.append(f"{sandbox.STANDARD}: the language's own image (Debian, with python, node, ruby or perl ready; "
+                 "installs with apt, pip or npm). The default.")
+    for s in sandbox.systems().values():
+        lines.append(f"{s.id}: {s.name} ({s.image}) · installs with {s.manager} · shell {s.shell}"
+                     + (f" · {s.about}" if s.about else "") + (" · added by the user" if s.own else ""))
+    return "\n".join(lines)
 
 
 @mcp.tool()
@@ -568,11 +654,13 @@ def read_file(path: str, offset: int = 0, limit: int = 400) -> str:
 
 
 def main(argv=None):
-    global WORKSPACE, APPROVALS, ALLOW_FILE, WHO, BACKEND, BOX, JOBS_DIR
+    global WORKSPACE, APPROVALS, ALLOW_FILE, SYSTEM_FILE, WHO, BACKEND, BOX, JOBS_DIR
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--workspace", required=True, help="the chat's workspace folder")
     ap.add_argument("--approvals", help="folder where requests wait for the app's answer")
     ap.add_argument("--allow-file", help="JSON the app writes: the chat's approval mode (see the top)")
+    ap.add_argument("--system-file", help="JSON the app writes: the chat's system, if the user set one")
+    ap.add_argument("--systems", default="", help="the user's own systems (sandbox_systems.json, data folder)")
     ap.add_argument("--who", default="", help="who is asking, shown with each request")
     ap.add_argument("--box", default="", help="the chat's box (default: \"box\" next to the workspace)")
     ap.add_argument("--http", type=int, default=0, metavar="PORT",
@@ -587,6 +675,9 @@ def main(argv=None):
     WORKSPACE.mkdir(parents=True, exist_ok=True)
     APPROVALS = Path(a.approvals).expanduser() if a.approvals else None
     ALLOW_FILE = Path(a.allow_file).expanduser() if a.allow_file else None
+    SYSTEM_FILE = Path(a.system_file).expanduser() if a.system_file else None
+    if a.systems:
+        sandbox.USER_SYSTEMS = str(Path(a.systems).expanduser())
     WHO = a.who or os.environ.get("AI_CONSOLE_WORKER", "")
     BOX = str(Path(a.box).expanduser() if a.box else WORKSPACE.parent / "box")
     JOBS_DIR = str(WORKSPACE.parent / "sandbox_jobs")

@@ -508,7 +508,8 @@ still gets only what you allow it (as you, no network, unless you say
 otherwise). Python, bash and sh share one box; JavaScript has its own. In an
 Apple container the box is a small disk of the chat's own changes, layered
 over the image, which is unpacked once and shared by every chat (nmap and
-its libraries come to about 50 MB). In Docker it is an image of the chat's
+its libraries come to about 50 MB; what an install downloads and then deletes
+is given back to the Mac's disk at once). In Docker it is an image of the chat's
 own. The Chat tab says what the box has and what it takes on disk; **Reset
 box** deletes it (and the Docker images), and runs start from the plain image
 again. A chat that never installed anything has no box: each run starts
@@ -517,6 +518,38 @@ fresh from the image, read-only. Seatbelt can't install anything.
 When you reset the box, the model is told: with your next message (a note
 marked as the app's, not shown in your message), and, if it is in the middle
 of a reply, with its next run's result.
+
+**Systems: other Linux distributions.** By default a run uses its language's
+image (Debian, with the language ready). A run can name a **system** instead,
+and its shell commands, jobs and installs then use that system's image:
+
+| id | System | Image | Installs with |
+|---|---|---|---|
+| `kali` | Kali Linux | `kalilinux/kali-rolling` | apt (Kali's servers) |
+| `ubuntu` | Ubuntu 24.04 | `ubuntu:24.04` | apt |
+| `debian` | Debian | `debian:stable-slim` | apt |
+| `alpine` | Alpine Linux | `alpine:3` | apk (its shell is sh, not bash) |
+| `fedora` | Fedora | `fedora:latest` | dnf |
+| `opensuse` | openSUSE Tumbleweed | `opensuse/tumbleweed` | zypper |
+
+They are all official images for Apple silicon and share the one kernel, so
+each system costs only its own download, the first time it is used. A system
+starts small: the model installs what a task needs (Python too), with the
+system's own package manager, or pip and npm once Python or Node is there.
+Each system has its own box, so tools installed in Kali are not in Ubuntu.
+The model sees the list with `list_systems`; its request's card has a
+**System** line saying which one it asked for. **System** on the Chat tab
+picks who decides: **The model chooses** (the default), or one system for the
+chat, which every run then uses (the card says so, and a run naming another is
+refused). The model is told when you change it, with your next message.
+
+Add your own systems in `sandbox_systems.json` in the data folder, in the
+same form as the app's (`python/sandbox_systems.json`): `id`, `name`,
+`image`, `manager` (apt, apk, dnf, zypper or pacman), `source` (where its
+packages come from, shown before an install), `shell` (bash or sh) and
+`about`. One with the id of the app's replaces it. An image must have a
+`linux/arm64` variant for Apple containers. Systems need an Apple container or
+Docker: Seatbelt runs on the Mac itself.
 
 What a run can do:
 

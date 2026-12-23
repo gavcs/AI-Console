@@ -559,20 +559,51 @@ inline QJsonObject delegateServer(const LaunchConfig &c, const QJsonArray &serve
 // next to its messages: the workspace its runs share, the folder where its
 // requests wait for your answer, and the file that says "always for this chat".
 // The sandbox can write only the first of them.
-// `box` holds what installs put in the chat's sandbox system (python/sandbox.py).
+// `box` holds what installs put in the chat's sandbox system (python/sandbox.py);
+// `systemFile` the Linux system you set for the chat ({"system": id}; none: the model chooses).
 struct CodeRunnerPaths {
-    QString workspace, approvals, allowFile, box, jobs;
+    QString workspace, approvals, allowFile, box, jobs, systemFile;
 };
 
 inline CodeRunnerPaths codeRunnerPaths(const QString &messagesPath) {
     const QString dir = QFileInfo(messagesPath).absolutePath();
-    return {dir + "/sandbox", dir + "/approvals", dir + "/sandbox_allow.json", dir + "/box", dir + "/sandbox_jobs"};
+    return {dir + "/sandbox", dir + "/approvals", dir + "/sandbox_allow.json", dir + "/box", dir + "/sandbox_jobs",
+            dir + "/sandbox_system.json"};
+}
+
+// The user's own sandbox systems, added to the app's (python/sandbox_systems.json).
+inline QString userSandboxSystems() { return paths::dataDir() + QStringLiteral("/sandbox_systems.json"); }
+
+// The Linux systems a chat's runs can use: [{id, name, image, ...}], the app's then the user's
+// (one of the user's replaces the app's of the same id), as python/sandbox.py systems() reads them.
+inline QJsonArray sandboxSystems() {
+    QJsonArray out;
+    QStringList ids;
+    for (const QString &path : {pythonDir() + QStringLiteral("/sandbox_systems.json"), userSandboxSystems()}) {
+        QFile f(path);
+        if (!f.open(QIODevice::ReadOnly))
+            continue;
+        for (const QJsonValue &v : QJsonDocument::fromJson(f.readAll()).object().value("systems").toArray()) {
+            const QJsonObject o = v.toObject();
+            const QString id = o.value("id").toString().trimmed().toLower();
+            if (id.isEmpty() || id == QLatin1String("standard") || o.value("image").toString().isEmpty())
+                continue;
+            if (const qsizetype at = ids.indexOf(id); at >= 0)
+                out[at] = o;
+            else {
+                ids << id;
+                out.append(o);
+            }
+        }
+    }
+    return out;
 }
 
 inline QJsonObject codeRunnerServer(const QString &messagesPath) {
     const CodeRunnerPaths p = codeRunnerPaths(messagesPath);
     QJsonArray args{pythonDir() + "/mcp_sandbox.py", "--workspace", p.workspace, "--approvals", p.approvals,
-                    "--allow-file", p.allowFile, "--box", p.box, "--sandbox", settings::current().sandbox};
+                    "--allow-file", p.allowFile, "--box", p.box, "--system-file", p.systemFile,
+                    "--systems", userSandboxSystems(), "--sandbox", settings::current().sandbox};
     if (!vmHelper().isEmpty())
         for (const QString &a : {QStringLiteral("--vm-helper"), vmHelper(), QStringLiteral("--vm-dir"), vmDir()})
             args.append(a);

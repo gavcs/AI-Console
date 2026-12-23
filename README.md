@@ -961,6 +961,15 @@ or network is needed and none of your settings are touched. See [tests/README.md
   support tool calls; see [Providers](#providers).
 - **Claude Code: "Not logged in".** Run `claude` in a terminal and `/login`.
 
+## Plugins (planned)
+
+Plugins aren't built yet. [docs/plugins.md](docs/plugins.md) lays down their
+foundations: what a plugin is on disk, its manifest, how it runs (always as a
+separate program), the permissions it asks for, how it's installed, pinned and
+updated, and how it connects to other applications such as Ghidra or VS Code.
+Sandbox backends, panels, commands, tool servers and systems are all kinds of
+contribution, and new kinds can be added without breaking published plugins.
+
 ## How it fits together
 
 | Piece | Role |

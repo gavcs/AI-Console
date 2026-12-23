@@ -1081,8 +1081,9 @@ def run(language: str, code: str, workspace: str, *, files: dict[str, str] | Non
                          f"{system.manager}, the package that has {program}; a system starts small)")
         elif system is not None and res.exit_code == 127 and not res.error and not res.stopped:
             res.note = (res.note + "; " if res.note else "") + \
-                f"exit code 127 is \"not found\": if {program} or a tool isn't in {system.name}, ask for it " \
-                f"with install_tools (manager {system.manager})"
+                ("exit code 127 is \"not found\": if a command it ran isn't in " if program in ("sh", "bash")
+                 else f"exit code 127 is \"not found\": if {program} or a command it ran isn't in ") + \
+                f"{system.name}, ask for it with install_tools (manager {system.manager})"
         return res
     try:
         prof = profile(str(ws), read=[program_root(program)], write=writable, network=network)

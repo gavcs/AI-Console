@@ -322,6 +322,10 @@ inline QList<ServerConfig> presets() {
                 list << parseServers(f.readAll(), &err);
         }
     }
+    for (const QByteArray &text : contrib::pluginPresets()) {      // the plugins' that are on
+        QString err;
+        list << parseServers(text, &err);
+    }
     return list;
 }
 
@@ -331,6 +335,13 @@ inline QString expand(QString s, const LocationConfig &l) {
         s = QDir::homePath() + s.mid(1);
     s.replace(QLatin1String("${HOME}"), QDir::homePath());
     s.replace(QLatin1String("${APP_PYTHON}"), commands::pythonDir());
+    // A server made from a plugin's preset: the plugin's folder and its storage, wherever they are.
+    static const QRegularExpression pluginVar(QStringLiteral("\\$\\{PLUGIN(_DATA)?:([a-z0-9.-]+)\\}"));
+    for (QRegularExpressionMatch m = pluginVar.match(s); m.hasMatch(); m = pluginVar.match(s)) {
+        const QString id = m.captured(2);
+        s.replace(m.capturedStart(), m.capturedLength(),
+                  m.captured(1).isEmpty() ? plugins::folderOf(id) : plugins::dataFolder(id));
+    }
     if (l.service.enabled) {
         s.replace(QLatin1String("${SERVICE_PORT}"), QString::number(l.service.macPort()));
         s.replace(QLatin1String("${SERVICE_URL}"), QStringLiteral("http://127.0.0.1:%1").arg(l.service.macPort()));
@@ -583,6 +594,9 @@ inline QJsonObject codeRunnerServer(const QString &messagesPath) {
                     "--allow-file", p.allowFile, "--box", p.box, "--system-file", p.systemFile,
                     "--systems", userSandboxSystems(), "--sandbox", settings::current().sandbox,
                     "--extras", contrib::switchesOn().join(',')};
+    for (const QString &dir : contrib::codeRunnerPlugins())
+        for (const QString &a : {QStringLiteral("--plugin"), dir})
+            args.append(a);
     if (!vmHelper().isEmpty())
         for (const QString &a : {QStringLiteral("--vm-helper"), vmHelper(), QStringLiteral("--vm-dir"), vmDir()})
             args.append(a);

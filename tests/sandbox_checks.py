@@ -976,8 +976,43 @@ def backend_checks():
         del sandbox.BACKENDS["remote"]
 
 
+
+def plugin_checks():
+    """A plugin's systems and switches, from the folders the app passes (--plugin)."""
+    print("plugins")
+    d = TMP / "plugin_toolbox"
+    d.mkdir(exist_ok=True)
+    (d / "plugin.json").write_text(json.dumps({
+        "manifest": 1, "id": "tester.toolbox", "name": "Toolbox", "version": "0.1.0", "api": "0.1",
+        "contributes": [
+            {"kind": "system", "version": 1, "id": "re-tools",
+             "system": {"name": "RE tools", "image": "debian:stable-slim", "manager": "apt"}},
+            {"kind": "system", "version": 1, "id": "broken", "system": {"name": "Broken", "image": "not an image!",
+                                                                         "manager": "apt"}},
+            {"kind": "switch", "version": 1, "id": "gpu", "name": "GPU programs", "packages": ["cuda*"]},
+            {"kind": "system", "version": 2, "id": "later", "system": {"image": "x", "manager": "apt"}}]}))
+    sandbox.PLUGIN_DIRS = [str(d)]
+    try:
+        tools, _ = sandbox.find_system("re-tools")
+        import mcp_sandbox
+        listing = mcp_sandbox.list_systems()
+        check(tools is not None and tools.plugin == "Toolbox" and not tools.own
+              and sandbox.find_system("broken")[0] is None and sandbox.find_system("later")[0] is None
+              and "re-tools: RE tools (debian:stable-slim)" in listing and "from the Toolbox plugin" in listing,
+              "a plugin's systems are offered, marked with it (a broken one, or a newer version, left out)")
+        check("gpu" in sandbox.switches() and sandbox.package_extras("apt", ["cuda-toolkit"]) == ["gpu"]
+              and "GPU programs are turned off" in sandbox.extras_refused(["gpu"])
+              and sandbox.parse_extras("gpu") == {"gpu"},
+              "...and its switches, which gate installs like the app's own")
+    finally:
+        sandbox.PLUGIN_DIRS = []
+    check(sandbox.find_system("re-tools")[0] is None and "gpu" not in sandbox.switches(),
+          "without the plugin, neither")
+
+
 sandbox_checks()
 backend_checks()
+plugin_checks()
 docker_checks()
 apple_checks()
 asyncio.run(server_checks())

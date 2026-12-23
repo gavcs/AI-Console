@@ -1,0 +1,677 @@
+#pragma once
+#include <QCoreApplication>
+#include <QCryptographicHash>
+#include <QDateTime>
+#include <QDir>
+#include <QDirIterator>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QMap>
+#include <QProcess>
+#include <QRegularExpression>
+#include <QSaveFile>
+#include <QStringList>
+#include <QUuid>
+#include "Commands.h"
+#include "Paths.h"
+
+// Plugins (docs/plugins.md): a folder with a plugin.json manifest and the files it needs.
+//
+//   <app>/plugins/<id>/                plugins that come with the app (on unless turned off)
+//   <data>/plugins/<id>/               plugins you installed from an archive (pinned by hash)
+//   <data>/plugin-data/<id>/           a plugin's own storage, kept apart from its files
+//   <data>/plugins.json                the record: for each plugin, where it came from, its
+//                                      files' SHA-256, whether it is on, what you allowed it
+//
+// A plugin you develop is installed from its folder, which stays where it is ("development":
+// not pinned). This version takes the contributions that run nothing on this Mac by themselves:
+// MCP server presets (tool-server), sandbox systems (system) and sandbox switches (switch).
+// What the app does with them is Contributions.h's.
+namespace plugins {
+
+// ---- what this app supports --------------------------------------------------------------
+
+inline QStringList apis() { return {QStringLiteral("0.1")}; }
+
+// The kinds of contribution this app takes, and the newest version of each.
+inline const QMap<QString, int> &kinds() {
+    static const QMap<QString, int> k{{"tool-server", 1}, {"system", 1}, {"switch", 1}};
+    return k;
+}
+
+// Kinds that are planned (docs/plugins.md) but not taken by this version.
+inline const QStringList &laterKinds() {
+    static const QStringList k{"chat-preset", "command", "file-action", "panel", "card", "settings",
+                               "sandbox-backend", "provider"};
+    return k;
+}
+
+inline QString appVersion() {
+    const QString v = QCoreApplication::applicationVersion();
+    return v.isEmpty() ? QStringLiteral("0.1.0") : v;
+}
+
+// -1, 0 or 1, comparing "1.2.3" versions (anything after - or + is left out).
+inline int compareVersions(const QString &a, const QString &b) {
+    const auto parts = [](const QString &v) {
+        QList<int> out;
+        for (const QString &p : v.section(QRegularExpression("[-+]"), 0, 0).split('.'))
+            out << p.toInt();
+        while (out.size() < 3)
+            out << 0;
+        return out;
+    };
+    const QList<int> x = parts(a), y = parts(b);
+    for (int i = 0; i < 3; ++i)
+        if (x[i] != y[i])
+            return x[i] < y[i] ? -1 : 1;
+    return 0;
+}
+
+// ---- the manifest --------------------------------------------------------------------------
+
+struct Contribution {
+    QString     kind;
+    int         version = 1;
+    QString     id;
+    bool        required = false;
+    QJsonObject json;           // the whole entry, as written
+};
+
+struct Manifest {
+    QString id, name, version, description, author, license, source, api, app;
+    QJsonObject program;        // the program the app would start for it (none in this version)
+    QJsonArray permissions;
+    QJsonArray downloads;
+    QStringList warnings;
+    QList<Contribution> contributions;   // the ones this app takes
+    QStringList skipped;                 // the ones it doesn't, and why
+    bool hasProgram() const { return !program.isEmpty(); }
+    QList<Contribution> of(const QString &kind) const {
+        QList<Contribution> out;
+        for (const Contribution &c : contributions)
+            if (c.kind == kind)
+                out << c;
+        return out;
+    }
+};
+
+inline const QRegularExpression &idPattern() {
+    static const QRegularExpression re(QStringLiteral("^[a-z0-9][a-z0-9-]{0,38}\\.[a-z0-9][a-z0-9-]{0,62}$"));
+    return re;
+}
+
+// Why a contribution of a kind this app takes can't be used ("" if it can).
+inline QString contributionProblem(const Contribution &c) {
+    if (c.kind == QLatin1String("tool-server")) {
+        const QJsonObject s = c.json.value("server").toObject();
+        if (s.value("command").toString().isEmpty() && s.value("locations").toArray().isEmpty() &&
+            s.value("url").toString().isEmpty())
+            return QStringLiteral("its server needs a command, a url or locations");
+    } else if (c.kind == QLatin1String("system")) {
+        const QJsonObject s = c.json.value("system").toObject();
+        if (s.value("image").toString().isEmpty() || s.value("manager").toString().isEmpty())
+            return QStringLiteral("its system needs an image and a manager");
+    } else if (c.kind == QLatin1String("switch")) {
+        if (c.json.value("name").toString().isEmpty())
+            return QStringLiteral("a switch needs a name (what it allows)");
+    }
+    return {};
+}
+
+// Read a plugin.json. False, with why, if the plugin can't be used by this app at all.
+inline bool parseManifest(const QByteArray &bytes, Manifest *m, QString *error) {
+    QJsonParseError pe;
+    const QJsonDocument doc = QJsonDocument::fromJson(bytes, &pe);
+    if (!doc.isObject()) {
+        *error = QStringLiteral("plugin.json is not a JSON object") +
+                 (pe.error != QJsonParseError::NoError ? QStringLiteral(": ") + pe.errorString() : QString());
+        return false;
+    }
+    const QJsonObject o = doc.object();
+    *m = Manifest{};
+    if (o.value("manifest").toInt() != 1) {
+        *error = QStringLiteral("plugin.json is in format %1; this app reads format 1")
+                     .arg(o.value("manifest").toVariant().toString());
+        return false;
+    }
+    const auto text = [&](const char *key, int max) { return o.value(QLatin1String(key)).toString().trimmed().left(max); };
+    m->id = text("id", 102);
+    m->name = text("name", 60);
+    m->version = text("version", 40);
+    m->description = text("description", 300);
+    m->author = text("author", 60);
+    m->license = text("license", 60);
+    m->source = text("source", 300);
+    m->api = text("api", 10);
+    m->app = text("app", 40);
+    static const QRegularExpression semver(QStringLiteral("^\\d+\\.\\d+\\.\\d+([-+][0-9A-Za-z.-]+)?$"));
+    if (!idPattern().match(m->id).hasMatch())
+        *error = QStringLiteral("its id (%1) must be owner.name, in lowercase letters, digits and -").arg(m->id);
+    else if (m->name.isEmpty() || m->description.isEmpty() || m->author.isEmpty() || m->license.isEmpty())
+        *error = QStringLiteral("it needs a name, a description, an author and a license");
+    else if (!semver.match(m->version).hasMatch())
+        *error = QStringLiteral("its version (%1) must be like 1.2.3").arg(m->version);
+    else if (!m->source.startsWith(QLatin1String("https://")))
+        *error = QStringLiteral("its source must be the https address where its code can be read");
+    else if (!apis().contains(m->api))
+        *error = QStringLiteral("it is written for plugin API %1; this app has %2")
+                     .arg(m->api.isEmpty() ? QStringLiteral("(none)") : m->api, apis().join(", "));
+    else if (!m->app.isEmpty() && m->app.startsWith(QLatin1String(">=")) &&
+             compareVersions(appVersion(), m->app.mid(2).trimmed()) < 0)
+        *error = QStringLiteral("it needs AI Console %1 or later; this is %2").arg(m->app.mid(2).trimmed(), appVersion());
+    if (!error->isEmpty())
+        return false;
+    m->program = o.value("program").toObject();
+    for (const QJsonValue &p : o.value("permissions").toArray())
+        if (p.isObject() && !p["kind"].toString().isEmpty())
+            m->permissions.append(p);
+    m->downloads = o.value("downloads").toArray();
+    for (const QJsonValue &w : o.value("warnings").toArray())
+        if (!w.toString().trimmed().isEmpty())
+            m->warnings << w.toString().trimmed().left(300);
+
+    static const QRegularExpression kindRe(QStringLiteral("^[a-z][a-z-]{0,31}$"));
+    static const QRegularExpression cidRe(QStringLiteral("^[a-z0-9][a-z0-9-]{0,31}$"));
+    QStringList seen;
+    const QJsonArray contributes = o.value("contributes").toArray();
+    if (contributes.isEmpty()) {
+        *error = QStringLiteral("it contributes nothing");
+        return false;
+    }
+    for (const QJsonValue &v : contributes) {
+        const QJsonObject e = v.toObject();
+        Contribution c{e.value("kind").toString(), e.value("version").toInt(1), e.value("id").toString(),
+                       e.value("required").toBool(), e};
+        if (!kindRe.match(c.kind).hasMatch() || !cidRe.match(c.id).hasMatch() || c.version < 1) {
+            *error = QStringLiteral("a contribution needs a kind, a version and an id (lowercase letters, digits "
+                                    "and -): %1").arg(QString::fromUtf8(QJsonDocument(e).toJson(QJsonDocument::Compact)).left(80));
+            return false;
+        }
+        const QString key = c.kind + ':' + c.id;
+        if (seen.contains(key)) {
+            *error = QStringLiteral("it has two %1 contributions called %2").arg(c.kind, c.id);
+            return false;
+        }
+        seen << key;
+        QString why;
+        if (!kinds().contains(c.kind))
+            why = laterKinds().contains(c.kind) ? QStringLiteral("%1 isn't supported by this version of AI Console").arg(c.kind)
+                                                : QStringLiteral("this app doesn't know the kind %1").arg(c.kind);
+        else if (c.version > kinds().value(c.kind))
+            why = QStringLiteral("needs %1 v%2; this app has v%3").arg(c.kind).arg(c.version).arg(kinds().value(c.kind));
+        else
+            why = contributionProblem(c);
+        if (why.isEmpty()) {
+            m->contributions << c;
+        } else if (c.required) {
+            *error = QStringLiteral("its %1 %2 is required, but %3").arg(c.kind, c.id, why);
+            return false;
+        } else {
+            m->skipped << QStringLiteral("%1 %2: %3").arg(c.kind, c.id, why);
+        }
+    }
+    return true;
+}
+
+inline bool readManifest(const QString &dir, Manifest *m, QString *error) {
+    QFile f(dir + QStringLiteral("/plugin.json"));
+    if (!f.open(QIODevice::ReadOnly)) {
+        *error = QStringLiteral("there is no plugin.json in %1").arg(QDir::toNativeSeparators(dir));
+        return false;
+    }
+    return parseManifest(f.readAll(), m, error);
+}
+
+// ---- where plugins are -----------------------------------------------------------------------
+
+inline QString bundledDir() { return QDir::cleanPath(commands::pythonDir() + QStringLiteral("/../plugins")); }
+inline QString installDir() { return paths::dataDir() + QStringLiteral("/plugins"); }
+inline QString dataFolder(const QString &id) { return paths::dataDir() + QStringLiteral("/plugin-data/") + id; }
+inline QString recordPath() { return paths::dataDir() + QStringLiteral("/plugins.json"); }
+
+inline QJsonObject readRecord() {
+    QFile f(recordPath());
+    return f.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(f.readAll()).object() : QJsonObject{};
+}
+
+inline bool writeRecord(const QJsonObject &r, QString *error) {
+    QDir().mkpath(paths::dataDir());
+    QSaveFile f(recordPath());
+    if (!f.open(QIODevice::WriteOnly) || f.write(QJsonDocument(r).toJson(QJsonDocument::Indented)) < 0 || !f.commit()) {
+        *error = f.errorString();
+        return false;
+    }
+    return true;
+}
+
+// Every file under `dir` with its SHA-256 (paths relative to it). A link is not allowed in a
+// plugin: `problem` says so.
+inline QMap<QString, QString> hashFiles(const QString &dir, QString *problem = nullptr) {
+    QMap<QString, QString> out;
+    QDirIterator it(dir, QDir::Files | QDir::Dirs | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot,
+                    QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        const QString path = it.next();
+        const QFileInfo fi(path);
+        const QString rel = QDir(dir).relativeFilePath(path);
+        if (fi.isSymLink()) {
+            if (problem)
+                *problem = QStringLiteral("%1 is a link (a plugin can't have links)").arg(rel);
+            continue;
+        }
+        if (!fi.isFile())
+            continue;
+        QFile f(path);
+        QCryptographicHash h(QCryptographicHash::Sha256);
+        if (f.open(QIODevice::ReadOnly) && h.addData(&f))
+            out.insert(rel, QString::fromLatin1(h.result().toHex()));
+        else
+            out.insert(rel, QString());
+    }
+    return out;
+}
+
+inline QString sha256Of(const QString &file) {
+    QFile f(file);
+    QCryptographicHash h(QCryptographicHash::Sha256);
+    return f.open(QIODevice::ReadOnly) && h.addData(&f) ? QString::fromLatin1(h.result().toHex()) : QString();
+}
+
+// ---- the plugins there are -----------------------------------------------------------------
+
+struct Plugin {
+    Manifest m;
+    QString  dir;
+    QString  origin;            // "app" (comes with the app), "installed", "development"
+    bool     on = false;
+    QString  problem;           // why it can't be used now (a changed file, a broken manifest ...)
+    QString  sha256;            // of the archive it was installed from
+    QJsonArray granted;         // the permissions you allowed it
+    bool usable() const { return on && problem.isEmpty(); }
+};
+
+// Every plugin: those that come with the app, then those installed, by id.
+inline QList<Plugin> all() {
+    QList<Plugin> out;
+    const QJsonObject record = readRecord();
+    const QJsonObject appState = record.value("app").toObject();
+    QStringList ids;
+    const QDir bundled(bundledDir());
+    for (const QString &sub : bundled.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name)) {
+        Plugin p;
+        p.dir = bundled.filePath(sub);
+        p.origin = QStringLiteral("app");
+        if (!readManifest(p.dir, &p.m, &p.problem))
+            p.m.id = sub;
+        else if (p.m.id != sub)
+            p.problem = QStringLiteral("its folder is %1 but its id is %2").arg(sub, p.m.id);
+        p.on = appState.value(p.m.id).toObject().value("on").toBool(true);
+        p.granted = p.m.permissions;
+        ids << p.m.id;
+        out << p;
+    }
+    const QJsonObject installed = record.value("plugins").toObject();
+    for (auto it = installed.begin(); it != installed.end(); ++it) {
+        const QJsonObject r = it.value().toObject();
+        Plugin p;
+        p.origin = r.value("origin").toString() == QLatin1String("development") ? QStringLiteral("development")
+                                                                                 : QStringLiteral("installed");
+        p.dir = p.origin == QLatin1String("development") ? r.value("path").toString() : installDir() + '/' + it.key();
+        p.on = r.value("on").toBool();
+        p.sha256 = r.value("sha256").toString();
+        p.granted = r.value("granted").toArray();
+        if (ids.contains(it.key()) || !idPattern().match(it.key()).hasMatch())
+            continue;
+        if (!readManifest(p.dir, &p.m, &p.problem)) {
+            p.m.id = it.key();
+            p.m.name = r.value("name").toString(it.key());
+        } else if (p.m.id != it.key()) {
+            p.problem = QStringLiteral("its plugin.json now says it is %1").arg(p.m.id);
+            p.m.id = it.key();
+        }
+        if (p.problem.isEmpty() && p.origin == QLatin1String("installed")) {
+            // Pinned: every file as it was when you installed it, and no more.
+            QString link;
+            const QMap<QString, QString> now = hashFiles(p.dir, &link);
+            QMap<QString, QString> then;
+            const QJsonObject files = r.value("files").toObject();
+            for (auto f = files.begin(); f != files.end(); ++f)
+                then.insert(f.key(), f.value().toString());
+            if (!link.isEmpty())
+                p.problem = link;
+            else if (now != then) {
+                QString which;
+                for (auto f = then.cbegin(); f != then.cend() && which.isEmpty(); ++f)
+                    if (now.value(f.key()) != f.value())
+                        which = now.contains(f.key()) ? QStringLiteral("%1 changed").arg(f.key())
+                                                      : QStringLiteral("%1 is gone").arg(f.key());
+                for (auto f = now.cbegin(); f != now.cend() && which.isEmpty(); ++f)
+                    if (!then.contains(f.key()))
+                        which = QStringLiteral("%1 was added").arg(f.key());
+                p.problem = QStringLiteral("its files changed since you installed it (%1): it is off until you "
+                                           "install it again").arg(which);
+            }
+        }
+        if (p.problem.isEmpty()) {
+            // Asking for more than you allowed it (a development plugin can change its manifest).
+            for (const QJsonValue &perm : p.m.permissions)
+                if (!p.granted.contains(perm)) {
+                    p.problem = QStringLiteral("it now asks for more than you allowed it: install it again");
+                    break;
+                }
+        }
+        ids << it.key();
+        out << p;
+    }
+    return out;
+}
+
+inline QList<Plugin> usable() {
+    QList<Plugin> out;
+    for (const Plugin &p : all())
+        if (p.usable())
+            out << p;
+    return out;
+}
+
+inline bool find(const QString &id, Plugin *found) {
+    for (const Plugin &p : all())
+        if (p.m.id == id) {
+            *found = p;
+            return true;
+        }
+    return false;
+}
+
+// The folder of a plugin by id, on or not (for ${PLUGIN:<id>} in a server made from its preset).
+inline QString folderOf(const QString &id) {
+    Plugin p;
+    return find(id, &p) ? p.dir : QString();
+}
+
+// ---- installing ------------------------------------------------------------------------------
+
+// A plugin read from an archive or a folder, not installed yet: what the install page shows.
+struct Candidate {
+    Manifest m;
+    QString  dir;               // where it is now (staged, for an archive)
+    QString  origin;            // "installed" (from an archive) or "development" (a folder, in place)
+    QString  sha256;            // of the archive
+    QString  error;             // why it can't be installed
+    QString  root;              // the staging folder it was unpacked in, removed by discard()
+};
+
+constexpr qint64 MAX_PLUGIN_BYTES = 200ll << 20;
+
+inline QString stagingDir() { return installDir() + QStringLiteral("/.staging"); }
+
+inline void discard(const Candidate &c) {
+    if (!c.root.isEmpty() && c.root.startsWith(stagingDir() + '/'))
+        QDir(c.root).removeRecursively();
+}
+
+// Unpack a plugin's archive (.zip, .tar.gz, .tgz, .tar.xz, .tar) into the staging folder and read
+// it. plugin.json may be at the top or in the archive's one folder (as in GitHub's archives).
+inline Candidate stageArchive(const QString &file) {
+    Candidate c;
+    c.origin = QStringLiteral("installed");
+    const QFileInfo fi(file);
+    if (!fi.isFile()) {
+        c.error = QStringLiteral("%1 is not a file").arg(file);
+        return c;
+    }
+    if (fi.size() > MAX_PLUGIN_BYTES) {
+        c.error = QStringLiteral("the archive is larger than %1 MB").arg(MAX_PLUGIN_BYTES >> 20);
+        return c;
+    }
+    c.sha256 = sha256Of(file);
+    const QString root = stagingDir() + '/' + QUuid::createUuid().toString(QUuid::WithoutBraces);
+    QDir().mkpath(root);
+    c.dir = c.root = root;
+    const QString name = fi.fileName().toLower();
+    QProcess unpack;
+    if (name.endsWith(QLatin1String(".zip")))
+        unpack.start(QStringLiteral("/usr/bin/ditto"), {"-x", "-k", fi.absoluteFilePath(), root});
+    else if (name.endsWith(QLatin1String(".tar.gz")) || name.endsWith(QLatin1String(".tgz")) ||
+             name.endsWith(QLatin1String(".tar.xz")) || name.endsWith(QLatin1String(".tar")))
+        unpack.start(QStringLiteral("/usr/bin/tar"), {"-x", "-f", fi.absoluteFilePath(), "-C", root});
+    else {
+        c.error = QStringLiteral("a plugin comes as a .zip, .tar.gz or .tar.xz archive");
+        return c;
+    }
+    if (!unpack.waitForFinished(120000) || unpack.exitStatus() != QProcess::NormalExit || unpack.exitCode() != 0) {
+        c.error = QStringLiteral("the archive could not be unpacked: %1")
+                      .arg(QString::fromUtf8(unpack.readAllStandardError()).trimmed().left(200));
+        return c;
+    }
+    QDir(root + QStringLiteral("/__MACOSX")).removeRecursively();   // Finder's zips carry this
+    QString dir = root;
+    const QStringList top = QDir(root).entryList(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot);
+    if (!QFileInfo::exists(root + QStringLiteral("/plugin.json")) && top.size() == 1 &&
+        QFileInfo(root + '/' + top.first()).isDir() && !QFileInfo(root + '/' + top.first()).isSymLink())
+        dir = root + '/' + top.first();
+    c.dir = dir;
+    QString link;
+    qint64 total = 0;
+    const QMap<QString, QString> files = hashFiles(dir, &link);
+    for (auto it = files.cbegin(); it != files.cend(); ++it)
+        total += QFileInfo(dir + '/' + it.key()).size();
+    if (!link.isEmpty())
+        c.error = link;
+    else if (total > MAX_PLUGIN_BYTES)
+        c.error = QStringLiteral("unpacked, it is larger than %1 MB").arg(MAX_PLUGIN_BYTES >> 20);
+    else
+        readManifest(dir, &c.m, &c.error);
+    return c;
+}
+
+// A plugin you are writing: read from its folder, used from there.
+inline Candidate stageFolder(const QString &dir) {
+    Candidate c;
+    c.origin = QStringLiteral("development");
+    c.dir = QDir::cleanPath(QFileInfo(dir).absoluteFilePath());
+    if (c.dir.startsWith(installDir() + '/') || c.dir.startsWith(bundledDir() + '/'))
+        c.error = QStringLiteral("that folder is one of the app's own plugin folders");
+    else
+        readManifest(c.dir, &c.m, &c.error);
+    return c;
+}
+
+// What an update changes, for you to see before saying yes.
+struct Changes {
+    QString fromVersion;
+    QStringList newPermissions, goneContributions, newContributions;
+    bool any() const { return !newPermissions.isEmpty() || !goneContributions.isEmpty() || !newContributions.isEmpty(); }
+};
+
+inline QString permissionText(const QJsonObject &p);
+
+inline Changes changes(const Plugin &old, const Manifest &now) {
+    Changes ch;
+    ch.fromVersion = old.m.version;
+    for (const QJsonValue &p : now.permissions)
+        if (!old.granted.contains(p))
+            ch.newPermissions << permissionText(p.toObject());
+    QStringList before, after;
+    for (const Contribution &c : old.m.contributions)
+        before << c.kind + ' ' + c.id;
+    for (const Contribution &c : now.contributions)
+        after << c.kind + ' ' + c.id;
+    for (const QString &c : before)
+        if (!after.contains(c))
+            ch.goneContributions << c;
+    for (const QString &c : after)
+        if (!before.contains(c))
+            ch.newContributions << c;
+    return ch;
+}
+
+// Install (or update, or link for development) a candidate you said yes to. A new plugin starts
+// off; an update keeps its state, and the version it replaces is kept to go back to.
+inline bool install(const Candidate &c, QString *error) {
+    if (!c.error.isEmpty()) {
+        *error = c.error;
+        return false;
+    }
+    Plugin existing;
+    const bool had = find(c.m.id, &existing);
+    if (had && existing.origin == QLatin1String("app")) {
+        *error = QStringLiteral("%1 comes with the app").arg(c.m.id);
+        return false;
+    }
+    QJsonObject record = readRecord();
+    QJsonObject list = record.value("plugins").toObject();
+    QJsonObject r;
+    r["name"] = c.m.name;
+    r["version"] = c.m.version;
+    r["source"] = c.m.source;
+    r["origin"] = c.origin;
+    r["on"] = had && existing.on && existing.problem.isEmpty();
+    r["granted"] = c.m.permissions;
+    r["installed"] = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
+    if (c.origin == QLatin1String("development")) {
+        r["path"] = c.dir;
+    } else {
+        const QString target = installDir() + '/' + c.m.id;
+        const QString previous = installDir() + QStringLiteral("/.previous/") + c.m.id;
+        QDir().mkpath(installDir() + QStringLiteral("/.previous"));
+        if (QFileInfo::exists(target)) {
+            QDir(previous).removeRecursively();
+            if (!QDir().rename(target, previous)) {
+                *error = QStringLiteral("could not set the old version aside");
+                return false;
+            }
+            QJsonObject before = list.value(c.m.id).toObject();
+            before.remove("previous");
+            r["previous"] = before;
+        }
+        if (!QDir().rename(c.dir, target)) {
+            *error = QStringLiteral("could not move it into %1").arg(QDir::toNativeSeparators(installDir()));
+            return false;
+        }
+        discard(c);
+        QJsonObject files;
+        const QMap<QString, QString> hashes = hashFiles(target);
+        for (auto it = hashes.cbegin(); it != hashes.cend(); ++it)
+            files[it.key()] = it.value();
+        r["files"] = files;
+        r["sha256"] = c.sha256;
+    }
+    QDir().mkpath(dataFolder(c.m.id));
+    list[c.m.id] = r;
+    record["plugins"] = list;
+    return writeRecord(record, error);
+}
+
+inline bool setOn(const QString &id, bool on, QString *error) {
+    Plugin p;
+    if (!find(id, &p)) {
+        *error = QStringLiteral("no plugin %1").arg(id);
+        return false;
+    }
+    if (on && !p.problem.isEmpty()) {
+        *error = p.problem;
+        return false;
+    }
+    QJsonObject record = readRecord();
+    const char *section = p.origin == QLatin1String("app") ? "app" : "plugins";
+    QJsonObject list = record.value(QLatin1String(section)).toObject();
+    QJsonObject r = list.value(id).toObject();
+    r["on"] = on;
+    list[id] = r;
+    record[QLatin1String(section)] = list;
+    return writeRecord(record, error);
+}
+
+// Remove an installed or development plugin (one that comes with the app can only be turned off).
+// Its storage is kept unless `keepData` is false. A development plugin's folder is left alone.
+inline bool remove(const QString &id, bool keepData, QString *error) {
+    Plugin p;
+    if (!find(id, &p) || p.origin == QLatin1String("app")) {
+        *error = p.origin == QLatin1String("app") ? QStringLiteral("%1 comes with the app: it can be turned off").arg(id)
+                                                   : QStringLiteral("no plugin %1").arg(id);
+        return false;
+    }
+    if (p.origin == QLatin1String("installed")) {
+        QDir(installDir() + '/' + id).removeRecursively();
+        QDir(installDir() + QStringLiteral("/.previous/") + id).removeRecursively();
+    }
+    if (!keepData)
+        QDir(dataFolder(id)).removeRecursively();
+    QJsonObject record = readRecord();
+    QJsonObject list = record.value("plugins").toObject();
+    list.remove(id);
+    record["plugins"] = list;
+    return writeRecord(record, error);
+}
+
+inline bool hasPrevious(const QString &id) {
+    return readRecord().value("plugins").toObject().value(id).toObject().contains("previous") &&
+           QFileInfo(installDir() + QStringLiteral("/.previous/") + id + QStringLiteral("/plugin.json")).exists();
+}
+
+// Go back to the version an update replaced (the two swap places).
+inline bool goBack(const QString &id, QString *error) {
+    if (!hasPrevious(id)) {
+        *error = QStringLiteral("there is no earlier version of %1 to go back to").arg(id);
+        return false;
+    }
+    const QString current = installDir() + '/' + id, previous = installDir() + QStringLiteral("/.previous/") + id;
+    const QString swap = previous + QStringLiteral(".swap");
+    QDir(swap).removeRecursively();
+    if (!QDir().rename(current, swap) || !QDir().rename(previous, current) || !QDir().rename(swap, previous)) {
+        *error = QStringLiteral("could not swap the two versions");
+        return false;
+    }
+    QJsonObject record = readRecord();
+    QJsonObject list = record.value("plugins").toObject();
+    QJsonObject now = list.value(id).toObject();
+    QJsonObject before = now.value("previous").toObject();
+    now.remove("previous");
+    before["previous"] = now;
+    before["on"] = now.value("on");
+    list[id] = before;
+    record["plugins"] = list;
+    return writeRecord(record, error);
+}
+
+// ---- in words --------------------------------------------------------------------------------
+
+inline QString permissionText(const QJsonObject &p) {
+    const QString kind = p.value("kind").toString();
+    if (kind == QLatin1String("app")) {
+        const QString name = p.value("name").toString(p.value("id").toString());
+        const QString how = p.value("how").toString();
+        const bool here = how.startsWith(QLatin1String("http://127.0.0.1")) || how.startsWith(QLatin1String("unix:")) ||
+                          how == QLatin1String("stdio") || how.startsWith(QLatin1String("http://localhost"));
+        return QStringLiteral("talks to %1 %2").arg(name, here ? QStringLiteral("on this Mac")
+                                                               : QStringLiteral("over the network (%1)").arg(how));
+    }
+    static const QMap<QString, QString> words{
+        {"storage", "its own storage folder"},
+        {"chat.read", "reads your chats' messages, tool calls and run reports"},
+        {"chat.write", "puts text in a chat's input box, or a note the model sees"},
+        {"chat.send", "sends messages to the model (which uses your plan or API credit)"},
+        {"workspace", "reads and writes a chat's workspace"},
+        {"files", "reads files you attach to chats"},
+        {"network", "uses the network"},
+        {"sandbox", "runs code in a chat's sandbox, through the usual approval cards"}};
+    return words.value(kind, QStringLiteral("%1 (not known to this version)").arg(kind));
+}
+
+inline QString contributionText(const Contribution &c) {
+    if (c.kind == QLatin1String("tool-server"))
+        return QStringLiteral("an MCP server preset, %1, offered when you add a server").arg(c.id);
+    if (c.kind == QLatin1String("system"))
+        return QStringLiteral("a sandbox system, %1 (%2)")
+            .arg(c.json.value("system").toObject().value("name").toString(c.id), c.id);
+    if (c.kind == QLatin1String("switch"))
+        return QStringLiteral("a sandbox switch: %1 (off until you turn it on)").arg(c.json.value("name").toString(c.id));
+    return c.kind + ' ' + c.id;
+}
+
+} // namespace plugins

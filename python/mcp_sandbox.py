@@ -663,6 +663,7 @@ def list_systems() -> str:
         lines.append(f"{s.id}: {s.name} ({s.image}) · installs with {s.manager} · shell {s.shell}"
                      + (" · Intel (x86_64) only, through Rosetta" if s.arch == sandbox.INTEL else "")
                      + (f" · {s.about}" if s.about else "") + (" · added by the user" if s.own else "")
+                     + (f" · from the {s.plugin} plugin" if s.plugin else "")
                      + (f" · OFF: needs {' and '.join(off(sandbox.system_extras(s)))}, which the user has not "
                         f"turned on" if off(sandbox.system_extras(s)) else ""))
     if "intel" in sandbox.EXTRAS_ON:
@@ -741,6 +742,8 @@ def main(argv=None):
                     help="auto: an Apple container if this Mac can, else Docker if it is running, else Seatbelt")
     ap.add_argument("--extras", default="", help="emulation the user turned on: intel, cpus, windows "
                     "(comma-separated; Settings › Sandbox)")
+    ap.add_argument("--plugin", action="append", default=[], metavar="DIR",
+                    help="a plugin that is on whose systems and switches runs can use (the app checked it)")
     ap.add_argument("--vm-helper", default="", help="the aiconsole-vm helper (Apple containers)")
     ap.add_argument("--vm-dir", default="", help="where its kernel and images are kept")
     a = ap.parse_args(argv)
@@ -755,6 +758,7 @@ def main(argv=None):
     BOX = str(Path(a.box).expanduser() if a.box else WORKSPACE.parent / "box")
     JOBS_DIR = str(WORKSPACE.parent / "sandbox_jobs")
     BACKEND = a.sandbox
+    sandbox.PLUGIN_DIRS = [str(Path(d).expanduser()) for d in a.plugin]
     sandbox.EXTRAS_ON = sandbox.parse_extras(a.extras)
     if a.vm_helper:
         sandbox.VM_HELPER = a.vm_helper

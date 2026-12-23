@@ -374,16 +374,20 @@ and a `label`:
 ```
 
 Give each location its own port on this Mac (as above), so two can be up at
-once and one is never reported as the other. See `presets/ghidra-mcp.json`
-for a complete example.
+once and one is never reported as the other. See the `ghidra` server in
+`plugins/gavcs.reverse-engineering/plugin.json` for a complete example.
 
 ### Presets
 
 | Preset | What it is |
 |---|---|
 | `files` | A small read-only files server that ships with this project (`python/mcp_files.py`): list, read and search under your home folder. |
-| `ghidra-mcp` | [bethington/ghidra-mcp](https://github.com/bethington/ghidra-mcp) 7.x, with a local and a remote location. |
-| `hexstrike` | [HexStrike AI](https://github.com/0x4m4/hexstrike-ai) running on another machine, reached over ssh. Security testing tools: only point them at systems you are authorised to test. |
+| `ghidra` | [bethington/ghidra-mcp](https://github.com/bethington/ghidra-mcp) 7.x, with a local and a remote location. From the **Reverse engineering** plugin, which comes with the app. |
+| `hexstrike` | [HexStrike AI](https://github.com/0x4m4/hexstrike-ai) running on another machine, reached over ssh. Security testing tools: only point them at systems you are authorised to test. From the **Reverse engineering** plugin. |
+
+A plugin's presets are offered while the plugin is on (**Settings →
+Plugins**), marked with its name. A server you add from one is yours: it stays
+in your list if the plugin is turned off.
 
 For the Ghidra preset, the "service" is the GhidraMCP plugin inside a running
 Ghidra; the location chooses *which Ghidra* the tools talk to. You need a
@@ -963,14 +967,33 @@ or network is needed and none of your settings are touched. See [tests/README.md
   support tool calls; see [Providers](#providers).
 - **Claude Code: "Not logged in".** Run `claude` in a terminal and `/login`.
 
-## Plugins (planned)
+## Plugins
 
-Plugins aren't built yet. [docs/plugins.md](docs/plugins.md) lays down their
-foundations: what a plugin is on disk, its manifest, how it runs (always as a
-separate program), the permissions it asks for, how it's installed, pinned and
-updated, and how it connects to other applications such as Ghidra or VS Code.
-Sandbox backends, panels, commands, tool servers and systems are all kinds of
-contribution, and new kinds can be added without breaking published plugins.
+**Settings → Plugins** lists the plugins there are: those that come with the
+app (the **Reverse engineering** plugin, with the Ghidra and HexStrike
+presets), those you installed, and those you are developing. Each can be
+turned on and off; the list says what each adds, what it asks for and where
+its code is.
+
+- **Install from archive…** takes a plugin's release archive (`.zip`,
+  `.tar.gz` or `.tar.xz`). Before anything is installed, its page shows what it
+  adds, what it asks for, its warnings, whether it has a program of its own,
+  and the archive's SHA-256. It installs turned off. Every file is pinned: if
+  one changes, the plugin is turned off until you install it again.
+- **Installing a newer version** says what it asks for that's new, and keeps
+  the version it replaces: **Go back a version** puts that back.
+- **Install for development…** uses a plugin from its folder, unpinned, so
+  your changes show at once.
+- **Remove** deletes its files; its storage (`plugin-data/<id>/` in the data
+  folder) is kept unless you untick that.
+
+For now plugins add MCP server presets (offered in the Add dialog, marked with
+the plugin's name), sandbox systems and sandbox switches; none runs anything on
+this Mac by itself. A name the model sees can't clash with the app's or
+another plugin's. [docs/plugins.md](docs/plugins.md) has the foundations: the
+manifest, the kinds to come (panels, commands, file actions, sandbox
+backends …), programs, events, links to other applications such as Ghidra or
+VS Code, and permissions.
 
 ## How it fits together
 
@@ -987,9 +1010,10 @@ contribution, and new kinds can be added without breaking published plugins.
 | `vm/` (Swift) | `aiconsole-vm`: one program in a lightweight Linux VM of its own (Apple's Containerization), for the code runner; it also fetches the kernel. |
 | `python/sandbox.py`, `python/mcp_sandbox.py` | The code runner: one run in an Apple container, Docker or Seatbelt (the profile, limits, clean-up), and the MCP server that asks you (through files in the chat's `approvals/` folder) before each run. Each sandbox is a `Backend` in `sandbox.py`, and what a run may ask for goes by what its backend can do. |
 | `python/sandbox_systems.json`, `python/sandbox_switches.json` | The code runner's Linux systems and its opt-in switches (Settings → Sandbox), read by both the app and `sandbox.py`. |
-| `python/ghidra_bridge.py` | Helper used by the Ghidra preset: starts the GhidraMCP bridge pointed at one specific Ghidra. |
+| `plugins/gavcs.reverse-engineering/` | The Reverse engineering plugin that comes with the app: the Ghidra and HexStrike presets, and `ghidra_bridge.py`, which starts the GhidraMCP bridge pointed at one specific Ghidra (`python/ghidra_bridge.py` runs it for servers set up before it moved). |
 | `presets/*.json` | Ready-made server entries offered in the Add dialog. |
 | `include/Settings.h` | The settings and the provider presets. |
+| `include/Plugins.h`, `src/PluginsPanel.cpp` | Plugins: reading manifests, installing, pinning, updating and removing them, and Settings → Plugins. |
 | `include/Contributions.h` | The one place the app takes MCP server presets, sandbox systems and sandbox switches from (and, later, plugins' contributions: [docs/plugins.md](docs/plugins.md)). |
 | `include/Commands.h` | How things are run: the environment child processes get, and every command line. |
 | `include/LaunchConfig.h` | What a session is started with, the Claude models offered by name, and the effort levels each backend has. |

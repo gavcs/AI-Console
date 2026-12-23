@@ -607,6 +607,23 @@ class System:
     needs: tuple = ()             # packages it must have (installed with its manager) before a run
     after_install: str = ""       # a command run as root after each install in it ({uid}, {gid}: yours)
     after_run: str = ""           # a command each shell command and job in it ends with
+    plugin: str = ""              # the plugin it comes from (its name), if one does
+
+
+PLUGIN_DIRS: list[str] = []       # the plugins that are on and give the code runner something (--plugin)
+
+
+def plugin_contributions(kind: str) -> list[tuple[str, dict]]:
+    """(plugin name, contribution) of one kind (version 1) from each plugin in PLUGIN_DIRS. The app
+    checked the plugins (pinned, on) before passing them; this only reads them."""
+    out = []
+    for d in PLUGIN_DIRS:
+        with contextlib.suppress(OSError, ValueError, AttributeError, TypeError):
+            m = json.loads((Path(d) / "plugin.json").read_text(encoding="utf-8"))
+            for c in m.get("contributes", []):
+                if isinstance(c, dict) and c.get("kind") == kind and int(c.get("version", 1)) == 1:
+                    out.append((str(m.get("name") or m.get("id") or d)[:60], c))
+    return out
 
 
 def _load_systems(path: str, own: bool) -> tuple[list[System], list[str]]:
@@ -618,8 +635,13 @@ def _load_systems(path: str, own: bool) -> tuple[list[System], list[str]]:
         return [], []
     except (OSError, ValueError) as e:
         return [], [f"{path}: {e}"]
+    return _parse_systems(data.get("systems", []) if isinstance(data, dict) else [], own)
+
+
+def _parse_systems(entries, own: bool, plugin: str = "") -> tuple[list[System], list[str]]:
+    """The systems in a list of entries, and what was wrong with any left out."""
     found, bad = [], []
-    for x in data.get("systems", []) if isinstance(data, dict) else []:
+    for x in entries:
         if not isinstance(x, dict):
             continue
         sid, image = str(x.get("id", "")).strip().lower(), str(x.get("image", "")).strip()
@@ -647,18 +669,23 @@ def _load_systems(path: str, own: bool) -> tuple[list[System], list[str]]:
                             str(x.get("source") or f"the package servers {image} is set up for")[:120],
                             shell, str(x.get("about", ""))[:300], own, arch,
                             tuple((str(k), str(v)) for k, v in env.items()), tuple(map(str, needs)),
-                            extra["after_install"], extra["after_run"]))
+                            extra["after_install"], extra["after_run"], plugin))
     return found, bad
 
 
 def systems() -> dict[str, System]:
     """Every system there is: the app's own (sandbox_systems.json next to this file), then the
-    user's, which may add more or replace one of the app's by its id."""
+    plugins' (PLUGIN_DIRS), then the user's, which may add more or replace one by its id."""
     out: dict[str, System] = {}
-    for path, own in ((SYSTEMS_FILE, False), (USER_SYSTEMS, True)):
-        if path:
-            for s in _load_systems(path, own)[0]:
-                out[s.id] = s
+    for s in _load_systems(SYSTEMS_FILE, False)[0]:
+        out[s.id] = s
+    for name, c in plugin_contributions("system"):
+        entry = dict(c.get("system") or {}, id=c.get("id", ""))
+        for s in _parse_systems([entry], False, name)[0]:
+            out[s.id] = s
+    if USER_SYSTEMS:
+        for s in _load_systems(USER_SYSTEMS, True)[0]:
+            out[s.id] = s
     return out
 
 
@@ -755,11 +782,14 @@ _SWITCH_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 def switches() -> dict[str, dict]:
     """Every switch there is, by id, from SWITCH_FILES (a later file's replaces an earlier one's)."""
     out: dict[str, dict] = {}
+    found = []
     for path in SWITCH_FILES:
         with contextlib.suppress(OSError, ValueError, AttributeError):
-            for sw in json.loads(Path(path).read_text(encoding="utf-8")).get("switches", []):
-                if isinstance(sw, dict) and _SWITCH_ID.match(str(sw.get("id", ""))) and sw.get("name"):
-                    out[sw["id"]] = sw
+            found += json.loads(Path(path).read_text(encoding="utf-8")).get("switches", [])
+    found += [dict(c, plugin=name) for name, c in plugin_contributions("switch")]   # the plugins' (PLUGIN_DIRS)
+    for sw in found:
+        if isinstance(sw, dict) and _SWITCH_ID.match(str(sw.get("id", ""))) and sw.get("name"):
+            out[sw["id"]] = sw
     return out
 
 

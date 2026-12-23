@@ -28,6 +28,7 @@
 
 #include "Commands.h"
 #include "Contributions.h"
+#include "PluginsPanel.h"
 #include "ProvidersPanel.h"
 #include "Style.h"
 
@@ -272,6 +273,11 @@ SettingsDialog::SettingsDialog(const AppSettings &current, QWidget *parent) : QD
     pv->setContentsMargins(16, 16, 16, 16);
     pv->addWidget(m_providers);
     tabs->insertTab(1, providersPage, "Providers");
+    auto *pluginsPage = new QWidget;
+    auto *plv = new QVBoxLayout(pluginsPage);
+    plv->setContentsMargins(16, 16, 16, 16);
+    plv->addWidget(new PluginsPanel);
+    tabs->addTab(pluginsPage, "Plugins");
     resize(660, 0);
     auto *layout = new QVBoxLayout(this);
     layout->addWidget(tabs);

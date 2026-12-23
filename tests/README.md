@@ -83,13 +83,20 @@ Requires the same toolchain as the app (Qt 6 via Homebrew, `clang++`) plus a
   disk tools and Samba's winexe let through, list_systems saying what is off);
   the sandboxes as backends (a new one, standing in for a plugin's, registered
   and used for runs, systems and root with nothing else changed, and what it
-  can't do said by its name).
+  can't do said by its name); a plugin's systems and switches read from the
+  folders the app passes (a broken or newer-version one left out).
   The chat page's cards (the
   permission lines, Always, Allow all, Ask again, an install's card, the box
   and Reset box, the System picker and its note to the model, systems greyed
   while their emulation is off, folding) and Settings → Sandbox (its switches,
   Windows needing Intel, what is saved, the server's --extras; the switches read
-  from sandbox_switches.json, and what a system needs from them) are checked in
+  from sandbox_switches.json, and what a system needs from them) and plugins
+  (the Reverse engineering plugin that comes with the app and its presets, a
+  folder read for development, an archive unpacked, installed off from the
+  install page, turned on to add its system, switch and preset and reach the
+  code runner, a changed file turning it off, clashes, an update asking for
+  more and Go back a version, manifests and archives that are refused, Remove
+  keeping its storage) are checked in
   `session_driver.cpp`. Docker and Apple containers are checked through
   stand-ins: **`fake_docker.py`** (the `docker` CLI: records each command line,
   runs the program on this Mac) and **`fake_vm.py`** (the `aiconsole-vm`

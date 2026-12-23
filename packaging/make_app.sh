@@ -8,6 +8,7 @@
 #   MacOS/ai_console            the program
 #   Frameworks/, PlugIns/       Qt (macdeployqt)
 #   Resources/python/           python/*.py, the agent and the MCP helpers
+#   Resources/plugins/          the plugins that come with the app (plugins/<id>/)
 #   Resources/presets/          the MCP server presets
 # so it runs on a Mac that has neither Homebrew, Qt nor Python. Model servers,
 # Claude Code and remote MCP services stay outside, as before.
@@ -325,6 +326,7 @@ done < <(find "$C/Frameworks" "$C/PlugIns" -type f -print0)
 # ---- the project's python/ and presets/ (and the runtime, if it goes inside) ----------
 rsync -a --exclude '__pycache__' --exclude '*.pyc' "$ROOT/python/" "$C/Resources/python/"
 rsync -a "$ROOT/presets/" "$C/Resources/presets/"
+rsync -a --exclude '__pycache__' --exclude '*.pyc' "$ROOT/plugins/" "$C/Resources/plugins/"
 # Compiled for the runtime's Python (the one that runs them, inside the app or downloaded).
 "$RT/bin/python3" -I -B -m compileall -q -j0 --invalidation-mode unchecked-hash "$C/Resources/python" >/dev/null
 if [ "$BUNDLE_PYTHON" = 1 ]; then

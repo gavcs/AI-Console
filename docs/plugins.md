@@ -1,6 +1,8 @@
 # Plugins: the foundations
 
-**Status: design, not built yet.** The plugin system will be a **preview
+**Status: phase 1 built** (section 14): manifests, installing, pinning,
+Settings → Plugins, and the `tool-server`, `system` and `switch` kinds. The
+plugin system is a **preview
 (API 0.x)** while only first-party plugins use it: anything here may change.
 It is frozen as **1.0** when outside authors are invited, and after that it
 only grows: nothing a published plugin relies on is taken away.
@@ -326,8 +328,10 @@ write outside the workspace, limits ignored), and one that fails isn't offered.
 
 **From where:**
 
-- a GitHub release: the app downloads the archive, shows its SHA-256, and
-  installs it only if you say yes;
+- a release archive (`.zip`, `.tar.gz`, `.tar.xz`), such as one from a
+  plugin's GitHub releases page: the app shows its SHA-256 and installs it only
+  if you say yes. For now you download the archive yourself; the app
+  downloading it comes with the community index (phase 4);
 - a folder on this Mac, for development: it stays where it is, isn't pinned,
   and is marked "development" everywhere it shows.
 
@@ -337,7 +341,15 @@ its permissions in plain words, the outside apps it talks to, downloads,
 warnings, and whether it has a program.
 
 **Off until turned on.** A plugin installs turned off. Its switches (if any)
-start off too.
+start off too. Plugins that come with the app (in the app's own `plugins/`
+folder, signed with it) are the exception: they start on, can be turned off,
+and can't be removed.
+
+**Presets stay yours.** A server you add from a plugin's preset is saved in
+your MCP servers like any other. Its `${PLUGIN_DIR}` and `${PLUGIN_DATA}`
+are kept as `${PLUGIN:<id>}` and `${PLUGIN_DATA:<id>}`, so it still finds the
+plugin's files if the app or the plugin moves. Turning the plugin off stops
+the preset being offered; it doesn't remove servers you made from it.
 
 **Pinned.** At install the app records the SHA-256 of every file in the
 plugin's folder. They are checked when the app starts and before the program
@@ -402,7 +414,7 @@ Not pluggable, so every plugin can rely on them:
 | Phase | Work |
 |---|---|
 | 0 | **Done.** Inside the app: each sandbox is a `Backend` in `python/sandbox.py` (`BACKENDS`, `AUTO_ORDER`), and what a run may ask for goes by what its backend can do; `include/Contributions.h` is the one place the app takes presets, systems and switches from; the switches are data (`python/sandbox_switches.json`) |
-| 1 | Manifest, `plugins.json`, the loader, Settings → Plugins, installing, pinning, updates; the kinds that are nearly free (`tool-server`, `system`, `switch`). Ghidra and HexStrike move from the built-in presets into the first-party Reverse engineering plugin. |
+| 1 | **Done.** Manifest, `plugins.json`, the loader (`include/Plugins.h`), Settings → Plugins (`PluginsPanel`), installing from an archive or a folder, pinning, updates and going back, clashes; the kinds that are nearly free (`tool-server`, `system`, `switch`), fed in through `include/Contributions.h` and, for the code runner, `--plugin`. Ghidra and HexStrike moved from the built-in presets into the first-party Reverse engineering plugin (`plugins/gavcs.reverse-engineering/`). |
 | 2 | The program and the protocol (handshake, events, requests), outside apps, and the RE plugin's kinds (`chat-preset`, `command`, `file-action`, `panel`, `card`, `settings`); the RE workbench is built with them. The Python library and test harness. |
 | 3 | `sandbox-backend`, its probes, then the Windows VM and macOS VM plugins |
 | 4 | The community index, signing, API 1.0 |

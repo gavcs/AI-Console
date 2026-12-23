@@ -33,6 +33,7 @@
 #include "ProcessPage.h"
 #include "SettingsDialog.h"
 #include "Contributions.h"
+#include "PluginsPanel.h"
 #include "Style.h"
 #include "ProvidersPanel.h"
 #include "SetupDialog.h"
@@ -1195,7 +1196,8 @@ static void checkSettings() {
         auto *intel = sb.findChild<QCheckBox *>("switch-intel");
         auto *cpus = sb.findChild<QCheckBox *>("switch-cpus");
         auto *windows = sb.findChild<QCheckBox *>("switch-windows");
-        check(titles.contains("Sandbox") && sb.findChild<QComboBox *>("sandboxChoice") && intel && cpus && windows &&
+        check(titles.contains("Sandbox") && titles.contains("Plugins") && sb.findChild<QListWidget *>("pluginList") &&
+                  sb.findChild<QComboBox *>("sandboxChoice") && intel && cpus && windows &&
                   !intel->isChecked() && !cpus->isChecked() && !windows->isChecked() &&
                   sb.findChild<QLabel *>("rosettaState"),
               "Settings has a Sandbox tab: the sandbox, and Intel, other CPUs and Windows, all off at first");
@@ -1208,6 +1210,213 @@ static void checkSettings() {
         static_cast<QDialog &>(sb).accept();
         check(pulled && dropped && sb.settings().sandboxExtras == (QStringList{"intel", "cpus", "windows"}),
               "...Windows turns Intel on (Wine runs Intel programs), Intel off turns Windows off; OK keeps them");
+    }
+
+    // Plugins (Plugins.h, Contributions.h, PluginsPanel): what comes with the app, installing
+    // from a folder or an archive, pinning, turning on and off, clashes, updates, removing.
+    {
+        const auto write = [](const QString &path, const QByteArray &text) {
+            QDir().mkpath(QFileInfo(path).absolutePath());
+            QFile f(path);
+            if (f.open(QIODevice::WriteOnly))
+                f.write(text);
+        };
+        const auto presetNames = [] {
+            QStringList names;
+            for (const ServerConfig &c : mcp::presets())
+                names << c.name;
+            return names;
+        };
+        const auto presetNamed = [](const QString &name) {
+            for (const ServerConfig &c : mcp::presets())
+                if (c.name == name)
+                    return c;
+            return ServerConfig{};
+        };
+        QString why;
+        plugins::Plugin re;
+        const bool hasRe = plugins::find("gavcs.reverse-engineering", &re);
+        const ServerConfig ghidra = presetNamed("ghidra");
+        const QString bridgeArg = ghidra.locations.isEmpty() ? QString() : ghidra.locations.first().args.value(0);
+        check(hasRe && re.origin == "app" && re.usable() && presetNames().contains("hexstrike") &&
+                  ghidra.description.endsWith("(from the Reverse engineering plugin)") &&
+                  bridgeArg == "${PLUGIN:gavcs.reverse-engineering}/ghidra_bridge.py" &&
+                  QFileInfo(mcp::expand(bridgeArg, ghidra.locations.first())).isFile() &&
+                  !presetNames().contains("ghidra-mcp"),
+              "plugins: Reverse engineering comes with the app, on, and its Ghidra and HexStrike presets are offered "
+              "(the bridge found in the plugin's folder)");
+        plugins::setOn("gavcs.reverse-engineering", false, &why);
+        const bool offWhenOff = !presetNames().contains("ghidra");
+        plugins::setOn("gavcs.reverse-engineering", true, &why);
+        check(offWhenOff && presetNames().contains("ghidra") && !plugins::remove("gavcs.reverse-engineering", true, &why),
+              "...turned off, its presets aren't offered; it can be turned off but not removed");
+
+        // A plugin of our own, written in a folder.
+        const QString src = QDir::cleanPath(paths::dataDir() + "/../plugin-src/toolbox");
+        QDir(src).removeRecursively();
+        const auto manifest = [](const QString &version, const QString &extraPermission) {
+            QJsonArray perms{QJsonObject{{"kind", "chat.read"}}};
+            if (!extraPermission.isEmpty())
+                perms.append(QJsonObject{{"kind", extraPermission}});
+            return QJsonDocument(QJsonObject{
+                {"manifest", 1}, {"id", "tester.toolbox"}, {"name", "Toolbox"}, {"version", version},
+                {"description", "Tools for tests."}, {"author", "tester"}, {"license", "MIT"},
+                {"source", "https://example.com/toolbox"}, {"api", "0.1"}, {"permissions", perms},
+                {"contributes", QJsonArray{
+                    QJsonObject{{"kind", "system"}, {"version", 1}, {"id", "re-tools"},
+                                {"system", QJsonObject{{"name", "RE tools"}, {"image", "debian:stable-slim"},
+                                                       {"manager", "apt"}}}},
+                    QJsonObject{{"kind", "switch"}, {"version", 1}, {"id", "gpu"}, {"name", "GPU programs"},
+                                {"title", "GPU programs"}},
+                    QJsonObject{{"kind", "tool-server"}, {"version", 1}, {"id", "notes"},
+                                {"server", QJsonObject{{"command", "python3"},
+                                                       {"args", QJsonArray{"${PLUGIN_DIR}/notes.py", "${PLUGIN_DATA}"}}}}},
+                    QJsonObject{{"kind", "panel"}, {"version", 1}, {"id", "functions"}}}}}).toJson();
+        };
+        write(src + "/plugin.json", manifest("0.1.0", ""));
+        write(src + "/notes.py", "print('notes')\n");
+        const plugins::Candidate dev = plugins::stageFolder(src);
+        const QString devPage = PluginsPanel::installPage(dev, nullptr, contrib::clash(dev.m));
+        check(dev.error.isEmpty() && dev.m.contributions.size() == 3 && dev.m.skipped.size() == 1 &&
+                  dev.m.skipped.first().startsWith("panel functions: panel isn't supported by this version") &&
+                  devPage.contains("a sandbox system, RE tools (re-tools)") && devPage.contains("Not used by this version") &&
+                  devPage.contains("reads your chats") &&
+                  devPage.contains("for development") && devPage.contains("runs nothing on this Mac by itself"),
+              "plugins: a folder is read as a development plugin; the install page says what it adds, skips and asks for");
+
+        // The same plugin as a release archive: unpacked, pinned, off until turned on.
+        const QString zip = QDir::cleanPath(paths::dataDir() + "/../plugin-src/toolbox-0.1.0.zip");
+        QFile::remove(zip);
+        QProcess::execute("/usr/bin/ditto", {"-c", "-k", "--keepParent", src, zip});
+        const plugins::Candidate arch = plugins::stageArchive(zip);
+        check(arch.error.isEmpty() && arch.m.id == "tester.toolbox" && arch.sha256.size() == 64 &&
+                  arch.dir.startsWith(plugins::stagingDir()) &&
+                  PluginsPanel::installPage(arch, nullptr, QString()).contains(arch.sha256) &&
+                  PluginsPanel::installPage(arch, nullptr, QString()).contains("installs turned off"),
+              "plugins: an archive is unpacked to a staging folder, with its SHA-256 on the install page");
+        {
+            PluginsPanel panel;
+            QTimer::singleShot(300, [] {
+                if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget()))
+                    for (QAbstractButton *b : box->buttons())
+                        if (b->text() == "Install")
+                            b->click();
+            });
+            const bool installed = panel.offer(arch);
+            plugins::Plugin tb;
+            plugins::find("tester.toolbox", &tb);
+            auto *list = panel.findChild<QListWidget *>("pluginList");
+            check(installed && tb.origin == "installed" && !tb.on && tb.problem.isEmpty() &&
+                      QFileInfo(plugins::installDir() + "/tester.toolbox/notes.py").isFile() &&
+                      !QFileInfo::exists(arch.root) && QFileInfo(plugins::dataFolder("tester.toolbox")).isDir() &&
+                      list && list->count() == 2 && list->currentItem() &&
+                      list->currentItem()->data(Qt::UserRole).toString() == "tester.toolbox" &&
+                      list->currentItem()->checkState() == Qt::Unchecked,
+                  "plugins: Install puts it in the data folder, off, with a storage folder; the Plugins tab lists it");
+        }
+        const auto systemIds = [] {
+            QStringList ids;
+            for (const QJsonValue &v : contrib::systems())
+                ids << v["id"].toString();
+            return ids;
+        };
+        const auto switchIds = [] {
+            QStringList ids;
+            for (const QJsonValue &v : contrib::switches())
+                ids << v["id"].toString();
+            return ids;
+        };
+        const bool offHasNothing = !systemIds().contains("re-tools") && !switchIds().contains("gpu") &&
+                                   !presetNames().contains("notes") && contrib::codeRunnerPlugins().isEmpty();
+        check(plugins::setOn("tester.toolbox", true, &why), "...and can be turned on");
+        const ServerConfig notes = presetNamed("notes");
+        QStringList runnerArgs = QVariant(commands::codeRunnerServer(paths::dataDir() + "/x/messages.json")["args"]
+                                              .toArray().toVariantList()).toStringList();
+        check(offHasNothing && systemIds().contains("re-tools") && switchIds().contains("gpu") &&
+                  !notes.locations.isEmpty() &&
+                  mcp::expand(notes.locations.first().args.value(0), notes.locations.first()) ==
+                      plugins::installDir() + "/tester.toolbox/notes.py" &&
+                  mcp::expand(notes.locations.first().args.value(1), notes.locations.first()) ==
+                      plugins::dataFolder("tester.toolbox") &&
+                  runnerArgs.contains("--plugin") &&
+                  runnerArgs.value(runnerArgs.indexOf("--plugin") + 1) == plugins::installDir() + "/tester.toolbox",
+              "plugins: off, it adds nothing; on, its system, switch and preset are there, and the code runner gets it");
+
+        // Pinned: a changed file turns it off until it is installed again.
+        write(plugins::installDir() + "/tester.toolbox/notes.py", "print('changed')\n");
+        plugins::Plugin changed;
+        plugins::find("tester.toolbox", &changed);
+        const bool refusedOn = !plugins::setOn("tester.toolbox", true, &why);
+        write(plugins::installDir() + "/tester.toolbox/notes.py", "print('notes')\n");
+        plugins::Plugin back;
+        plugins::find("tester.toolbox", &back);
+        check(!changed.usable() && changed.problem.contains("notes.py changed") && !systemIds().isEmpty() && refusedOn &&
+                  back.usable(),
+              "plugins: pinned: a changed file turns it off (it can't be turned on), until the file is as installed");
+
+        // Clashes: a name the model sees can't be the app's or another plugin's.
+        plugins::Manifest bad = dev.m;
+        bad.id = "tester.other";
+        check(contrib::clash(bad).contains("the Toolbox plugin") && contrib::clash(dev.m).isEmpty(),
+              "plugins: names that clash with another plugin's are refused");
+        bad.contributions = {plugins::Contribution{"system", 1, "kali", false, {}}};
+        check(contrib::clash(bad).contains("the app's own systems"), "...or with the app's own");
+
+        // An update that asks for more: said so, kept to go back to.
+        write(src + "/plugin.json", manifest("0.2.0", "network"));
+        const QString zip2 = QDir::cleanPath(paths::dataDir() + "/../plugin-src/toolbox-0.2.0.zip");
+        QProcess::execute("/usr/bin/ditto", {"-c", "-k", "--keepParent", src, zip2});
+        const plugins::Candidate upd = plugins::stageArchive(zip2);
+        plugins::Plugin now;
+        plugins::find("tester.toolbox", &now);
+        const QString updPage = PluginsPanel::installPage(upd, &now, QString());
+        const bool updated = plugins::install(upd, &why);
+        plugins::Plugin v2;
+        plugins::find("tester.toolbox", &v2);
+        check(updPage.contains("Update</b> from 0.1.0 to 0.2.0") && updPage.contains("asks for more than before") &&
+                  updPage.contains("uses the network") && updated && v2.m.version == "0.2.0" && v2.on &&
+                  plugins::hasPrevious("tester.toolbox"),
+              "plugins: an update says what it asks for that's new, keeps it on, and keeps the version before");
+        plugins::goBack("tester.toolbox", &why);
+        plugins::Plugin v1;
+        plugins::find("tester.toolbox", &v1);
+        check(v1.m.version == "0.1.0" && v1.usable(), "...which Go back a version puts back");
+
+        // What can't be installed.
+        const auto refused = [](const QByteArray &json) {
+            plugins::Manifest m;
+            QString e;
+            return plugins::parseManifest(json, &m, &e) ? QString() : e;
+        };
+        QJsonObject base = QJsonDocument::fromJson(manifest("0.1.0", "")).object();
+        QJsonObject later = base;
+        later["api"] = "9.0";
+        QJsonObject plain = base;
+        plain["source"] = "http://example.com";
+        QJsonObject needsPanel = base;
+        needsPanel["contributes"] = QJsonArray{QJsonObject{{"kind", "panel"}, {"version", 1}, {"id", "p"}, {"required", true}}};
+        check(refused(QJsonDocument(later).toJson()).contains("plugin API 9.0") &&
+                  refused(QJsonDocument(plain).toJson()).contains("https") &&
+                  refused(QJsonDocument(needsPanel).toJson()).contains("is required") &&
+                  refused("{\"manifest\": 2}").contains("format 2"),
+              "plugins: refused: another plugin API, a source that isn't https, a required kind this app lacks, "
+              "another manifest format");
+        QFile::link(src + "/notes.py", src + "/link.py");
+        const QString zip3 = QDir::cleanPath(paths::dataDir() + "/../plugin-src/toolbox-link.zip");
+        QProcess::execute("/usr/bin/ditto", {"-c", "-k", "--keepParent", src, zip3});
+        const plugins::Candidate linked = plugins::stageArchive(zip3);
+        plugins::discard(linked);
+        check(linked.error.contains("is a link"), "...and an archive with a link in it");
+
+        // Removing: its files go, its storage stays unless you say otherwise.
+        write(plugins::dataFolder("tester.toolbox") + "/kept.txt", "x");
+        check(plugins::remove("tester.toolbox", true, &why) && !plugins::find("tester.toolbox", &v1) &&
+                  !QFileInfo::exists(plugins::installDir() + "/tester.toolbox") &&
+                  QFileInfo(plugins::dataFolder("tester.toolbox") + "/kept.txt").isFile() &&
+                  !systemIds().contains("re-tools"),
+              "plugins: Remove deletes its files and what it added, and keeps its storage");
+        QDir(plugins::dataFolder("tester.toolbox")).removeRecursively();
+        QFile::remove(plugins::recordPath());
     }
 
     // First start: the setup window. Pick OpenAI with a key, use this Python.

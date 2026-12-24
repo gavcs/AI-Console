@@ -37,6 +37,8 @@ int main(int argc, char **argv) {
         out(QStringLiteral("size %1").arg(runtime::size()));
         out(QStringLiteral("downloadable %1").arg(runtime::downloadable() ? 1 : 0));
         out(QStringLiteral("pythonBin %1").arg(runtime::pythonBin()));
+        out(QStringLiteral("installedSha256 %1").arg(runtime::installedSha256()));
+        out(QStringLiteral("stale %1").arg(runtime::stale() ? 1 : 0));
         return 0;
     }
     if (mode != QLatin1String("install") && mode != QLatin1String("cancel-on-progress") &&

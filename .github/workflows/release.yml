@@ -136,11 +136,9 @@ jobs:
             echo "downloads its Python (\`$(ls python-runtime-*.tar.xz)\`, checked against its SHA-256)."
             echo
             if [ -n "$previous" ]; then
-              echo "<details><summary>Commits since $previous</summary>"
+              echo "## Commits since $previous"
               echo
               git log --no-merges --format='- %s' "$previous..$TAG"
-              echo
-              echo "</details>"
               echo
             fi
             echo '```'

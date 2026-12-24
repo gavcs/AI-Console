@@ -3,6 +3,7 @@
 #include <QCloseEvent>
 #include <QCoreApplication>
 #include <QDir>
+#include <QFileInfo>
 #include <QElapsedTimer>
 #include <QHBoxLayout>
 #include <QInputDialog>
@@ -20,6 +21,8 @@
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QProcess>
+#include <QProgressBar>
+#include <QDialog>
 #include <QPushButton>
 #include <QSettings>
 #include <QStackedWidget>
@@ -36,6 +39,7 @@
 #include "LaunchPage.h"
 #include "McpServers.h"
 #include "ProcessPage.h"
+#include "Runtime.h"
 #include "SettingsDialog.h"
 #include "SetupDialog.h"
 #include "Style.h"
@@ -86,6 +90,11 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     m_pluginChats = new ChatsForPlugins(m_chat);
     PluginHost::instance().setChats(m_pluginChats);
     QTimer::singleShot(0, this, [this] {
+        // First, before any plugin program or chat runs with it: a runtime an update changed.
+        const bool carried = QFileInfo(QCoreApplication::applicationDirPath() +
+                                       "/../Resources/runtime/bin/python3").isExecutable();
+        if (!carried && settings::current().setupDone && runtime::stale())
+            refreshRuntime();
         PluginHost::instance().sync();
         m_chat->refreshPlugins();
         checkPluginUpdates();
@@ -454,6 +463,59 @@ void MainWindow::openSettings() {
     statusBar()->showMessage("Settings saved — they apply to sessions started from now on", 6000);
     if (dialog.setupRequested())
         runSetup();
+}
+
+bool MainWindow::refreshRuntime() {
+    QDialog box(this);
+    box.setObjectName("runtimeRefresh");
+    box.setWindowTitle("Updating QwO's Python");
+    auto *text = new QLabel("This version of QwO uses a new Python runtime. Getting it now; the one you have "
+                            "stays in use until the new one is checked.");
+    text->setWordWrap(true);
+    auto *step = new QLabel;
+    step->setObjectName("subtle");
+    auto *bar = new QProgressBar;
+    bar->setRange(0, 0);
+    auto *later = new QPushButton("Later");
+    auto *row = new QHBoxLayout;
+    row->addStretch(1);
+    row->addWidget(later);
+    auto *layout = new QVBoxLayout(&box);
+    layout->addWidget(text);
+    layout->addWidget(bar);
+    layout->addWidget(step);
+    layout->addLayout(row);
+    box.setMinimumWidth(440);
+
+    RuntimeInstaller installer;
+    bool ok = false;
+    QString why;
+    connect(&installer, &RuntimeInstaller::status, &box, [step](const QString &s) { step->setText(s); });
+    connect(&installer, &RuntimeInstaller::progress, &box, [bar](qint64 got, qint64 total) {
+        if (total > 0) {
+            bar->setRange(0, 1000);
+            bar->setValue(int(got * 1000 / total));
+        }
+    });
+    connect(&installer, &RuntimeInstaller::finished, &box, [&](bool success, const QString &error) {
+        ok = success;
+        if (why.isEmpty())
+            why = error;
+        box.accept();
+    });
+    connect(later, &QPushButton::clicked, &box, [&] {
+        why = QStringLiteral("You chose Later.");
+        installer.cancel();
+        box.reject();
+    });
+    QTimer::singleShot(0, &installer, &RuntimeInstaller::start);
+    box.exec();
+    if (installer.isRunning())
+        installer.cancel();
+    m_updateBar->say(ok ? QStringLiteral("QwO's Python runtime was updated for this version.")
+                        : QStringLiteral("QwO's Python runtime wasn't updated: %1 The one you had is still used; QwO "
+                                         "tries again the next time it starts.").arg(why));
+    return ok;
 }
 
 // The setup window: on the first start, and from Settings. Closing it counts

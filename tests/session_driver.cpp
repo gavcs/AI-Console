@@ -1063,6 +1063,10 @@ static void checkAppUpdate() {
         check(appupdate::listedSha256(sums, "QwO-0.3.0-universal.dmg") == QString(64, 'a') &&
                   appupdate::listedSha256(sums, "other") == QString(64, 'c') && appupdate::listedSha256(sums, "nope").isEmpty(),
               "app updates: SHA256SUMS is read");
+    check(appupdate::readableNotes("Hi.\n\n<!-- a note -->\n<details><summary>Commits since v0.2.0</summary>\n\n- one\n\n"
+                                   "</details>\n\n```\n<kept>\n```") ==
+              "Hi.\n\n**Commits since v0.2.0**\n\n- one\n\n```\n<kept>\n```",
+          "app updates: What's new takes HTML tags and comments out of the notes, but not out of code blocks");
     }
     // Where it can't replace the app.
     {
@@ -1179,6 +1183,68 @@ static void checkAppUpdate() {
         check(swap.exitCode() != 0 && appupdate::bundleValue(app, "CFBundleShortVersionString") == "0.3.0" &&
                   said.startsWith("The last update didn't finish") && said.contains("is gone"),
               "app updates: a swap that can't be done leaves the app as it was, and says why at the next start");
+    }
+    // 0.2.2: reopening. The new copy is opened and must say it started; if it doesn't in time,
+    // the old one goes back and is opened instead. A stand-in opener runs the bundle's program,
+    // so nothing is registered with macOS; the wait is 5 s here (90 s in the app).
+    {
+        const QString opener = root + "/opener.sh", opened = root + "/opened.log";
+        const auto readFile = [](const QString &path) {
+            QFile f(path);
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+        };
+        write(opener, QStringLiteral("#!/bin/sh\necho \"$1\" >> '%1'\n"
+                                     "exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' \"$1/Contents/Info.plist\")\n"
+                                     "\"$1/Contents/MacOS/$exe\" &\n").arg(opened).toUtf8());
+        QFile::setPermissions(opener, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        const QString exe = appupdate::bundleValue(app, "CFBundleExecutable");
+        const auto newCopy = [&](const QString &version, const QByteArray &program) {
+            const QString copy = root + "/Applications/.QwO-update.app";
+            QDir(copy).removeRecursively();
+            QProcess::execute("/usr/bin/ditto", {app, copy});
+            QProcess::execute("/usr/libexec/PlistBuddy",
+                              {"-c", "Set :CFBundleShortVersionString " + version, copy + "/Contents/Info.plist"});
+            QFile::remove(copy + "/Contents/MacOS/" + exe);
+            write(copy + "/Contents/MacOS/" + exe, program);
+            QFile::setPermissions(copy + "/Contents/MacOS/" + exe,
+                                  QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+            return copy;
+        };
+        const auto runSwap = [&](const QString &copy, const QString &version) {
+            QProcess quitter;
+            quitter.start("/bin/sleep", {"1"});
+            quitter.waitForStarted();
+            QProcess swap;
+            swap.start("/bin/sh", {script, QString::number(quitter.processId()), app, copy, appupdate::updatesDir(),
+                                   version, "1", "25", opener});
+            swap.waitForFinished(30000);
+            quitter.waitForFinished(5000);
+            return swap.exitCode();
+        };
+        const QString parent = root + "/Applications";
+        QFile::remove(opened);
+        // One that never says it started: rolled back, and the old one opened again.
+        const int failedRun = runSwap(newCopy("0.4.0", "#!/bin/sh\nexit 0\n"), "0.4.0");
+        const QStringList openedApps = QString::fromUtf8(readFile(opened)).split('\n', Qt::SkipEmptyParts);
+        check(failedRun != 0 && appupdate::bundleValue(app, "CFBundleShortVersionString") == "0.3.0" &&
+                  appupdate::bundleValue(parent + "/.QwO-failed.app", "CFBundleShortVersionString") == "0.4.0" &&
+                  !QFileInfo::exists(parent + "/.QwO-previous.app") &&
+                  !QFileInfo::exists(appupdate::updatesDir() + "/swapped") && openedApps == QStringList{app, app},
+              "app updates: a new copy that doesn't start in time is rolled back, and the old one is opened again");
+        const QString saidBack = appupdate::startUp("0.3.0", app);
+        check(saidBack.contains("didn't start, so the version you had is back") &&
+                  !QFileInfo::exists(parent + "/.QwO-failed.app"),
+              "...which the next start says, and it removes the copy that failed");
+        // One that does: it stays, the old one set aside until it starts.
+        QFile::remove(opened);
+        const int goodRun = runSwap(newCopy("0.4.0", QStringLiteral("#!/bin/sh\ntouch '%1/started'\n")
+                                                         .arg(appupdate::updatesDir()).toUtf8()),
+                                    "0.4.0");
+        check(goodRun == 0 && appupdate::bundleValue(app, "CFBundleShortVersionString") == "0.4.0" &&
+                  appupdate::bundleValue(parent + "/.QwO-previous.app", "CFBundleShortVersionString") == "0.3.0" &&
+                  readFile(appupdate::updatesDir() + "/swapped").trimmed() == "0.4.0" &&
+                  QString::fromUtf8(readFile(opened)).trimmed() == app,
+              "app updates: a new copy that starts is kept, opened once");
     }
     u.reset();
     u.setBundle({}, {});

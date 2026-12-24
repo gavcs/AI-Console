@@ -48,6 +48,9 @@ inline constexpr const char *kBundleId = "io.github.gavcs.ai-console";
 QString latestUrl();            // AI_CONSOLE_UPDATE_URL, else GitHub's "latest release" for gavcs/QwO
 QString releasesPage();         // where to download it by hand
 Release parse(const QByteArray &json, QString *error);
+// A release's notes for What's new: its Markdown with HTML tags and comments taken out (outside code
+// blocks), so <details> and the like don't show as text. <summary>X</summary> becomes **X**.
+QString readableNotes(const QString &markdown);
 bool isNewer(const Release &r, const QString &than);
 
 QString updatesDir();           // <data folder>/updates

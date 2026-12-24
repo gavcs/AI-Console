@@ -150,8 +150,8 @@ void UpdateBar::showNotes() {
     auto *browser = new QTextBrowser;
     browser->setObjectName("updateNotesText");
     browser->setOpenExternalLinks(true);
-    // GitHub's Markdown, with any HTML in it shown as text rather than run.
-    browser->document()->setMarkdown(r.notes, QTextDocument::MarkdownFeatures(QTextDocument::MarkdownDialectGitHub) |
+    // GitHub's Markdown, with HTML tags taken out and anything left shown as text rather than run.
+    browser->document()->setMarkdown(appupdate::readableNotes(r.notes), QTextDocument::MarkdownFeatures(QTextDocument::MarkdownDialectGitHub) |
                                                            QTextDocument::MarkdownNoHTML);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close);
     QPushButton *open = buttons->addButton("Open on GitHub", QDialogButtonBox::ActionRole);

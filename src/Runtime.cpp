@@ -78,6 +78,22 @@ QString pythonBin() {
 
 QString url() { return fromEnvOr("AI_CONSOLE_RUNTIME_URL", AI_CONSOLE_RUNTIME_URL); }
 
+QString installedSha256() {
+    QFile marker(dir() + '/' + kMarker);
+    if (!marker.open(QIODevice::ReadOnly))
+        return QString();
+    for (const QByteArray &line : marker.read(4096).split('\n'))
+        if (line.startsWith("sha256 "))
+            return QString::fromLatin1(line.mid(7).trimmed()).toLower();
+    return QString();
+}
+
+bool stale() {
+    // Only when a different one is known to be expected: an install from before the marker
+    // named its checksum, or a build with no address, is left alone.
+    return downloadable() && !pythonBin().isEmpty() && installedSha256() != sha256();
+}
+
 QString sha256() { return fromEnvOr("AI_CONSOLE_RUNTIME_SHA256", AI_CONSOLE_RUNTIME_SHA256).toLower(); }
 
 qint64 size() { return qint64(AI_CONSOLE_RUNTIME_SIZE); }

@@ -125,6 +125,15 @@ check "status steps reported" eval 'has "status Downloading" && has "status Unpa
 check "progress reported" has "progress "
 [ $RC = 0 ] || show
 
+# 2b. 0.2.2: an install knows what it was checked against; a build that expects another one finds it stale.
+run "$D" "good.tar.xz" "$(sha good.tar.xz)" info
+check "an installed runtime names its checksum and isn't stale for the same build" \
+    eval 'has "installedSha256 $(sha good.tar.xz)" && has "stale 0"'
+run "$D" "good2.tar.xz" "$(sha good2.tar.xz)" info
+check "a build that expects another runtime finds it stale" has "stale 1"
+OUT="$(env -u AI_CONSOLE_RUNTIME_URL -u AI_CONSOLE_RUNTIME_SHA256 AI_CONSOLE_DATA_DIR="$D" "$DRIVER" info 2>&1)"
+check "a build with nothing to download from never calls it stale" has "stale 0"
+
 # 3. Reinstalling over it (through a redirect) replaces it.
 touch "$D/runtime/left-from-before"
 run "$D" "redirect/good2.tar.xz" "$(sha good2.tar.xz)" install

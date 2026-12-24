@@ -84,6 +84,33 @@ QString latestUrl() {
 
 QString releasesPage() { return QStringLiteral("https://github.com/gavcs/QwO/releases"); }
 
+QString readableNotes(const QString &markdown) {
+    static const QRegularExpression comment(QStringLiteral("<!--.*?-->"),
+                                            QRegularExpression::DotMatchesEverythingOption);
+    static const QRegularExpression summary(QStringLiteral("<summary>(.*?)</summary>"),
+                                            QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression tag(QStringLiteral("</?[A-Za-z][A-Za-z0-9-]*(\\s[^<>]*)?/?>"));
+    QStringList out;
+    bool code = false;
+    QString text = markdown;
+    text.remove(comment);
+    for (QString line : text.split('\n')) {
+        if (line.trimmed().startsWith(QLatin1String("```"))) {
+            code = !code;
+            out << line;
+            continue;
+        }
+        if (!code) {
+            line.replace(summary, QStringLiteral("**\\1**"));
+            line.remove(tag);
+            if (line.trimmed().isEmpty() && !out.isEmpty() && out.last().trimmed().isEmpty())
+                continue;                           // a removed tag leaves no extra blank line
+        }
+        out << line;
+    }
+    return out.join('\n').trimmed();
+}
+
 Release parse(const QByteArray &json, QString *error) {
     Release r;
     QJsonParseError pe;
@@ -185,10 +212,12 @@ QString listedSha256(const QByteArray &sums, const QString &name) {
 }
 
 QString swapScript() {
-    // Arguments: QwO's pid, the app, the new copy, the updates folder, the new version, reopen (1 or 0).
+    // Arguments: QwO's pid, the app, the new copy, the updates folder, the new version, reopen (1 or 0),
+    // and for tests: how long to wait for the new copy to start (in 0.2 s steps; 450 = 90 s) and what
+    // opens an app (open).
     return QStringLiteral(R"SH(#!/bin/sh
 # QwO's updater (src/AppUpdate.cpp): puts a checked new copy of QwO in place once QwO has quit.
-pid=$1 app=$2 new=$3 dir=$4 ver=$5 reopen=$6
+pid=$1 app=$2 new=$3 dir=$4 ver=$5 reopen=$6 wait=${7:-450} opener=${8:-open}
 parent=${app%/*}
 old="$parent/.QwO-previous.app"
 log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >> "$dir/update.log"; }
@@ -210,15 +239,15 @@ rm -f "$dir/started"
 printf '%s\n' "$ver" > "$dir/swapped"
 log "QwO $ver is in place"
 [ "$reopen" = 1 ] || exit 0
-open "$app"
+"$opener" "$app"
 i=0
-while [ ! -e "$dir/started" ] && [ "$i" -lt 450 ]; do sleep 0.2; i=$((i + 1)); done
+while [ ! -e "$dir/started" ] && [ "$i" -lt "$wait" ]; do sleep 0.2; i=$((i + 1)); done
 [ -e "$dir/started" ] && exit 0
 # It didn't start: the old copy goes back.
 [ -e "$parent/.QwO-failed.app" ] && rm -rf "$parent/.QwO-failed.app"
 mv "$app" "$parent/.QwO-failed.app" && mv "$old" "$app"
 rm -f "$dir/swapped"
-open "$app"
+"$opener" "$app"
 failed "QwO $ver didn't start, so the version you had is back"
 )SH");
 }

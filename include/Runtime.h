@@ -30,6 +30,8 @@ QString url();          // env AI_CONSOLE_RUNTIME_URL, else the compiled-in addr
 QString sha256();       // env AI_CONSOLE_RUNTIME_SHA256, else the compiled-in one, else empty (lower-case hex)
 qint64  size();         // the archive's size in bytes as compiled in (0 if unknown), for the UI
 bool    downloadable(); // there is an address and a checksum to check it against
+QString installedSha256(); // the SHA-256 the installed runtime was checked against (from .installed), else empty
+bool    stale();        // one is installed, but this build expects another (an update changed the runtime)
 }
 
 // Downloads the runtime archive (.tar.xz), checks its SHA-256, unpacks it,

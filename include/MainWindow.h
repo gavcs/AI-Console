@@ -48,6 +48,9 @@ public:
 
     // The setup window: the first time the app starts, and from Settings.
     void runSetup();
+    // An update changed the Python runtime: fetch the one this version expects (the old one stays
+    // until the new one is checked). True when it was updated.
+    bool refreshRuntime();
 
 protected:
     void closeEvent(QCloseEvent *event) override;

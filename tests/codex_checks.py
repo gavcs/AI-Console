@@ -122,7 +122,7 @@ def main():
           and 'mcp_servers.demo.default_tools_approval_mode="approve"' in configs,
           "the session's MCP server is passed on the command line, its tools approved")
     check(opt(first, "-m") == "gpt-6-luna" and 'model_reasoning_effort="high"' in configs
-          and any(c.startswith("developer_instructions=") and "AI Console" in c for c in configs),
+          and any(c.startswith("developer_instructions=") and "QwO" in c for c in configs),
           "with the model, the effort and a note on where it runs")
 
     a.send({"type": "user", "content": "And the second question."})

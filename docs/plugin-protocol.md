@@ -1,6 +1,6 @@
 # The plugin protocol (plugin API 0.2)
 
-This is the exact contract between AI Console and a plugin: the kinds of
+This is the exact contract between QwO and a plugin: the kinds of
 contribution a manifest may declare, and the messages between the app and the
 plugin's program. [plugins.md](plugins.md) explains the ideas behind it; this
 document is what both sides are built and tested against. The Python library

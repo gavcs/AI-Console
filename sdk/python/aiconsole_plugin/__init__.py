@@ -1,4 +1,4 @@
-"""aiconsole_plugin: write AI Console plugins in Python (docs/plugin-protocol.md).
+"""aiconsole_plugin: write QwO plugins in Python (docs/plugin-protocol.md).
 
 The app puts this library on PYTHONPATH for a plugin whose program is `python3`,
 so there is nothing to install.

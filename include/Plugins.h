@@ -247,7 +247,7 @@ inline bool parseManifest(const QByteArray &bytes, Manifest *m, QString *error) 
                      .arg(m->api.isEmpty() ? QStringLiteral("(none)") : m->api, apis().join(", "));
     else if (!m->app.isEmpty() && m->app.startsWith(QLatin1String(">=")) &&
              compareVersions(appVersion(), m->app.mid(2).trimmed()) < 0)
-        *error = QStringLiteral("it needs AI Console %1 or later; this is %2").arg(m->app.mid(2).trimmed(), appVersion());
+        *error = QStringLiteral("it needs QwO %1 or later; this is %2").arg(m->app.mid(2).trimmed(), appVersion());
     if (!error->isEmpty())
         return false;
     m->program = o.value("program").toObject();
@@ -301,7 +301,7 @@ inline bool parseManifest(const QByteArray &bytes, Manifest *m, QString *error) 
         if (kinds().contains(c.kind) && !kindInApi(c.kind, m->api))
             why = QStringLiteral("%1 needs plugin API 0.2 (this plugin says %2)").arg(c.kind, m->api);
         else if (!kinds().contains(c.kind))
-            why = laterKinds().contains(c.kind) ? QStringLiteral("%1 isn't supported by this version of AI Console").arg(c.kind)
+            why = laterKinds().contains(c.kind) ? QStringLiteral("%1 isn't supported by this version of QwO").arg(c.kind)
                                                 : QStringLiteral("this app doesn't know the kind %1").arg(c.kind);
         else if (c.version > kinds().value(c.kind))
             why = QStringLiteral("needs %1 v%2; this app has v%3").arg(c.kind).arg(c.version).arg(kinds().value(c.kind));

@@ -106,7 +106,12 @@ Requires the same toolchain as the app (Qt 6 via Homebrew, `clang++`) plus a
   attachment, cards, events, chat presets, settings, crashes and restarts, a
   handshake asking too much; with tests/plugins/host-tester, which speaks the
   protocol by hand) and plugins' sandboxes (Check runs the probes; offered and
-  given to the code runner only once passed, again after a change) are checked in
+  given to the code runner only once passed, again after a change) and plugin
+  indexes (reading one, QwO's own, Browse plugins listing and installing with
+  the SHA-256 checked and the index remembered, an update offered and said in
+  the Plugins tab, a wrong SHA-256 refused; with `QWO_NETWORK_TESTS=1`, the
+  Reverse engineering plugin installed from GitHub as QwO's index lists it)
+  are checked in
   `session_driver.cpp`. Docker and Apple containers are checked through
   stand-ins: **`fake_docker.py`** (the `docker` CLI: records each command line,
   runs the program on this Mac) and **`fake_vm.py`** (the `aiconsole-vm`

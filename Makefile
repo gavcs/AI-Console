@@ -1,4 +1,4 @@
-# Makefile — AI Console (Qt6, macOS)
+# Makefile — QwO (Qt6, macOS)
 # Sources live in src/, headers in include/.
 
 # --- Qt location & host tools ---
@@ -113,7 +113,7 @@ test: $(TEST_BIN) $(SESSION_TEST_BIN) $(FORMAT_TEST_BIN) $(RUNTIME_TEST_BIN)
 	bash tests/run_tests.sh $(TEST_BIN)
 
 # --- Release ---------------------------------------------------------------
-# A self-contained AI Console.app (Qt, the python/ scripts and a Python with
+# A self-contained QwO.app (Qt, the python/ scripts and a Python with
 # mcp installed, all inside) and a DMG to hand out. See packaging/make_app.sh.
 # The tool that draws the app icon (Style.h's logo) for the release build.
 $(BIN_DIR)/make_icon: packaging/make_icon.cpp $(FLAGS_STAMP) | $(BIN_DIR)

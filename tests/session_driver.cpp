@@ -34,6 +34,8 @@
 #include "SettingsDialog.h"
 #include "Contributions.h"
 #include "PluginsPanel.h"
+#include "PluginBrowser.h"
+#include "PluginIndex.h"
 #include "MessageView.h"
 #include "PanelView.h"
 #include "PluginHost.h"
@@ -974,6 +976,151 @@ static void checkPluginSandbox() {
     }
     plugins::remove(cand.m.id, false, &why);
     QFile::remove(plugins::recordPath());
+}
+
+// Plugin indexes (PluginIndex.h, PluginBrowser): reading one, browsing, installing from it with its
+// SHA-256 checked, updates. Offline: the index and the archives are files here. With
+// QWO_NETWORK_TESTS=1, also installs the Reverse engineering plugin from GitHub, as QwO's index lists it.
+static void checkPluginIndex() {
+    fprintf(stderr, "plugin index\n");
+    QString why;
+    const QString root = QDir::cleanPath(paths::dataDir() + "/../index-test");
+    QDir(root).removeRecursively();
+    QDir().mkpath(root);
+    const auto write = [](const QString &path, const QByteArray &text) {
+        QDir().mkpath(QFileInfo(path).absolutePath());
+        QFile f(path);
+        if (f.open(QIODevice::WriteOnly))
+            f.write(text);
+    };
+    const auto makePlugin = [&](const QString &version) {
+        const QString dir = root + "/src-" + version + "/indexed";
+        write(dir + "/plugin.json", QJsonDocument(QJsonObject{
+            {"manifest", 1}, {"id", "tester.indexed"}, {"name", "Indexed"}, {"version", version},
+            {"description", "From an index."}, {"author", "tester"}, {"license", "MIT"},
+            {"source", "https://example.com/indexed"}, {"api", "0.1"},
+            {"contributes", QJsonArray{QJsonObject{{"kind", "tool-server"}, {"version", 1}, {"id", "indexed-tool"},
+                                                   {"server", QJsonObject{{"command", "true"}}}}}}}).toJson());
+        const QString zip = root + "/indexed-" + version + ".zip";
+        QProcess::execute("/usr/bin/ditto", {"-c", "-k", "--keepParent", dir, zip});
+        return zip;
+    };
+    const QString zip1 = makePlugin("0.1.0"), zip2 = makePlugin("0.2.0");
+    const auto entry = [&](const QJsonArray &versions) {
+        return QJsonDocument(QJsonObject{{"index", 1}, {"name", "Test index"}, {"plugins", QJsonArray{QJsonObject{
+            {"id", "tester.indexed"}, {"name", "Indexed"}, {"description", "From an index."}, {"author", "tester"},
+            {"license", "MIT"}, {"source", "https://example.com/indexed"}, {"reviewed", "2026-12-23"},
+            {"versions", versions}}}}}).toJson();
+    };
+    const auto version = [](const QString &v, const QString &zip, const QString &sha, const QString &api = "0.1") {
+        return QJsonObject{{"version", v}, {"api", api}, {"url", QUrl::fromLocalFile(zip).toString()},
+                           {"sha256", sha}, {"size", QFileInfo(zip).size()}};
+    };
+    const QString indexFile = root + "/index.json";
+    write(indexFile, entry(QJsonArray{version("0.1.0", zip1, plugins::sha256Of(zip1)),
+                                       version("9.0.0", zip2, plugins::sha256Of(zip2), "9.9")}));
+    QStringList problems;
+    QFile f(indexFile);
+    f.open(QIODevice::ReadOnly);
+    const QList<pluginindex::Entry> parsed = pluginindex::parse(f.readAll(), "test", &problems);
+    QStringList bad;
+    pluginindex::parse(R"({"index": 1, "plugins": [{"id": "x", "name": "X"}, {"id": "a.b", "name": "B", "source": "https://e",
+        "versions": [{"version": "1.0.0", "api": "0.2", "url": "ftp://e/x.zip", "sha256": "00", "size": 1}]}]})", "bad", &bad);
+    check(parsed.size() == 1 && parsed.first().versions.size() == 2 && parsed.first().best() &&
+              parsed.first().best()->version == "0.1.0" && bad.size() == 2 &&
+              !pluginindex::allowedUrl("http://example.com/x") && pluginindex::allowedUrl("http://127.0.0.1:8/x") &&
+              !pluginindex::allowedUrl("https://user@evil.com/x"),
+          "an index is read: its newest version this app can use; malformed entries and addresses left out, said so");
+    {
+        QFile official(QString::fromLocal8Bit(qgetenv("AI_CONSOLE_PYTHON_DIR")) + "/../index/plugins.json");
+        official.open(QIODevice::ReadOnly);
+        QStringList p;
+        const QList<pluginindex::Entry> listed = pluginindex::parse(official.readAll(), "official", &p);
+        check(p.isEmpty() && listed.size() == 1 && listed.first().id == "gavcs.reverse-engineering" &&
+                  listed.first().best() && listed.first().best()->api == "0.2" &&
+                  pluginindex::indexes() == QStringList{pluginindex::officialIndex()},
+              "QwO's own index (index/plugins.json) lists the Reverse engineering plugin, and is the default");
+    }
+    check(pluginindex::setIndexes({QUrl::fromLocalFile(indexFile).toString()}, &why) &&
+              !pluginindex::setIndexes({"http://example.com/i.json"}, &why),
+          "the indexes can be changed (https, or a file here: nothing else)");
+
+    PluginsPanel panel;
+    {
+        PluginBrowser browser(&panel);
+        check(waitFor([&] { return browser.entries().size() == 1; }, 10000) &&
+                  browser.findChild<QListWidget *>("browserList")->item(0)->text() == "Indexed — by tester · not installed",
+              "Browse plugins lists what the index has, and that it isn't installed");
+        QTimer::singleShot(300, [] {
+            if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget()))
+                for (QAbstractButton *b : box->buttons())
+                    if (b->text() == "Install")
+                        b->click();
+        });
+        browser.install(browser.entries().first());
+        plugins::Plugin p;
+        check(waitFor([&] { return plugins::find("tester.indexed", &p); }, 10000) && p.m.version == "0.1.0" &&
+                  plugins::readRecord()["plugins"].toObject()["tester.indexed"].toObject()["index"] ==
+                      QUrl::fromLocalFile(indexFile).toString() &&
+                  waitFor([&] { return browser.findChild<QListWidget *>("browserList")->item(0)->text().endsWith("installed 0.1.0"); }, 5000),
+              "Install downloads it, checks its SHA-256, shows its install page and installs it, remembering the index");
+    }
+    // A newer version in the index: it is offered as an update, and said in the Plugins tab.
+    write(indexFile, entry(QJsonArray{version("0.2.0", zip2, plugins::sha256Of(zip2)), version("0.1.0", zip1, plugins::sha256Of(zip1))}));
+    {
+        PluginBrowser browser(&panel);
+        waitFor([&] { return browser.entries().size() == 1; }, 10000);
+        auto *install = browser.findChild<QPushButton *>("browserInstall");
+        check(browser.findChild<QListWidget *>("browserList")->item(0)->text().endsWith("installed 0.1.0 · 0.2.0 is out") &&
+                  install->text() == "Update to 0.2.0" && pluginindex::updates(browser.entries()).size() == 1 &&
+                  pluginindex::knownUpdates().contains("tester.indexed"),
+              "a newer version in the index: Update is offered, and remembered as known");
+        panel.refresh();
+        auto *list = panel.findChild<QListWidget *>("pluginList");
+        bool said = false;
+        for (int i = 0; list && i < list->count(); ++i)
+            said = said || list->item(i)->text().contains("⬆ 0.2.0 is out");
+        check(said, "...and the Plugins tab says it is out");
+    }
+    // A download whose SHA-256 isn't the index's is refused.
+    write(indexFile, entry(QJsonArray{version("0.3.0", zip2, QString(64, 'a'))}));
+    {
+        PluginBrowser browser(&panel);
+        waitFor([&] { return browser.entries().size() == 1; }, 10000);
+        browser.install(browser.entries().first());
+        auto *state = browser.findChild<QLabel *>("browserState");
+        plugins::Plugin p;
+        plugins::find("tester.indexed", &p);
+        check(waitFor([&] { return state->text().contains("SHA-256 isn't the one the index lists"); }, 10000) &&
+                  p.m.version == "0.1.0",
+              "a download whose SHA-256 isn't the index's is refused, and nothing is installed");
+    }
+    plugins::remove("tester.indexed", false, &why);
+
+    if (qEnvironmentVariableIsSet("QWO_NETWORK_TESTS")) {
+        // The real thing: QwO's index entry for the Reverse engineering plugin, downloaded from GitHub.
+        pluginindex::setIndexes({QUrl::fromLocalFile(QString::fromLocal8Bit(qgetenv("AI_CONSOLE_PYTHON_DIR")) +
+                                                     "/../index/plugins.json").toString()}, &why);
+        PluginBrowser browser(&panel);
+        waitFor([&] { return browser.entries().size() == 1; }, 10000);
+        QTimer::singleShot(3000, [] {
+            if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget()))
+                for (QAbstractButton *b : box->buttons())
+                    if (b->text() == "Install")
+                        b->click();
+        });
+        if (!browser.entries().isEmpty())
+            browser.install(browser.entries().first());
+        plugins::Plugin re;
+        check(waitFor([&] { return plugins::find("gavcs.reverse-engineering", &re); }, 60000) && re.origin == "installed" &&
+                  re.m.version == "0.2.0" && re.problem.isEmpty() && re.m.contributions.size() == 14,
+              "network: the Reverse engineering plugin installs from QwO's index, downloaded from GitHub, pinned");
+        if (QFile marker(shots + "/network-install.txt"); !shots.isEmpty() && marker.open(QIODevice::WriteOnly))
+            marker.write(QStringLiteral("%1 %2 %3 %4\n").arg(re.m.id, re.m.version, re.origin, re.sha256).toUtf8());
+        plugins::remove("gavcs.reverse-engineering", false, &why);
+    }
+    QFile::remove(plugins::recordPath());
+    QDir(root).removeRecursively();
 }
 
 static void checkCodeRunner() {
@@ -2118,6 +2265,7 @@ int main(int argc, char **argv) {
     checkCodeRunner();
     checkPluginHost();
     checkPluginSandbox();
+    checkPluginIndex();
     checkShutdown();
 
     QString chatId;

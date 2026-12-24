@@ -1,4 +1,6 @@
-# AI Console
+# QwO
+
+Q(c)onsole, with the :3 of OwO: QwO.
 
 ## Prelude
 
@@ -61,8 +63,8 @@ Code), tick the MCP servers it may use, then chat or run a Python script.
 
 ## Install
 
-Download `AI-Console-<version>-universal.dmg` from the releases, open it and
-drag **AI Console** into Applications. It runs on macOS 12 Monterey or later,
+Download `QwO-<version>-universal.dmg` from the releases, open it and
+drag **QwO** into Applications. It runs on macOS 12 Monterey or later,
 on Apple Silicon and Intel Macs.
 
 The download holds only the app. The first time it starts, a setup window asks
@@ -906,8 +908,8 @@ folder the first time the app starts (nothing already there is overwritten).
 ## Building a release
 
 ```zsh
-make dmg        # dist/AI-Console-<version>-universal.dmg  +  dist/python-runtime-<python>-universal.tar.xz
-make app        # just dist/AI Console.app
+make dmg        # dist/QwO-<version>-universal.dmg  +  dist/python-runtime-<python>-universal.tar.xz
+make app        # just dist/QwO.app
 ```
 
 [packaging/make_app.sh](packaging/make_app.sh) builds the app against the
@@ -943,7 +945,7 @@ instead (645 MB, of which only the kernel is kept).
 
 **Publishing:** upload both files to the GitHub release `v<version>` (the
 version in `include/Settings.h`); the app fetches the Python from
-`https://github.com/gavcs/AI-Console/releases/download/v<version>/`. Upload
+`https://github.com/gavcs/QwO/releases/download/v<version>/`. Upload
 the archive from the same build as the DMG: the checksum compiled into the app
 is that archive's.
 
@@ -992,6 +994,12 @@ those you are developing (none comes with the app). Each can be
 turned on and off; the list says what each adds, what it asks for and where
 its code is.
 
+- **Browse plugins…** lists what QwO's plugin index (and any others you add
+  with **Indexes…**) has, with Install and Update: the download's SHA-256 is
+  checked against the index before its install page. Once a day it can check
+  for newer versions of the plugins you installed (a box to untick); a newer
+  one is said in the list (⬆) and in the status bar. Nothing installs by
+  itself. To list a plugin, see [index/README.md](index/README.md).
 - **Install from archive…** takes a plugin's release archive (`.zip`,
   `.tar.gz` or `.tar.xz`). Before anything is installed, its page shows what it
   adds, what it asks for, its warnings, whether it has a program of its own,
@@ -1057,6 +1065,7 @@ probes.
 | `presets/*.json` | Ready-made server entries offered in the Add dialog. |
 | `include/Settings.h` | The settings and the provider presets. |
 | `include/Plugins.h`, `src/PluginsPanel.cpp` | Plugins: reading manifests, installing, pinning, updating and removing them, and Settings → Plugins. |
+| `include/PluginIndex.h`, `src/PluginIndex.cpp`, `src/PluginBrowser.cpp`, `index/plugins.json` | Plugin indexes: reading them, downloading with the SHA-256 checked, Browse plugins…, the daily check for updates; QwO's own index. |
 | `include/PluginHost.h`, `src/PluginHost.cpp` | Plugins' programs: starting and stopping them, the protocol (docs/plugin-protocol.md), and checking every request against what the plugin was allowed. |
 | `src/ChatPagePlugins.cpp`, `src/PanelView.cpp` | What plugins add to a chat: the Plugins tab and its panels, commands, file actions, cards, events. |
 | `sdk/python/` | `aiconsole_plugin`, the library plugins' Python programs import, with a harness and `python3 -m aiconsole_plugin check`; `sdk/examples/` has a small plugin and a reference sandbox. |

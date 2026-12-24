@@ -4,7 +4,7 @@
   "name": "Everything (for tests)",
   "version": "0.1.0",
   "description": "Uses every part of the Python library, for tests/sdk_checks.py.",
-  "author": "AI Console tests",
+  "author": "QwO tests",
   "license": "MIT",
   "source": "https://example.com/aiconsole-plugins/everything",
   "api": "0.2",

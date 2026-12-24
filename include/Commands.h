@@ -129,7 +129,7 @@ inline bool isLocal(const ProviderConfig &p) {
 
 // ---- paths ----------------------------------------------------------------
 // The project's python/ directory (agent.py, gen_script.py). In the packaged
-// app it is AI Console.app/Contents/Resources/python (see packaging/); a
+// app it is QwO.app/Contents/Resources/python (see packaging/); a
 // development build lives in <project>/bin (make) or <project>/build (cmake),
 // so look upward from there.
 inline QString pythonDir() {

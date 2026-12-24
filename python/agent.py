@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AI Console agent runtime: the model <-> MCP tool loop.
+"""QwO agent runtime: the model <-> MCP tool loop.
 
 vllm-mlx only *emits* tool calls; this module executes them. It is used three ways:
 

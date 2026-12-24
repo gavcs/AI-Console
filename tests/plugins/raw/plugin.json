@@ -4,7 +4,7 @@
   "name": "Raw (for tests)",
   "version": "0.1.0",
   "description": "A program that speaks the protocol by hand (no library), badly when asked, for tests/sdk_checks.py.",
-  "author": "AI Console tests",
+  "author": "QwO tests",
   "license": "MIT",
   "source": "https://example.com/aiconsole-plugins/raw",
   "api": "0.2",

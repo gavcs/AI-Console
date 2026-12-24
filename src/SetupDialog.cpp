@@ -112,7 +112,7 @@ QWidget *SetupDialog::providerRow(Choice &c, const QString &title, const QString
 
 SetupDialog::SetupDialog(const AppSettings &current, QWidget *parent)
     : QDialog(parent), m_result(current), m_net(new QNetworkAccessManager(this)) {
-    setWindowTitle("Set up AI Console");
+    setWindowTitle("Set up QwO");
     resize(660, 600);
 
     // ---- 0: welcome ---------------------------------------------------------------
@@ -120,7 +120,7 @@ SetupDialog::SetupDialog(const AppSettings &current, QWidget *parent)
     auto *hv = new QHBoxLayout(hello);
     hv->setContentsMargins(0, 0, 0, 0);
     hv->addWidget(new style::LogoLabel(64), 0, Qt::AlignTop);
-    hv->addWidget(text("AI Console runs a model of your choice with the MCP tools you give it: Claude through "
+    hv->addWidget(text("QwO runs a model of your choice with the MCP tools you give it: Claude through "
                        "Claude Code, a cloud API such as OpenAI, or a model running on this Mac. It can also let "
                        "one model hand tasks to others.<br><br>"
                        "This takes a minute: pick who should answer, and the app fetches what it needs. "
@@ -308,7 +308,7 @@ void SetupDialog::go(int index) {
     m_pages->setCurrentIndex(index);
     m_back->setVisible(index > 0);
     m_skip->setVisible(index < m_pages->count() - 1);
-    m_next->setText(index == m_pages->count() - 1 ? "Start using AI Console" : "Next");
+    m_next->setText(index == m_pages->count() - 1 ? "Start using QwO" : "Next");
     m_step->setText(QStringLiteral("Step %1 of %2").arg(index + 1).arg(m_pages->count()));
     if (index == 3) {
         QStringList lines;
@@ -450,7 +450,7 @@ void SetupDialog::next() {
         if (chosen.isEmpty())
             problems << QStringLiteral("Tick at least one provider (or Skip setup to do it later in Settings).");
         if (!problems.isEmpty()) {
-            QMessageBox::warning(this, "Set up AI Console", problems.join('\n'));
+            QMessageBox::warning(this, "Set up QwO", problems.join('\n'));
             return;
         }
         // Providers the setup does not cover (set up in Settings) stay as they are.

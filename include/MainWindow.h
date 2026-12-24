@@ -54,6 +54,7 @@ protected:
 
 private:
     class PluginChats *m_pluginChats = nullptr;   // the chats, as plugins' programs see them (PluginHost.h)
+    void checkPluginUpdates();                     // once a day: newer versions of installed plugins
     void buildMenus();
     void setSidebarHidden(bool hidden);   // the session list, or a narrow rail in its place (kept in QSettings)
     void refreshRail();                   // the rail's buttons for recent chats (Settings > Appearance)

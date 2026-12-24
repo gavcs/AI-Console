@@ -20,6 +20,8 @@
 
 #include "Contributions.h"
 #include "PanelView.h"
+#include "PluginBrowser.h"
+#include "PluginIndex.h"
 #include "PluginHost.h"
 
 namespace {
@@ -56,7 +58,7 @@ QString about(const plugins::Manifest &m) {
         needs << QStringLiteral("downloads %1 (about %2 MB)").arg(d["what"].toString(), d["size_mb"].toVariant().toString());
     html += QStringLiteral("<p><b>Adds</b>%1").arg(list(gives));
     if (!m.skipped.isEmpty())
-        html += QStringLiteral("<b>Not used by this version of AI Console</b>%1").arg(list(m.skipped));
+        html += QStringLiteral("<b>Not used by this version of QwO</b>%1").arg(list(m.skipped));
     html += QStringLiteral("<b>Asks for</b>%1").arg(asks.isEmpty() ? QStringLiteral("<br>nothing<br>") : list(asks));
     if (!needs.isEmpty())
         html += QStringLiteral("<b>Needs</b>%1").arg(list(needs));
@@ -72,8 +74,11 @@ QString about(const plugins::Manifest &m) {
 }
 } // namespace
 
-QString PluginsPanel::installPage(const plugins::Candidate &c, const plugins::Plugin *installed, const QString &clash) {
+QString PluginsPanel::installPage(const plugins::Candidate &c, const plugins::Plugin *installed, const QString &clash,
+                                  const QString &from) {
     QString html;
+    if (!from.isEmpty() && c.error.isEmpty())
+        html += QStringLiteral("<p>%1</p>").arg(esc(from));
     if (!c.error.isEmpty())
         return QStringLiteral("<b>This can't be installed:</b> %1").arg(esc(c.error));
     if (installed) {
@@ -121,6 +126,14 @@ PluginsPanel::PluginsPanel(QWidget *parent) : QWidget(parent) {
     m_details->setTextInteractionFlags(Qt::TextBrowserInteraction);
     m_details->setAlignment(Qt::AlignTop | Qt::AlignLeft);
 
+    auto *browse = new QPushButton("Browse plugins…");
+    browse->setObjectName("browsePlugins");
+    browse->setToolTip("The plugins QwO's plugin index (and any others you add) lists, to install or update");
+    connect(browse, &QPushButton::clicked, this, [this] {
+        PluginBrowser browser(this, this);
+        browser.exec();
+        refresh();
+    });
     auto *fromArchive = new QPushButton("Install from archive…");
     fromArchive->setObjectName("installArchive");
     fromArchive->setToolTip("A plugin's release archive (.zip, .tar.gz or .tar.xz), for example from its GitHub "
@@ -205,6 +218,7 @@ PluginsPanel::PluginsPanel(QWidget *parent) : QWidget(parent) {
     });
 
     auto *buttons = new QHBoxLayout;
+    buttons->addWidget(browse);
     buttons->addWidget(fromArchive);
     buttons->addWidget(fromFolder);
     buttons->addStretch(1);
@@ -236,6 +250,9 @@ void PluginsPanel::refresh() {
                                                         originText(p.origin));
         if (!p.problem.isEmpty())
             text += QStringLiteral("\n⚠ ") + p.problem;
+        if (const QJsonObject up = pluginindex::knownUpdates().value(p.m.id).toObject();
+            !up.isEmpty() && plugins::compareVersions(up["version"].toString(), p.m.version) > 0)
+            text += QStringLiteral("\n⬆ %1 is out: Browse plugins… updates it").arg(up["version"].toString());
         auto *item = new QListWidgetItem(text, m_list);
         item->setData(Qt::UserRole, p.m.id);
         item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
@@ -359,14 +376,14 @@ void PluginsPanel::showSettings(const plugins::Plugin &p) {
     m_settings->layout()->addWidget(box);
 }
 
-bool PluginsPanel::offer(const plugins::Candidate &c) {
+bool PluginsPanel::offer(const plugins::Candidate &c, const QString &from) {
     plugins::Plugin installed;
     const bool update = c.error.isEmpty() && plugins::find(c.m.id, &installed);
     QString clash = c.error.isEmpty() ? contrib::clash(c.m) : QString();
     if (update && installed.origin == QLatin1String("app"))
         clash = QStringLiteral("a plugin with this id comes with the app");
     QMessageBox page(QMessageBox::NoIcon, update ? "Update plugin" : "Install plugin",
-                     installPage(c, update ? &installed : nullptr, clash), QMessageBox::NoButton, this);
+                     installPage(c, update ? &installed : nullptr, clash, from), QMessageBox::NoButton, this);
     page.setObjectName("pluginInstallPage");
     page.setTextFormat(Qt::RichText);
     QPushButton *yes = nullptr;

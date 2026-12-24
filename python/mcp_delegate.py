@@ -588,7 +588,7 @@ class Pool:
             # server that was not started. Say so in words the model can pass on.
             job.state, job.error = "failed", _short(scrub(
                 f"nothing answers at {job.worker.base_url} ({e or 'connection refused'}); the worker's model "
-                "server is probably not running. The user can start it in AI Console: Start server, next to the "
+                "server is probably not running. The user can start it in QwO: Start server, next to the "
                 "worker on the start page"))
         except Exception as e:  # noqa: BLE001 - reported through job_result
             job.state, job.error = "failed", _short(scrub(f"{type(e).__name__}: {e}"))

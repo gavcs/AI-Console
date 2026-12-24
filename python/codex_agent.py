@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AI Console chat backend that uses OpenAI's Codex CLI (your ChatGPT login).
+"""QwO chat backend that uses OpenAI's Codex CLI (your ChatGPT login).
 
     python3 codex_agent.py chat --config session.json [--codex /path/to/codex] [--model gpt-6-luna]
 
@@ -67,7 +67,7 @@ MAX_TOOL_RESULT_CHARS = 30000
 DISABLED_FEATURES = ("shell_tool", "apps", "browser_use", "computer_use", "in_app_browser")
 
 SYSTEM_NOTE = (
-    "You are being used through AI Console, a desktop chat window, not a terminal or an IDE. "
+    "You are being used through QwO, a desktop chat window, not a terminal or an IDE. "
     "The only tools you have in this session are the MCP tools listed to you; you cannot run "
     "shell commands, edit files or browse the web here. Files the user attaches arrive inline in "
     "their message; a binary file is given as a path that a tool may be able to open."

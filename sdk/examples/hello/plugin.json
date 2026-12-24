@@ -4,7 +4,7 @@
   "name": "Hello",
   "version": "0.1.0",
   "description": "An example plugin: two commands, a panel with a list, a button and a form, settings, and an event.",
-  "author": "AI Console examples",
+  "author": "QwO examples",
   "license": "MIT",
   "source": "https://example.com/aiconsole-plugins/hello",
   "api": "0.2",

@@ -28,7 +28,7 @@ GOT="$(shasum -a 256 "$OUT" | cut -d' ' -f1)"
 [ "$GOT" = "$SHA" ] || { echo "error: $FILE has sha256 $GOT, not the $SHA in vm_kernel.json" >&2; exit 1; }
 
 cat > "$OUT.SOURCE.txt" <<EOF
-$FILE: the Linux kernel that AI Console's Apple containers boot.
+$FILE: the Linux kernel that QwO's Apple containers boot.
 
 It is Kata Containers' kernel, unchanged, taken out of
   $(field kata_url)

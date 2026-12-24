@@ -44,7 +44,7 @@ static void quitOnSignals(QApplication &) {}
 int main(int argc, char *argv[]) {
     QApplication app(argc, argv);
     paths::setIdentity();                     // where QSettings and the data folder are (Paths.h)
-    QGuiApplication::setApplicationDisplayName("AI Console");
+    QGuiApplication::setApplicationDisplayName("QwO");
     QCoreApplication::setApplicationVersion(AI_CONSOLE_VERSION);
     paths::migrateOldData();                  // before anything reads the settings
 

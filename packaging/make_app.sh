@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# make_app.sh — build "AI Console.app", the DMG, and the Python runtime it downloads.
+# make_app.sh — build "QwO.app", the DMG, and the Python runtime it downloads.
 #
-#   make app     # dist/AI Console.app and dist/python-runtime-<python>-<flavor>.tar.xz
-#   make dmg     # the same, plus dist/AI-Console-<version>-universal.dmg
+#   make app     # dist/QwO.app and dist/python-runtime-<python>-<flavor>.tar.xz
+#   make dmg     # the same, plus dist/QwO-<version>-universal.dmg
 #
-# The app carries, in AI Console.app/Contents/:
+# The app carries, in QwO.app/Contents/:
 #   MacOS/ai_console            the program
 #   Frameworks/, PlugIns/       Qt (macdeployqt)
 #   Resources/python/           python/*.py, the agent and the MCP helpers
@@ -49,14 +49,14 @@
 #   PY_VERSION         Python to carry, default 3.12
 #   BUNDLE_PYTHON      1: put the runtime inside the app (nothing to download)
 #   RUNTIME_BASE_URL   where the runtime archive will be downloaded from, default
-#                      https://github.com/gavcs/AI-Console/releases/download/v<version>
+#                      https://github.com/gavcs/QwO/releases/download/v<version>
 set -euo pipefail
 
 WHAT="${1:-dmg}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DIST="$ROOT/dist"
 BUILD="$DIST/build"
-APP="$DIST/AI Console.app"
+APP="$DIST/QwO.app"
 C="$APP/Contents"
 VERSION="$(sed -n 's/^#define AI_CONSOLE_VERSION "\(.*\)"/\1/p' "$ROOT/include/Settings.h")"
 PY_VERSION="${PY_VERSION:-3.12}"
@@ -67,7 +67,7 @@ BUNDLE_ID="${BUNDLE_ID:-$(sed -n 's/^#define AI_CONSOLE_BUNDLE_ID "\(.*\)"/\1/p'
 QT_VER=6.8.3
 QT_PREFIX="${QT_PREFIX:-$HOME/Qt/$QT_VER/macos}"
 BUNDLE_PYTHON="${BUNDLE_PYTHON:-0}"
-RUNTIME_BASE_URL="${RUNTIME_BASE_URL:-https://github.com/gavcs/AI-Console/releases/download/v$VERSION}"
+RUNTIME_BASE_URL="${RUNTIME_BASE_URL:-https://github.com/gavcs/QwO/releases/download/v$VERSION}"
 RUNTIME_BASE_URL="${RUNTIME_BASE_URL%/}"
 
 step() { printf '\n==> %s\n' "$*"; }
@@ -396,14 +396,14 @@ summary() {
 if [ "$WHAT" = app ]; then summary; exit 0; fi
 
 # ---- the disk image ------------------------------------------------------------
-DMG="$DIST/AI-Console-$VERSION-$FLAVOR.dmg"
+DMG="$DIST/QwO-$VERSION-$FLAVOR.dmg"
 step "disk image"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
-ditto "$APP" "$STAGE/AI Console.app"
+ditto "$APP" "$STAGE/QwO.app"
 ln -s /Applications "$STAGE/Applications"
 rm -f "$DMG"
-hdiutil create -quiet -volname "AI Console" -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov "$DMG"
+hdiutil create -quiet -volname "QwO" -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov "$DMG"
 if [ "$IDENTITY" != - ]; then
     codesign --force --sign "$IDENTITY" --timestamp "$DMG"
 fi

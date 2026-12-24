@@ -1,6 +1,6 @@
 # Plugins: the foundations
 
-**Status: phases 0 to 3 built** (section 14): manifests, installing,
+**Status: phases 0 to 4 built** (section 14), but for signing and API 1.0: manifests, installing,
 pinning, Settings → Plugins, plugins' programs and the protocol, every kind of
 contribution below but `provider`, and sandboxes from plugins with their
 probes. [plugin-protocol.md](plugin-protocol.md) is the exact contract (plugin
@@ -148,7 +148,7 @@ Text values may use `${PLUGIN_DIR}` (the plugin's folder), `${PLUGIN_DATA}`
   **ignored**, so a newer plugin still installs on an older app.
 - A contribution whose `kind` the app doesn't know, or whose `version` is
   newer than the app supports, is **skipped**, with a note on the install page
-  ("needs a newer AI Console: panel v2"). The rest of the plugin still works.
+  ("needs a newer QwO: panel v2"). The rest of the plugin still works.
 - A plugin can say a contribution is essential (`"required": true`): if that
   one is skipped, the plugin is refused instead.
 
@@ -330,10 +330,15 @@ write outside the workspace, limits ignored), and one that fails isn't offered.
 
 **From where:**
 
-- a release archive (`.zip`, `.tar.gz`, `.tar.xz`), such as one from a
-  plugin's GitHub releases page: the app shows its SHA-256 and installs it only
-  if you say yes. For now you download the archive yourself; the app
-  downloading it comes with the community index (phase 4);
+- a plugin index (**Browse plugins…**): QwO's own (`index/plugins.json` in
+  its repository) and any others you add. Each version it lists names its
+  archive and that archive's SHA-256; the app downloads it, refuses it if its
+  SHA-256 isn't the index's, and shows its install page, saying which index it
+  came from. Once a day (if you leave that on, and have plugins installed from
+  an archive) the app checks the indexes for newer versions and says so;
+  nothing is installed by itself;
+- a release archive (`.zip`, `.tar.gz`, `.tar.xz`) you downloaded: the app
+  shows its SHA-256 and installs it only if you say yes;
 - a folder on this Mac, for development: it stays where it is, isn't pinned,
   and is marked "development" everywhere it shows.
 
@@ -417,8 +422,7 @@ Still open:
 - More widgets for panels and cards (graphs, a disassembly view).
 - Running plugin programs under Seatbelt when they declare no network or
   files.
-- The community index, in-app download and update notices, and signed
-  releases (phase 4).
+- Signed releases, and the plugin API frozen at 1.0.
 - The Windows VM and macOS VM sandbox plugins.
 
 ## 14. Phases
@@ -429,4 +433,4 @@ Still open:
 | 1 | **Done.** Manifest, `plugins.json`, the loader (`include/Plugins.h`), Settings → Plugins (`PluginsPanel`), installing from an archive or a folder, pinning, updates and going back, clashes; the kinds that are nearly free (`tool-server`, `system`, `switch`), fed in through `include/Contributions.h` and, for the code runner, `--plugin`. Ghidra and HexStrike moved from the built-in presets into the first-party Reverse engineering plugin, which then moved out of the app into a repository of its own. Servers that need a plugin are marked on the start page. |
 | 2 | **Done.** The program and the protocol (`docs/plugin-protocol.md`; `include/PluginHost.h`: the handshake, timeouts, restarts, every request checked against its permissions), events, outside apps (`app/check`, `app/start`), and the kinds `command`, `file-action`, `chat-preset`, `panel` (drawn by `PanelView`), `card` and `settings`. The Reverse engineering workbench (its own repository) is built with them: a findings notebook kept across chats, Findings, Ghidra and Hex panels, `/finding`, `/report`. The Python library, `sdk/python` (`aiconsole_plugin`), with its harness and check CLI. |
 | 3 | **Done** but for the two VM plugins. `sandbox-backend`: a plugin's sandbox is offered in Settings → Sandbox once it passes the probes for its files as they are; the code runner drives its program (`PluginBackend` in `python/sandbox.py`, jobs through `python/plugin_job.py`). `sdk/examples/seatbelt-box` is the reference. The Windows VM and macOS VM plugins are left for later (their GitHub issues are drafted). |
-| 4 | The community index (a JSON list of plugins with their download addresses and SHA-256), Browse and Install from it in Settings → Plugins, notices of newer versions, signing, API 1.0. The Reverse engineering plugin is the first to be listed. |
+| 4 | **Done** but for signing and API 1.0. Plugin indexes (`include/PluginIndex.h`; QwO's own is `index/plugins.json`): Settings → Plugins → **Browse plugins…** (`PluginBrowser`) lists them, installs and updates with the SHA-256 checked against the index, and keeps which indexes to use; a daily check for newer versions of installed plugins. The Reverse engineering plugin is the first listed, from its own repository (`gavcs/QwO-Reverse-Engineering`). Still to come: signed releases, and freezing the plugin API at 1.0. |

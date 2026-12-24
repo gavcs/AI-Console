@@ -11,6 +11,7 @@
 #include <QListWidget>
 #include <QMenu>
 #include <QFrame>
+#include <QPointer>
 #include <QTimer>
 #include <QLocale>
 #include <QRegularExpression>
@@ -28,6 +29,7 @@
 
 #include "ChatPage.h"
 #include "PluginHost.h"
+#include "PluginIndex.h"
 #include "Commands.h"
 #include "LaunchPage.h"
 #include "McpServers.h"
@@ -72,7 +74,7 @@ private:
 } // namespace
 
 MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
-    setWindowTitle("AI Console");
+    setWindowTitle("QwO");
     resize(1240, 780);
     restoreGeometry(QSettings().value("window/geometry").toByteArray());   // where it was last time
 
@@ -84,6 +86,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     QTimer::singleShot(0, this, [this] {
         PluginHost::instance().sync();
         m_chat->refreshPlugins();
+        checkPluginUpdates();
     });
     m_scriptGen = new ProcessPage;
     m_scriptRun = new ProcessPage;
@@ -97,7 +100,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
         m_pages->addWidget(w);
 
     // ---- sidebar: saved sessions ------------------------------------------
-    auto *appTitle = new QLabel("AI Console");
+    auto *appTitle = new QLabel("QwO");
     appTitle->setObjectName("appTitle");
     auto *titleRow = new QHBoxLayout;
     titleRow->setContentsMargins(4, 2, 4, 8);
@@ -297,7 +300,7 @@ void MainWindow::buildMenus() {
     QAction *prefs = file->addAction("Settings…", this, &MainWindow::openSettings);
     prefs->setShortcut(QKeySequence::Preferences);
     prefs->setMenuRole(QAction::PreferencesRole);
-    QAction *about = file->addAction("About AI Console", this, &MainWindow::showAbout);
+    QAction *about = file->addAction("About QwO", this, &MainWindow::showAbout);
     about->setMenuRole(QAction::AboutRole);
 
     QMenu *view = menuBar()->addMenu("View");
@@ -387,6 +390,31 @@ void MainWindow::setSidebarHidden(bool hidden) {
     QSettings().setValue("window/sidebarHidden", hidden);
 }
 
+// Once a day, if you have plugins installed from an archive and the check is on (Settings →
+// Plugins → Browse plugins…): which have a newer version in an index. Said here and in Settings;
+// nothing is installed by itself. AI_CONSOLE_NO_UPDATE_CHECK turns it off (the tests).
+void MainWindow::checkPluginUpdates() {
+    if (!qEnvironmentVariableIsEmpty("AI_CONSOLE_NO_UPDATE_CHECK") || !pluginindex::dueForCheck())
+        return;
+    const QList<plugins::Plugin> all = plugins::all();
+    if (std::none_of(all.cbegin(), all.cend(), [](const plugins::Plugin &p) { return p.origin == QLatin1String("installed"); }))
+        return;                                    // nothing that could be updated: no request at all
+    QPointer<MainWindow> self(this);
+    pluginindex::fetch(pluginindex::indexes(), [self](const QList<pluginindex::Entry> &entries, const QStringList &) {
+        QJsonObject found;
+        QStringList said;
+        for (const pluginindex::Update &u : pluginindex::updates(entries)) {
+            found[u.plugin.m.id] = QJsonObject{{"version", u.version.version}, {"index", u.entry.index}};
+            said << QStringLiteral("%1 %2").arg(u.plugin.m.name, u.version.version);
+        }
+        QString why;
+        pluginindex::markChecked(found, &why);
+        if (self && !said.isEmpty())
+            self->statusBar()->showMessage(QStringLiteral("Newer plugin versions: %1 (Settings → Plugins → Browse "
+                                                          "plugins…)").arg(said.join(", ")), 20000);
+    });
+}
+
 void MainWindow::openSettings() {
     SettingsDialog dialog(settings::current(), this);
     const int answer = dialog.exec();
@@ -423,8 +451,8 @@ void MainWindow::runSetup() {
 }
 
 void MainWindow::showAbout() {
-    QMessageBox::about(this, "About AI Console",
-                       QStringLiteral("<h3>AI Console %1</h3>"
+    QMessageBox::about(this, "About QwO",
+                       QStringLiteral("<h3>QwO %1</h3>"
                                       "<p>A desktop console for running a model with MCP tools: a local model through "
                                       "any OpenAI-compatible server, or Claude Code. Chats and script runs are saved "
                                       "and can be continued with another model or other tools.</p>"

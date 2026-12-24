@@ -119,7 +119,7 @@ def check(raw: bytes | str | dict, *, folder: Path | None = None, app_version: s
         report.errors.append(f"it is written for plugin API {api or '(none)'}; the app has {', '.join(spec.APIS)}")
     needs = _text(o, "app")
     if needs.startswith(">=") and app_version and compare_versions(app_version, needs[2:].strip()) < 0:
-        report.errors.append(f"it needs AI Console {needs[2:].strip()} or later; this is {app_version}")
+        report.errors.append(f"it needs QwO {needs[2:].strip()} or later; this is {app_version}")
     for key, limit in (("name", 60), ("description", 300), ("author", 60)):
         _long(report, f"its {key}", o.get(key), limit)
 
@@ -221,7 +221,7 @@ def _check_permissions(report: Report, permissions: Any) -> None:
 def _contribution_problem(c: dict, kind: str, version: int, api: str, has_program: bool, report: Report) -> str:
     """Why the app can't take a contribution ("" if it can). Warnings go in `report`."""
     if kind not in spec.KINDS:
-        return f"{kind} isn't supported by this version of AI Console" if kind in spec.LATER_KINDS \
+        return f"{kind} isn't supported by this version of QwO" if kind in spec.LATER_KINDS \
             else f"this app doesn't know the kind {kind}"
     if kind in spec.KINDS_0_2 and api == "0.1":
         return f'{kind} needs plugin API 0.2 ("api": "0.2")'

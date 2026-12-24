@@ -2,7 +2,7 @@
 # service_watch.sh — make sure a service is listening on 127.0.0.1:$PORT on the
 # machine this runs on, then stay in the foreground and report on it.
 #
-# The AI Console runs this for a tool's "Start" button, either directly (local
+# QwO runs this for a tool's "Start" button, either directly (local
 # service) or through ssh on the remote host (remote service; the same ssh
 # connection carries the port forward). Its output is what the app's log shows.
 #

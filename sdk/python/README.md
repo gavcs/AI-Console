@@ -1,6 +1,6 @@
-# aiconsole_plugin: AI Console plugins in Python
+# aiconsole_plugin: QwO plugins in Python
 
-A plugin's program talks to AI Console over JSON-RPC on its stdin and stdout
+A plugin's program talks to QwO over JSON-RPC on its stdin and stdout
 ([the protocol](../../docs/plugin-protocol.md)). This library does that part for you:
 the handshake, the framing, the errors and the threads. You write handlers.
 

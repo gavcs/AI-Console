@@ -3,9 +3,9 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>AI Console</string>
+    <string>QwO</string>
     <key>CFBundleDisplayName</key>
-    <string>AI Console</string>
+    <string>QwO</string>
     <key>CFBundleIdentifier</key>
     <string>@BUNDLE_ID@</string>
     <key>CFBundleExecutable</key>

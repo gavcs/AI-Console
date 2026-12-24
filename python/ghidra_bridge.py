@@ -31,10 +31,10 @@ def find() -> tuple[str, str]:
     except (OSError, ValueError, AttributeError):
         record = None
     if not isinstance(record, dict):
-        return "", ("the Reverse engineering plugin is not installed: install it in AI Console's Settings → "
+        return "", ("the Reverse engineering plugin is not installed: install it in QwO's Settings → "
                     "Plugins (github.com/gavcs/aiconsole-reverse-engineering)")
     if not record.get("on"):
-        return "", "the Reverse engineering plugin is off: turn it on in AI Console's Settings → Plugins"
+        return "", "the Reverse engineering plugin is off: turn it on in QwO's Settings → Plugins"
     if record.get("origin") == "development":
         return str(record.get("path", "")), ""
     folder = os.path.join(data, "plugins", PLUGIN)
@@ -46,7 +46,7 @@ def find() -> tuple[str, str]:
             ok = False
         if not ok:
             return "", (f"the Reverse engineering plugin's {rel} changed since it was installed: install it "
-                        "again in AI Console's Settings → Plugins")
+                        "again in QwO's Settings → Plugins")
     return folder, ""
 
 

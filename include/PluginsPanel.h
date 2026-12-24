@@ -15,10 +15,12 @@ public:
     explicit PluginsPanel(QWidget *parent = nullptr);
 
     // The install page: everything about a plugin you are about to install or update, in words.
-    static QString installPage(const plugins::Candidate &c, const plugins::Plugin *installed, const QString &clash);
+    static QString installPage(const plugins::Candidate &c, const plugins::Plugin *installed, const QString &clash,
+                               const QString &from = QString());
 
     // Show a candidate's install page and, if you say yes, install it. True if it was installed.
-    bool offer(const plugins::Candidate &c);
+    // `from`: where it came from, said on the page (an index).
+    bool offer(const plugins::Candidate &c, const QString &from = QString());
 
     void refresh();
 

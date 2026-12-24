@@ -336,5 +336,5 @@ QWidget *PanelView::build(const QJsonObject &w, int depth) {
         f->setObjectName("panelSeparator");
         return f;
     }
-    return line(QStringLiteral("(a part of this panel this version of AI Console can't show: %1)").arg(type), "subtle");
+    return line(QStringLiteral("(a part of this panel this version of QwO can't show: %1)").arg(type), "subtle");
 }

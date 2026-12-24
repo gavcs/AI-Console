@@ -123,12 +123,12 @@ def _probe(folder: Path, backend: str, out: _Out) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python3 -m aiconsole_plugin",
-                                     description="Tools for AI Console plugins.")
+                                     description="Tools for QwO plugins.")
     commands = parser.add_subparsers(dest="command", required=True)
     c = commands.add_parser("check", help="check a plugin as the app would")
     c.add_argument("folder", help="the plugin's folder (with plugin.json)")
     c.add_argument("--probes", action="store_true", help="also run the sandbox backend probes")
-    c.add_argument("--app-version", help="check the plugin's `app` against this AI Console version")
+    c.add_argument("--app-version", help="check the plugin's `app` against this QwO version")
     args = parser.parse_args(argv)
     if args.command == "check":
         return check(args.folder, probes=args.probes, app_version=args.app_version)

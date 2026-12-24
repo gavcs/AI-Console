@@ -4,7 +4,7 @@
   "name": "Seatbelt box",
   "version": "0.1.0",
   "description": "The reference sandbox backend: runs code on this Mac under macOS's sandbox-exec, denied everything it doesn't need.",
-  "author": "AI Console examples",
+  "author": "QwO examples",
   "license": "MIT",
   "source": "https://example.com/aiconsole-plugins/seatbelt-box",
   "api": "0.2",

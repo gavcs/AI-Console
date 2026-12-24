@@ -1,0 +1,26 @@
+{
+  "index": 1,
+  "name": "QwO plugins",
+  "about": "QwO's plugin index: the plugins listed here, at the versions listed, were reviewed before they were added. Each version names where to download it and its SHA-256, which the app checks before anything is installed. To list a plugin, open a pull request that adds it here (docs/plugins.md, section 10).",
+  "plugins": [
+    {
+      "id": "gavcs.reverse-engineering",
+      "name": "Reverse engineering",
+      "description": "A reverse-engineering workbench: Ghidra and HexStrike servers, a findings notebook kept across chats, Findings, Ghidra and Hex panels, /triage, /finding and /report, and a chat preset for analysing a binary.",
+      "author": "gavcs",
+      "license": "MIT",
+      "source": "https://github.com/gavcs/QwO-Reverse-Engineering",
+      "reviewed": "2026-12-23",
+      "versions": [
+        {
+          "version": "0.2.0",
+          "api": "0.2",
+          "app": ">=0.1.0",
+          "url": "https://github.com/gavcs/QwO-Reverse-Engineering/archive/refs/tags/v0.2.0.tar.gz",
+          "sha256": "3f1129dd745a2e5b8f3cced80eac8f5c2747a54d8b5c1bbcd54672b6374504bd",
+          "size": 17203
+        }
+      ]
+    }
+  ]
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AI Console chat backend that uses Claude Code instead of a local model.
+"""QwO chat backend that uses Claude Code instead of a local model.
 
     python3 claude_agent.py chat --config session.json [--claude /path/to/claude] [--model opus]
 
@@ -74,7 +74,7 @@ MAX_TOOL_RESULT_CHARS = 30000  # cap on a tool result passed on to the chat page
 EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")   # what `claude --effort` takes
 
 SYSTEM_NOTE = (
-    "You are being used through AI Console, a desktop chat window, not a terminal or an IDE. "
+    "You are being used through QwO, a desktop chat window, not a terminal or an IDE. "
     "The only tools you have in this session are the MCP tools listed to you; you cannot run "
     "commands, edit files or browse the web here. Files the user attaches arrive inline in their "
     "message; a binary file is given as a path that a tool may be able to open."

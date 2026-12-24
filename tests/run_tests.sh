@@ -293,7 +293,7 @@ text = history.transcript(again.messages)
 assert "User: hi" in text and "called the tool t" in text and "Tool result:" in text, text
 noted = history.user_message("hello", None, ["the box was reset"])
 said = noted["content"] if isinstance(noted["content"], str) else " ".join(p.get("text", "") for p in noted["content"])
-assert noted["_text"] == "hello" and "hello" in said and "[A note from AI Console, not written by the user: " \
+assert noted["_text"] == "hello" and "hello" in said and "[A note from QwO, not written by the user: " \
     "the box was reset]" in said and noted["_notes"] == ["the box was reset"], noted
 assert "_notes" not in history.user_message("hi", None)
 print("UNIT_OK")
@@ -326,7 +326,7 @@ else
         AI_CONSOLE_CLAUDE="$TESTS/fake_claude.py" FAKE_CLAUDE_CAPTURE="$TMP/claude_cap.json" \
         AI_CONSOLE_DOCKER="$TESTS/fake_docker.py" FAKE_DOCKER_DOWN=1 FAKE_DOCKER_DIR="$TMP/fake_docker" \
         AI_CONSOLE_VM_HELPER="$TESTS/fake_vm.py" AI_CONSOLE_VM_DIR="$TMP/vm" FAKE_VM_DIR="$TMP/fake_vm" \
-        "$SESSION_DRIVER" --script "$TMP/hello.py" --shots "${SHOTS:-$TMP/shots}" 2>"$TMP/session_driver.log")"
+        AI_CONSOLE_NO_UPDATE_CHECK=1 "$SESSION_DRIVER" --script "$TMP/hello.py" --shots "${SHOTS:-$TMP/shots}" 2>"$TMP/session_driver.log")"
     DRIVER_RC=$?
     { kill "$SRV" && wait "$SRV"; } 2>/dev/null; SRV=""
     if [ "$DRIVER_RC" -eq 0 ]; then ok "settings, closing stops what was started, start, leave, switch model and effort, continue, stop a reply, script run, restart, reopen"

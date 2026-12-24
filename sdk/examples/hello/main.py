@@ -1,4 +1,4 @@
-"""Hello: an example AI Console plugin.
+"""Hello: an example QwO plugin.
 
 - /hello <name>  a prompt command: the app sends the prompt, the program isn't asked.
 - /count         a run command: the program counts the chat's messages and shows the number.

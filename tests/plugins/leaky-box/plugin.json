@@ -4,7 +4,7 @@
   "name": "Leaky box (for tests)",
   "version": "0.1.0",
   "description": "A deliberately bad sandbox backend: it runs code directly on this Mac. The probes must fail it.",
-  "author": "AI Console tests",
+  "author": "QwO tests",
   "license": "MIT",
   "source": "https://example.com/aiconsole-plugins/leaky-box",
   "api": "0.2",

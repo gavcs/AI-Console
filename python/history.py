@@ -72,7 +72,7 @@ def openai_user_content(text: str, attachments: list[dict[str, Any]] | None) -> 
 def notes_text(notes: list[str] | None) -> str:
     """Notes from the app for the model (the user's box was reset, say), after the user's words:
     marked as the app's, so the model doesn't take them for the user's."""
-    return "".join(f"\n\n[A note from AI Console, not written by the user: {n}]" for n in notes or [] if n)
+    return "".join(f"\n\n[A note from QwO, not written by the user: {n}]" for n in notes or [] if n)
 
 
 def user_message(text: str, attachments: list[dict[str, Any]] | None, notes: list[str] | None = None) -> Message:

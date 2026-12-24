@@ -20,6 +20,15 @@ def main() -> int:
 
     params = job["params"]
     status: dict = {}
+    if job.get("digest"):
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import sandbox                       # (next to this file) the same digest the app computes
+        if sandbox.files_digest(job["plugin_dir"]) != job["digest"]:
+            status = {"exit_code": 1, "error": "the plugin's files changed since it passed the checks"}
+            sys.stdout.write(status["error"] + "\n")
+            with open(job["status"], "w", encoding="utf-8") as f:
+                json.dump(status, f)
+            return 1
 
     def output(method: str, p: dict) -> None:
         if method == "backend/output" and p.get("run") in (None, params["run"]):

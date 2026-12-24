@@ -749,6 +749,8 @@ def main(argv=None):
                     help="a plugin that is on whose systems and switches runs can use (the app checked it)")
     ap.add_argument("--backend-plugin", action="append", default=[], metavar="ID=DIR",
                     help="a plugin's sandbox that passed the probes (the app checked it): its id and folder")
+    ap.add_argument("--backend-digest", action="append", default=[], metavar="ID=DIGEST",
+                    help="its files' digest when it passed the probes: checked before its program starts")
     ap.add_argument("--plugin-data", default="", help="the plugins' storage (<data>/plugin-data)")
     ap.add_argument("--sdk", default="", help="aiconsole_plugin, to drive plugins' sandboxes")
     ap.add_argument("--vm-helper", default="", help="the aiconsole-vm helper (Apple containers)")
@@ -771,6 +773,10 @@ def main(argv=None):
     for entry in a.backend_plugin:
         if why := sandbox.register_plugin_backend(entry, a.plugin_data):
             print(f"mcp_sandbox: {why}", file=sys.stderr)
+    for entry in a.backend_digest:
+        bid, _, digest = entry.partition("=")
+        if isinstance(sandbox.BACKENDS.get(bid), sandbox.PluginBackend):
+            sandbox.BACKENDS[bid].digest = digest
     sandbox.EXTRAS_ON = sandbox.parse_extras(a.extras)
     if a.vm_helper:
         sandbox.VM_HELPER = a.vm_helper

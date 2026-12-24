@@ -55,7 +55,9 @@ files in the chat's workspace that match.
 `match.extensions` (lowercase, no dot) and `match.magic` (hex prefixes of the
 file's first bytes, at most 16 bytes each): a file matches if either does.
 `prompt` (with `{file}`: the file's name, and `{path}`: its path in the
-workspace) or `run` (`file-action/run`), as for a command.
+workspace, or for an attachment its name, so where it is on your Mac stays out
+of the prompt) or `run` (`file-action/run`, which gets its path), as for a
+command.
 
 ### `chat-preset`
 
@@ -150,8 +152,8 @@ Phase 3: see section 7.
   files in full (pinning).
 - **Stopping:** the app sends `shutdown`, closes stdin, and kills the program
   if it is still there 3 seconds later.
-- **Crashes:** it is started again after 1, 2, 4, 8 and 16 seconds; after 5
-  crashes within 10 minutes it is left stopped, with its problem shown in
+- **Crashes:** it is started again after 1, 2, 4 and 8 seconds; at the 5th
+  crash within 10 minutes it is left stopped, with its problem shown in
   **Settings → Plugins** and its log (`plugin-data/<id>/log`, its stderr, the
   last 1 MB kept).
 
@@ -237,17 +239,22 @@ plugin's note, not sent). `send` needs `chat.send`; `draft` and `note` need
 | `chat/messages` | `chat`, `last` (default 20, at most 200) | `{"messages": [{"role", "text"}]}` | `chat.read` |
 | `chat/draft` | `chat`, `text` | `{}` | `chat.write` |
 | `chat/note` | `chat`, `text` | `{}` | `chat.write` |
-| `chat/send` | `chat`, `text` | `{}` (sent once the chat isn't busy) | `chat.send` |
+| `chat/send` | `chat`, `text` | `{}` (sent once the chat isn't busy; starts `[From the <plugin> plugin]`, so the model and the saved chat show whose it is) | `chat.send` |
 | `workspace/list` | `chat`, `path` (default `.`) | `{"entries": [{"name", "dir", "size"}]}` | `workspace` |
-| `workspace/read` | `chat`, `path`, `offset`, `limit` (bytes, at most 8 MB) | `{"text"}` or `{"base64"}`, `size` | `workspace` |
-| `workspace/write` | `chat`, `path`, `text` or `base64` | `{"size"}` | `workspace` |
+| `workspace/read` | `chat`, `path`, `offset`, `limit` (bytes, at most 6 MB, so its base64 fits in a line) | `{"text"}` or `{"base64"}`, `size` | `workspace` |
+| `workspace/write` | `chat`, `path`, `text` or `base64` (at most 6 MB) | `{"size"}` | `workspace` |
 | `app/check` | `app` (an `app` permission's id) | `{"up": bool, "how"}` | that `app` |
 | `app/start` | `app` | `{"started": bool}`: you are asked first | that `app` |
 | `app/open` | `url` (https) or `path` | `{"opened": bool}`: you are asked first | — |
 | `log` *(notification)* | `level` (`info`, `warn`, `error`), `text` | — | — |
 
 Workspace paths are relative to the chat's workspace; one that leaves it (by
-`..` or a link) is refused (`-32003`). `chat` is a chat's id, as events and
+`..`), goes through a link (any part of it), or names anything but a plain file
+or folder is refused (`-32003`). Writes go to a new file renamed into place, so
+they never write through anything. `ui/notify` is at most one every 2 seconds
+(`-32004`), and a plugin has one question to you open at a time (`app/start`,
+`app/open`: `-32002` while one is). A request before the handshake is answered
+`-32600`. `chat` is a chat's id, as events and
 `chat/list` give it.
 
 ## 5. Widgets (panel v1)
@@ -342,5 +349,7 @@ sent that way. Output is cut to 40 000 characters each.
 | time limit | a run that sleeps longer than its `timeout` is stopped (`stopped` says so) within 10 s of it |
 | clean environment | it doesn't see a variable the code runner has (`AICONSOLE_PROBE_SECRET`) |
 
-The probes and their results are kept in `plugins.json` with the plugin's file
-hashes: a change to its files means it must pass them again.
+The probes and their results are kept in `plugins.json` with a digest of the
+plugin's files: a change to its files means it must pass them again. The app
+passes that digest to the code runner (`--backend-digest`), which checks the
+files again before it starts the plugin's program.

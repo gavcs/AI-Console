@@ -15,6 +15,7 @@
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QStringList>
+#include <QUrl>
 #include <QUuid>
 #include "Commands.h"
 #include "Paths.h"
@@ -383,6 +384,10 @@ inline QMap<QString, QString> hashFiles(const QString &dir, QString *problem = n
         const QString path = it.next();
         const QFileInfo fi(path);
         const QString rel = QDir(dir).relativeFilePath(path);
+        // Not the plugin's files: what Finder and git keep beside them (they change by themselves).
+        if (fi.fileName() == QLatin1String(".DS_Store") || rel == QLatin1String(".git") ||
+            rel.startsWith(QLatin1String(".git/")))
+            continue;
         if (fi.isSymLink()) {
             if (problem)
                 *problem = QStringLiteral("%1 is a link (a plugin can't have links)").arg(rel);
@@ -411,6 +416,7 @@ struct Plugin {
     QString  problem;           // why it can't be used now (a changed file, a broken manifest ...)
     QString  sha256;            // of the archive it was installed from
     QJsonArray granted;         // the permissions you allowed it
+    QString  installed;         // when (a reinstall of the same version is another program)
     bool usable() const { return on && problem.isEmpty(); }
 };
 
@@ -445,6 +451,7 @@ inline QList<Plugin> all(bool full = false) {
         p.on = r.value("on").toBool();
         p.sha256 = r.value("sha256").toString();
         p.granted = r.value("granted").toArray();
+        p.installed = r.value("installed").toString();
         if (ids.contains(it.key()) || !idPattern().match(it.key()).hasMatch())
             continue;
         if (!readManifest(p.dir, &p.m, &p.problem)) {
@@ -649,20 +656,61 @@ inline Candidate stageArchive(const QString &file) {
         return c;
     }
     c.sha256 = sha256Of(file);
-    const QString root = stagingDir() + '/' + QUuid::createUuid().toString(QUuid::WithoutBraces);
-    QDir().mkpath(root);
-    c.dir = c.root = root;
     const QString name = fi.fileName().toLower();
-    QProcess unpack;
-    if (name.endsWith(QLatin1String(".zip")))
-        unpack.start(QStringLiteral("/usr/bin/ditto"), {"-x", "-k", fi.absoluteFilePath(), root});
-    else if (name.endsWith(QLatin1String(".tar.gz")) || name.endsWith(QLatin1String(".tgz")) ||
-             name.endsWith(QLatin1String(".tar.xz")) || name.endsWith(QLatin1String(".tar")))
-        unpack.start(QStringLiteral("/usr/bin/tar"), {"-x", "-f", fi.absoluteFilePath(), "-C", root});
-    else {
+    const bool zip = name.endsWith(QLatin1String(".zip"));
+    const bool tar = name.endsWith(QLatin1String(".tar.gz")) || name.endsWith(QLatin1String(".tgz")) ||
+                     name.endsWith(QLatin1String(".tar.xz")) || name.endsWith(QLatin1String(".tar"));
+    if (!zip && !tar) {
         c.error = QStringLiteral("a plugin comes as a .zip, .tar.gz or .tar.xz archive");
         return c;
     }
+    // What it would unpack to, before anything is unpacked: a small archive can hold far more.
+    {
+        QProcess list;
+        if (zip)
+            list.start(QStringLiteral("/usr/bin/unzip"), {"-Z", "-t", fi.absoluteFilePath()});
+        else
+            list.start(QStringLiteral("/usr/bin/tar"), {"-t", "-v", "-f", fi.absoluteFilePath()});
+        qint64 total = -1, count = 0;
+        if (list.waitForFinished(60000) && list.exitStatus() == QProcess::NormalExit && list.exitCode() == 0) {
+            const QString out = QString::fromUtf8(list.readAllStandardOutput());
+            if (zip) {
+                // "12 files, 345678 bytes uncompressed, 12345 bytes compressed:  96.4%"
+                const QRegularExpressionMatch m =
+                    QRegularExpression(QStringLiteral("(\\d+) files?, (\\d+) bytes uncompressed")).match(out);
+                if (m.hasMatch()) {
+                    count = m.captured(1).toLongLong();
+                    total = m.captured(2).toLongLong();
+                }
+            } else {
+                // "-rw-r--r--  0 user  group  1234 Dec 23 12:00 path": the size is the fifth field.
+                total = 0;
+                for (const QString &line : out.split('\n', Qt::SkipEmptyParts)) {
+                    const QStringList f = line.simplified().split(' ');
+                    if (f.size() >= 5)
+                        total += f[4].toLongLong();
+                    ++count;
+                }
+            }
+        }
+        if (total < 0) {
+            c.error = QStringLiteral("the archive could not be read");
+            return c;
+        }
+        if (total > MAX_PLUGIN_BYTES || count > 20000) {
+            c.error = QStringLiteral("unpacked, it would be larger than %1 MB (or more than 20 000 files)")
+                          .arg(MAX_PLUGIN_BYTES >> 20);
+            return c;
+        }
+    }
+    const QString root = stagingDir() + '/' + QUuid::createUuid().toString(QUuid::WithoutBraces);
+    QDir().mkpath(root);
+    c.dir = c.root = root;
+    QProcess unpack;
+    if (zip)
+        unpack.start(QStringLiteral("/usr/bin/ditto"), {"-x", "-k", fi.absoluteFilePath(), root});
+    else
+        unpack.start(QStringLiteral("/usr/bin/tar"), {"-x", "-f", fi.absoluteFilePath(), "-C", root});
     if (!unpack.waitForFinished(120000) || unpack.exitStatus() != QProcess::NormalExit || unpack.exitCode() != 0) {
         c.error = QStringLiteral("the archive could not be unpacked: %1")
                       .arg(QString::fromUtf8(unpack.readAllStandardError()).trimmed().left(200));
@@ -866,8 +914,14 @@ inline QString permissionText(const QJsonObject &p) {
     if (kind == QLatin1String("app")) {
         const QString name = p.value("name").toString(p.value("id").toString());
         const QString how = p.value("how").toString();
-        const bool here = how.startsWith(QLatin1String("http://127.0.0.1")) || how.startsWith(QLatin1String("unix:")) ||
-                          how == QLatin1String("stdio") || how.startsWith(QLatin1String("http://localhost"));
+        // On this Mac only if it says so exactly: a Unix socket, a program, or this Mac's own address.
+        const QUrl url(how);
+        const QString host = url.host().toLower();
+        const bool here = how.startsWith(QLatin1String("unix:")) || how == QLatin1String("stdio") ||
+                          ((url.scheme() == QLatin1String("http") || url.scheme() == QLatin1String("https")) &&
+                           url.userInfo().isEmpty() &&
+                           (host == QLatin1String("127.0.0.1") || host == QLatin1String("localhost") ||
+                            host == QLatin1String("::1")));
         return QStringLiteral("talks to %1 %2").arg(name, here ? QStringLiteral("on this Mac")
                                                                : QStringLiteral("over the network (%1)").arg(how));
     }

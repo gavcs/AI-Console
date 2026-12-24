@@ -129,6 +129,8 @@ signals:
 
 private:
     void submit();
+    void sendMessage(const QString &text, bool withAttachments);
+    void sendQueued();                        // the next plugin message that waited, if any
     void stopTurn();                          // ask the agent to stop the reply being written
     void updateSendButton();
     void attachFiles();                       // open the file dialog, then addFiles()
@@ -297,6 +299,8 @@ private:
     // plugins (src/ChatPagePlugins.cpp)
     void buildPluginsPage(QStackedWidget *pages, QHBoxLayout *tabRow);
     void openPluginPanel();                   // ask the chosen panel's program for its content
+    void closePluginPanel();                  // tell the panel shown it isn't any more (panel/close)
+    QString m_openPanel;                      // that one: "plugin\npanel\nchat"
     void pluginPanelAction(const QString &action, const QJsonValue &value, const QJsonObject &form);
     bool runSlashCommand(QString *text);      // "/cmd args": true if a plugin's command took it
     void updateCommandHint();
@@ -309,12 +313,12 @@ private:
     QComboBox      *m_pluginPanels   = nullptr;   // the plugins' panels: itemData "plugin\npanel"
     PanelView      *m_pluginView     = nullptr;
     QLabel         *m_commandHint    = nullptr;   // the commands matching what you type after "/"
-    QToolButton    *m_commandsButton = nullptr;
+    QPushButton    *m_commandsButton = nullptr;
     QHash<QString, QString>     m_toolNames;      // a tool call's id -> its tool's name
     QHash<QString, QJsonObject> m_toolArgs;       // ...and its arguments
     QString         m_lastAnswer;                 // the reply as last written (chat.message)
     int             m_turnToolCalls  = 0;
-    QList<std::pair<QString, QString>> m_queuedSends;   // (plugin, text): chat/send while a reply was written
+    QList<std::pair<QString, QString>> m_queuedSends;   // (plugin, text): chat/send while it was busy
     QFileSystemWatcher *m_workspaceWatch = nullptr;
     QTimer          m_workspaceTimer;             // workspace.changed, at most every 2 s
     QStringList     m_workspaceChanged;

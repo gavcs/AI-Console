@@ -5,6 +5,14 @@
 #include <functional>
 
 class QVBoxLayout;
+
+// A tooltip that shows a plugin's text as it is (Qt would take some text for rich text).
+inline QString plainTip(const QString &text) {
+    return text.isEmpty() ? QString() : QStringLiteral("<qt>%1</qt>").arg(text.toHtmlEscaped().replace('\n', "<br>"));
+}
+
+// A menu entry's text as it is (& would make the next letter its shortcut).
+inline QString plainMenuText(QString text) { return text.replace('&', QLatin1String("&&")); }
 class QLayout;
 
 // A plugin's panel, drawn with the app's own widgets from the tree of widgets its program sends

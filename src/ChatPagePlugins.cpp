@@ -15,6 +15,7 @@
 #include <QFileSystemWatcher>
 #include <QLabel>
 #include <QMenu>
+#include <QPushButton>
 #include <QMessageBox>
 #include <QRegularExpression>
 #include <QScrollArea>
@@ -94,14 +95,24 @@ void ChatPage::pluginShow(const QString &plugin, const QString &text) {
 }
 
 void ChatPage::pluginSend(const QString &plugin, const QString &text) {
+    if (text.trimmed().isEmpty())
+        return;
     if (!m_ready || m_turnActive || m_configuring) {
         if (m_queuedSends.size() < 5)              // a plugin can't pile up messages
             m_queuedSends.append({plugin, text});
         return;
     }
+    // Its own message, not yours: what you are typing, your attachments and the slash commands
+    // stay out of it, and it says whose it is (saved with the conversation, and seen by the model).
     addNote(QStringLiteral("◆ Sent by the %1 plugin:").arg(plugin));
-    m_input->setPlainText(text);
-    submit();
+    sendMessage(QStringLiteral("[From the %1 plugin] %2").arg(plugin, text.trimmed()), false);
+}
+
+void ChatPage::sendQueued() {
+    if (m_queuedSends.isEmpty() || !m_ready || m_turnActive || m_configuring)
+        return;
+    const auto next = m_queuedSends.takeFirst();
+    pluginSend(next.first, next.second);
 }
 
 // ---- the Plugins tab -------------------------------------------------------------------------------
@@ -138,7 +149,11 @@ void ChatPage::buildPluginsPage(QStackedWidget *pages, QHBoxLayout *tabRow) {
         pluginPanelAction(action, value, form);
     };
     m_pluginView->onLink = [this](const QString &url) {
-        if (QMessageBox::question(this, "Open link", QStringLiteral("Open %1?").arg(url)) == QMessageBox::Yes)
+        QMessageBox ask(QMessageBox::Question, "Open link", QStringLiteral("Open this link?\n\n%1").arg(url),
+                        QMessageBox::Yes | QMessageBox::No, this);
+        ask.setTextFormat(Qt::PlainText);                 // the address as it is, nothing made to look otherwise
+        ask.setDefaultButton(QMessageBox::No);
+        if (ask.exec() == QMessageBox::Yes)
             QDesktopServices::openUrl(QUrl(url));
     };
     contentCol->addWidget(m_pluginView);
@@ -157,8 +172,7 @@ void ChatPage::buildPluginsPage(QStackedWidget *pages, QHBoxLayout *tabRow) {
                     m_pluginView->setContent(c);
             });
     connect(&host, &PluginHost::notified, this, [this](const QString &plugin, const QString &title, const QString &text) {
-        plugins::Plugin p;
-        const QString name = plugins::find(plugin, &p) ? p.m.name : plugin;
+        const QString name = PluginHost::instance().name(plugin);
         pluginShow(name, title.isEmpty() ? text : text.isEmpty() ? title : title + QStringLiteral(" — ") + text);
         QApplication::alert(window());
     });
@@ -187,14 +201,22 @@ void ChatPage::refreshPlugins() {
         const QSignalBlocker block(m_pluginPanels);
         m_pluginPanels->clear();
         for (const auto &[p, c] : contributions("panel"))
-            m_pluginPanels->addItem(QStringLiteral("%1 · %2").arg(p.m.name, c.json.value("title").toString().left(60)),
+            m_pluginPanels->addItem(QStringLiteral("%1 · %2").arg(p.m.name, c.json.value("title").toString().left(60)).replace('&', "&&"),
                                     p.m.id + '\n' + c.id);
         m_pluginPanels->setCurrentIndex(qMax(0, m_pluginPanels->findData(shown)));
     }
     const bool any = m_pluginPanels->count() > 0;
     m_pluginsTab->setVisible(any);
+    // Wide enough for its tabs side by side (a seventh, Plugins, when a plugin has a panel).
+    int need = 30;
+    for (QAbstractButton *b : m_panelTabs->buttons())
+        if (!b->isHidden())
+            need += b->minimumWidth() + 4;
+    m_sidePanel->setMinimumWidth(qMax(400, need));
     if (!any && m_panelPages->currentIndex() == PluginsTab)
         showPanel(ChatTab);
+    if (!any)
+        closePluginPanel();
     if (any)
         openPluginPanel();
     const bool commands = !contributions("command").isEmpty();
@@ -212,6 +234,8 @@ void ChatPage::openPluginPanel() {
         return;
     }
     const QString plugin = which[0], panel = which[1];
+    if (m_openPanel != plugin + '\n' + panel + '\n' + chatId())
+        closePluginPanel();                        // another panel, or this one in another chat
     if (chatId().isEmpty()) {
         m_pluginView->setMessage("A panel shows once the chat has started.");
         return;
@@ -227,11 +251,20 @@ void ChatPage::openPluginPanel() {
               [this, wanted, chat](const QJsonValue &result, const QJsonObject &error) {
                   if (m_pluginPanels->currentData().toString() != wanted || chatId() != chat)
                       return;                      // you moved on meanwhile
-                  if (!error.isEmpty())
+                  if (!error.isEmpty()) {
                       m_pluginView->setMessage(QStringLiteral("The panel couldn't open: %1").arg(error["message"].toString()));
-                  else
+                  } else {
                       m_pluginView->setContent(result.toObject().value("content").toObject());
+                      m_openPanel = wanted + '\n' + chat;
+                  }
               });
+}
+
+void ChatPage::closePluginPanel() {
+    const QStringList was = m_openPanel.split('\n');
+    m_openPanel.clear();
+    if (was.size() == 3)
+        PluginHost::instance().notify(was[0], "panel/close", QJsonObject{{"panel", was[1]}, {"chat", was[2]}});
 }
 
 void ChatPage::pluginPanelAction(const QString &action, const QJsonValue &value, const QJsonObject &form) {
@@ -275,8 +308,9 @@ bool ChatPage::runSlashCommand(QString *text) {
             const QString plugin = p.m.id;
             PluginHost::instance().call(plugin, "command/run",
                                         QJsonObject{{"command", c.id}, {"chat", chatId()}, {"args", args}},
-                                        [this, plugin](const QJsonValue &result, const QJsonObject &error) {
-                                            applyOutcome(plugin, result.toObject(), error);
+                                        [this, plugin, chat = chatId()](const QJsonValue &result, const QJsonObject &error) {
+                                            if (chatId() == chat)   // a reply for a chat that is no longer open is dropped
+                                                applyOutcome(plugin, result.toObject(), error);
                                         });
             return true;
         }
@@ -307,8 +341,8 @@ void ChatPage::showCommandsMenu() {
     QMenu menu(this);
     for (const auto &[p, c] : contributions("command")) {
         const QString slash = slashOf(c);
-        QAction *a = menu.addAction(QStringLiteral("/%1 — %2").arg(slash, c.json.value("title").toString().left(60)));
-        a->setToolTip(QStringLiteral("%1 (the %2 plugin)").arg(c.json.value("description").toString(), p.m.name));
+        QAction *a = menu.addAction(plainMenuText(QStringLiteral("/%1 — %2").arg(slash, c.json.value("title").toString().left(60))));
+        a->setToolTip(plainTip(QStringLiteral("%1 (the %2 plugin)").arg(c.json.value("description").toString(), p.m.name)));
         connect(a, &QAction::triggered, this, [this, slash] { pluginDraft(QStringLiteral("/%1 ").arg(slash)); });
     }
     if (menu.isEmpty())
@@ -364,7 +398,7 @@ void ChatPage::addFileActions(QHBoxLayout *chip, const QString &path) {
     auto *menu = new QMenu(button);
     const QString name = QFileInfo(path).fileName();
     for (const auto &[p, c] : matching) {
-        QAction *a = menu->addAction(QStringLiteral("%1 (%2)").arg(c.json.value("title").toString().left(60), p.m.name));
+        QAction *a = menu->addAction(plainMenuText(QStringLiteral("%1 (%2)").arg(c.json.value("title").toString().left(60), p.m.name)));
         const QJsonObject json = c.json;
         const QString plugin = p.m.id, id = c.id;
         connect(a, &QAction::triggered, this, [this, json, plugin, id, name, path] {
@@ -372,13 +406,15 @@ void ChatPage::addFileActions(QHBoxLayout *chip, const QString &path) {
                 PluginHost::instance().call(plugin, "file-action/run",
                                             QJsonObject{{"action", id}, {"chat", chatId()},
                                                         {"file", QJsonObject{{"name", name}, {"path", path}}}},
-                                            [this, plugin](const QJsonValue &result, const QJsonObject &error) {
-                                                applyOutcome(plugin, result.toObject(), error);
+                                            [this, plugin, chat = chatId()](const QJsonValue &result, const QJsonObject &error) {
+                                                if (chatId() == chat)   // a reply for a chat that is no longer open is dropped
+                                                    applyOutcome(plugin, result.toObject(), error);
                                             });
                 return;
             }
             QString prompt = json.value("prompt").toString();
-            prompt.replace(QLatin1String("{file}"), name).replace(QLatin1String("{path}"), path);
+            // {path}: an attachment's name (it goes with the message); its place on this Mac stays out of the prompt.
+            prompt.replace(QLatin1String("{file}"), name).replace(QLatin1String("{path}"), name);
             m_input->setPlainText(prompt.trimmed());
             submit();                                 // with the file attached
         });
@@ -412,7 +448,7 @@ bool ChatPage::showToolCard(const QString &tool, const QString &text) {
                 lang.clear();
             view->showMarkdown(fence + lang + '\n' + text + '\n' + fence);
         }
-        view->setToolTip(QStringLiteral("Shown by the %1 plugin's card for %2").arg(p.m.name, tool));
+        view->setToolTip(plainTip(QStringLiteral("Shown by the %1 plugin's card for %2").arg(p.m.name, tool)));
         addWork(view);
         return true;
     }

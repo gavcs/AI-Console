@@ -221,8 +221,8 @@ inline QProcessEnvironment environment() {
     const QStringList path = withInstallDirs(env.value(QStringLiteral("PATH")).split(':', Qt::SkipEmptyParts),
                                              QDir::homePath(), bundled);
     env.insert(QStringLiteral("PATH"), path.join(':'));
-    if (!bundled.isEmpty())     // the app is signed as a whole: never write __pycache__ into it
-        env.insert(QStringLiteral("PYTHONDONTWRITEBYTECODE"), QStringLiteral("1"));
+    // Never write __pycache__: the app is signed as a whole, and a plugin's folder is pinned.
+    env.insert(QStringLiteral("PYTHONDONTWRITEBYTECODE"), QStringLiteral("1"));
     const QString pp = env.value(QStringLiteral("PYTHONPATH"));
     env.insert(QStringLiteral("PYTHONPATH"), pp.isEmpty() ? pythonDir() : pythonDir() + ':' + pp);
     env.insert(QStringLiteral("PYTHONUNBUFFERED"), QStringLiteral("1"));

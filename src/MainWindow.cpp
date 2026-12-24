@@ -78,9 +78,9 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
 
     m_launch    = new LaunchPage;
     m_chat      = new ChatPage;
-    // Plugins' programs (PluginHost.h): what they may do to a chat goes to the one open.
-    static ChatsForPlugins chats(m_chat);
-    PluginHost::instance().setChats(&chats);
+    // Plugins' programs (PluginHost.h): what they may do to a chat goes to the one open here.
+    m_pluginChats = new ChatsForPlugins(m_chat);
+    PluginHost::instance().setChats(m_pluginChats);
     QTimer::singleShot(0, this, [this] {
         PluginHost::instance().sync();
         m_chat->refreshPlugins();
@@ -453,6 +453,8 @@ void MainWindow::closeEvent(QCloseEvent *event) {
 }
 
 MainWindow::~MainWindow() {
+    PluginHost::instance().forgetChats(m_pluginChats);      // its chat page goes with it
+    delete m_pluginChats;
     shutdown();
 }
 

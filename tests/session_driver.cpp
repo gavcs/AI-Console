@@ -46,6 +46,7 @@
 #include <QHostAddress>
 #include <QStandardItemModel>
 #include <QTabWidget>
+#include <sys/stat.h>
 #include <QElapsedTimer>
 #include <QKeyEvent>
 #include <QLabel>
@@ -647,6 +648,35 @@ static void checkPluginHost() {
               ask("workspace/read", {{"chat", rec.id}, {"path", "out"}})["error"]["code"] == -32003 &&
               ask("workspace/write", {{"chat", rec.id}, {"path", "/tmp/x"}, {"text", "x"}})["error"]["code"] == -32003,
           "with workspace, it reads and writes the chat's workspace, and nothing outside it (.., a link, a path)");
+    {
+        // Links put in the workspace (by code the sandbox ran, say): none is followed, even dangling ones.
+        const QString outside = QDir::cleanPath(paths::dataDir() + "/../outside");
+        QDir(outside).removeRecursively();
+        QDir().mkpath(outside);
+        QFile::link(outside + "/escaped.txt", ws + "/dangling.md");          // a link to a file not there yet
+        QFile::link(outside, ws + "/folderlink");                            // a link to a folder
+        ::mkfifo(QFile::encodeName(ws + "/pipe").constData(), 0644);
+        QElapsedTimer t;
+        t.start();
+        const QJsonObject fifo = ask("workspace/read", {{"chat", rec.id}, {"path", "pipe"}});
+        check(ask("workspace/write", {{"chat", rec.id}, {"path", "dangling.md"}, {"text", "x"}})["error"]["code"] == -32003 &&
+                  ask("workspace/write", {{"chat", rec.id}, {"path", "folderlink/sub/f.txt"}, {"text", "x"}})["error"]["code"] ==
+                      -32003 &&
+                  ask("workspace/list", {{"chat", rec.id}, {"path", "folderlink"}})["error"]["code"] == -32003 &&
+                  !QFileInfo::exists(outside + "/escaped.txt") && !QFileInfo::exists(outside + "/sub"),
+              "a link in the workspace is never followed: not a dangling one, not one to a folder");
+        check(fifo["error"]["code"] == -32003 && t.elapsed() < 5000, "...and a FIFO there can't hold the app up");
+        bool linkListed = false;
+        for (const QJsonValue &e : ask("workspace/list", {{"chat", rec.id}})["entries"].toArray())
+            linkListed = linkListed || (e["name"] == "dangling.md" && e["link"] == true);
+        check(linkListed, "...links are listed as links");
+        QFile::remove(ws + "/dangling.md");
+        QFile::remove(ws + "/folderlink");
+        QFile::remove(ws + "/pipe");
+        QDir(outside).removeRecursively();
+    }
+    check(ask("ui/notify", {{"title", "a"}})["error"].isUndefined() && ask("ui/notify", {{"title", "b"}})["error"]["code"] == -32004,
+          "notifications: at most one every 2 seconds");
     check(ask("chat/send", {{"chat", rec.id}, {"text", "x"}})["error"]["code"] == -32001 &&
               ask("chat/send", {{"chat", rec.id}, {"text", "x"}})["error"]["data"].toObject()["permission"] == "chat.send" &&
               ask("chat/messages", {{"chat", "../../etc"}})["error"]["code"] == -32003,
@@ -670,6 +700,23 @@ static void checkPluginHost() {
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     env.insert("PLUGIN_AGENT_LOG", agentLog);
     chat.begin(c, Command{"python3", {"-c", kPluginAgent}, {}, {}}, env, messages);
+    // What a plugin may do to the chat goes to this page (the main window does the same with its own).
+    struct Chats : PluginChats {
+        ChatPage *page;
+        explicit Chats(ChatPage *p) : page(p) {}
+        QString openChat() const override { return page->chatId(); }
+        bool draft(const QString &c, const QString &t) override { return c == page->chatId() && (page->pluginDraft(t), true); }
+        bool note(const QString &c, const QString &p, const QString &t) override {
+            return c == page->chatId() && (page->pluginNote(p, t), true);
+        }
+        bool send(const QString &c, const QString &p, const QString &t) override {
+            return c == page->chatId() && (page->pluginSend(p, t), true);
+        }
+        bool show(const QString &c, const QString &p, const QString &t) override {
+            return c == page->chatId() && (page->pluginShow(p, t), true);
+        }
+    } chats(&chat);
+    host.setChats(&chats);
     auto *tab = byText<QToolButton>(&chat, "Plugins");
     auto *panels = chat.findChild<QComboBox *>("pluginPanels");
     auto *view = static_cast<PanelView *>(chat.findChild<QWidget *>("pluginView"));
@@ -679,6 +726,7 @@ static void checkPluginHost() {
     tab->click();
     check(view && waitFor([&] { return byText<QLabel>(view, "Hello " + rec.id) != nullptr; }, 10000),
           "...and shows one, drawn from what its program sends");
+    shot(chat, "plugin-panel-open");
     auto *list = view->findChild<QListWidget *>("panelList");
     if (list && list->count() == 2)
         emit list->itemClicked(list->item(1));
@@ -742,6 +790,14 @@ static void checkPluginHost() {
               waitFor([&] { return hasNote(&chat, "◆ Host tester: it wanted to send a message"); }, 10000) &&
               !sent().contains("please"),
           "...and send without chat.send is refused, saying so");
+    {
+        // With chat.send: its message is its own (marked), and what you are typing stays.
+        write(src + "/plugin.json", manifest(QJsonArray(allowed) << QJsonObject{{"kind", "chat.send"}}));
+        plugins::install(plugins::stageFolder(src), &why);   // the install page is where you'd allow it
+        plugins::setOn("tester.host", true, &why);
+        host.sync();
+        waitFor([&] { return host.running("tester.host"); }, 15000);
+    }
     check(type(&chat, "next") && waitFor([&] {
               for (const QJsonObject &m : readLines(agentLog))
                   if (m["type"] == "user" && m["content"] == "next" &&
@@ -751,6 +807,14 @@ static void checkPluginHost() {
           }, 10000),
           "the plugin's note goes to the model with that message");
     waitFor([&] { return !chat.isBusy(); }, 10000);
+    input->setPlainText("my half-typed message");
+    host.call("tester.host", "command/run", {{"command", "t"}, {"args", "ask chat/send " + QString::fromUtf8(
+        QJsonDocument(QJsonObject{{"chat", rec.id}, {"text", "/greet nobody"}}).toJson(QJsonDocument::Compact))}}, {});
+    check(waitFor([&] { return sent().contains("[From the Host tester plugin] /greet nobody"); }, 10000) &&
+              input->toPlainText() == "my half-typed message",
+          "a plugin's message is sent as its own, marked, never as a slash command, and leaves your typing alone");
+    waitFor([&] { return !chat.isBusy(); }, 10000);
+    input->clear();
 
     // A file action on an attachment that matches.
     const QString elf = paths::dataDir() + "/sample.bin";
@@ -793,6 +857,7 @@ static void checkPluginHost() {
     chat.refreshPlugins();
     check(!host.running("tester.host") && tab->isHidden(), "turned off: its program stops and the Plugins tab goes");
     chat.stopAgent();
+    host.forgetChats(&chats);
     plugins::remove("tester.host", false, &why);
     QFile::remove(plugins::recordPath());
     history::remove(rec);
@@ -821,6 +886,22 @@ static void checkPluginSandbox() {
         auto *checkButton = dialog.findChild<QPushButton *>("checkBackend-" + bid);
         auto *menu = dialog.findChild<QComboBox *>("sandboxChoice");
         check(checkButton && menu && menu->findData(bid) < 0, "Settings → Sandbox lists it with Check, not in the menu");
+        if (auto *tabs = dialog.findChild<QTabWidget *>())
+            for (int i = 0; i < tabs->count(); ++i)
+                if (tabs->tabText(i) == "Sandbox")
+                    tabs->setCurrentIndex(i);
+        dialog.resize(700, 760);
+        dialog.show();
+        shot(dialog, "settings-sandbox-plugin");
+        if (auto *tabs = dialog.findChild<QTabWidget *>())
+            for (int i = 0; i < tabs->count(); ++i)
+                if (tabs->tabText(i) == "Plugins")
+                    tabs->setCurrentIndex(i);
+        shot(dialog, "settings-plugins");
+        if (auto *tabs = dialog.findChild<QTabWidget *>())
+            for (int i = 0; i < tabs->count(); ++i)
+                if (tabs->tabText(i) == "Sandbox")
+                    tabs->setCurrentIndex(i);
         bool told = false;
         QTimer closer;
         QObject::connect(&closer, &QTimer::timeout, [&] {
@@ -842,6 +923,18 @@ static void checkPluginSandbox() {
           "...and the code runner is given it, with where plugins keep their data and the library");
     const QJsonArray results = plugins::probes(cand.m.id)["backends"].toObject()[bid].toObject()["results"].toArray();
     check(results.size() == 7, "what each probe found is kept with the plugin");
+    {
+        QProcess py;
+        py.start("python3", {"-c", "import sys; sys.path.insert(0, sys.argv[1]); import sandbox; "
+                                   "print(sandbox.files_digest(sys.argv[2]))",
+                             commands::pythonDir(), backends.first().plugin.dir});
+        py.waitForFinished(30000);
+        const QStringList digests = contrib::codeRunnerDigests();
+        check(QString::fromUtf8(py.readAllStandardOutput()).trimmed() == plugins::filesDigest(backends.first().plugin) &&
+                  digests.size() == 1 && digests.first() == bid + '=' + plugins::filesDigest(backends.first().plugin) &&
+                  args.contains("--backend-digest"),
+              "the code runner gets its files' digest, and computes the same one before starting its program");
+    }
     {
         // A change to its files: it must pass again.
         QFile f(backends.first().plugin.dir + "/plugin.json");
@@ -1869,6 +1962,29 @@ static void checkSettings() {
         const plugins::Candidate linked = plugins::stageArchive(zip3);
         plugins::discard(linked);
         check(linked.error.contains("is a link"), "...and an archive with a link in it");
+        {
+            const QString bombDir = QDir::cleanPath(paths::dataDir() + "/../plugin-src/bomb");
+            QDir().mkpath(bombDir);
+            write(bombDir + "/plugin.json", manifest("0.1.0", ""));
+            QFile big(bombDir + "/zeros.bin");
+            big.open(QIODevice::WriteOnly);
+            big.resize(qint64(201) << 20);          // sparse: nothing is really written
+            big.close();
+            const QString bombZip = QDir::cleanPath(paths::dataDir() + "/../plugin-src/bomb.zip");
+            QProcess::execute("/usr/bin/ditto", {"-c", "-k", "--keepParent", bombDir, bombZip});
+            QDir(bombDir).removeRecursively();
+            const plugins::Candidate bomb = plugins::stageArchive(bombZip);
+            QFile::remove(bombZip);
+            check(bomb.error.contains("would be larger than 200 MB") && bomb.root.isEmpty(),
+                  "...and one that would unpack to too much, before anything is unpacked");
+        }
+        check(plugins::permissionText(QJsonObject{{"kind", "app"}, {"name", "X"}, {"how", "http://127.0.0.1:8089"}})
+                      .contains("on this Mac") &&
+                  plugins::permissionText(QJsonObject{{"kind", "app"}, {"name", "X"}, {"how", "http://127.0.0.1.evil.net"}})
+                      .contains("over the network") &&
+                  plugins::permissionText(QJsonObject{{"kind", "app"}, {"name", "X"}, {"how", "http://localhost@evil.com"}})
+                      .contains("over the network"),
+              "an outside app is called \"on this Mac\" only for this Mac's own address, exactly");
 
         // Removing: its files go, its storage stays unless you say otherwise.
         write(plugins::dataFolder("tester.toolbox") + "/kept.txt", "x");

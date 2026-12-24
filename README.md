@@ -448,6 +448,16 @@ Apple containers only, Docker only (runs are refused while that one can't run
 them) or macOS Seatbelt only. zsh always runs in Seatbelt. Each run's result
 says which sandbox ran it, and why when a stronger one was not used.
 
+**Sandboxes from plugins.** A plugin can add another place for runs (a
+virtual machine, another computer). It is listed under **Sandboxes from
+plugins** in Settings → Sandbox, and offered in the menu only after **Check**
+has run code through it that tries to reach the network (this Mac and the
+internet), read and write your files, outlast its time limit and see the
+app's environment, and all of it failed. A change to the plugin's files means
+it must pass again. It is never part of Automatic; chosen and then turned off,
+runs are refused rather than run somewhere else. Its cards say whose sandbox
+it is and how it isolates, as the plugin describes it.
+
 **Every run asks you first.** The panel opens on its **Runs** tab, where the
 run's card shows the program, what the model says it is for, which worker
 asked (if one did) and everything the run asks for, one line each: the
@@ -1016,7 +1026,9 @@ request it makes against what you allowed it: reading chats, writing in the
 input box or leaving the model a note, sending messages, a chat's workspace,
 attached files, and links to outside applications (checking that Ghidra is
 up, starting it once you say yes). Everything a plugin adds or does to a chat
-is marked ◆ with its name. If its program crashes it is started again, and
+is marked ◆ with its name; a message it sends starts "[From the … plugin]", so
+the model and the saved chat show whose it is. A server made from a plugin's
+preset is left out of a session while that plugin is off or its files changed. If its program crashes it is started again, and
 after 5 crashes in 10 minutes it is left stopped; **Show log** opens what it
 printed. The app gives Python programs a library, `aiconsole_plugin`
 ([sdk/python](sdk/python/README.md)), with a test harness.
@@ -1045,6 +1057,10 @@ probes.
 | `presets/*.json` | Ready-made server entries offered in the Add dialog. |
 | `include/Settings.h` | The settings and the provider presets. |
 | `include/Plugins.h`, `src/PluginsPanel.cpp` | Plugins: reading manifests, installing, pinning, updating and removing them, and Settings → Plugins. |
+| `include/PluginHost.h`, `src/PluginHost.cpp` | Plugins' programs: starting and stopping them, the protocol (docs/plugin-protocol.md), and checking every request against what the plugin was allowed. |
+| `src/ChatPagePlugins.cpp`, `src/PanelView.cpp` | What plugins add to a chat: the Plugins tab and its panels, commands, file actions, cards, events. |
+| `sdk/python/` | `aiconsole_plugin`, the library plugins' Python programs import, with a harness and `python3 -m aiconsole_plugin check`; `sdk/examples/` has a small plugin and a reference sandbox. |
+| `python/plugin_job.py`, `python/backend_check.py` | A background job in a plugin's sandbox; the probes Settings → Sandbox runs before offering one. |
 | `include/Contributions.h` | The one place the app takes MCP server presets, sandbox systems and sandbox switches from (and, later, plugins' contributions: [docs/plugins.md](docs/plugins.md)). |
 | `include/Commands.h` | How things are run: the environment child processes get, and every command line. |
 | `include/LaunchConfig.h` | What a session is started with, the Claude models offered by name, and the effort levels each backend has. |

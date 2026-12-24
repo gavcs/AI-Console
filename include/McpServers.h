@@ -636,6 +636,9 @@ inline QJsonObject codeRunnerServer(const QString &messagesPath) {
     for (const QString &b : backends)
         for (const QString &a : {QStringLiteral("--backend-plugin"), b})
             args.append(a);
+    for (const QString &d : contrib::codeRunnerDigests())
+        for (const QString &a : {QStringLiteral("--backend-digest"), d})
+            args.append(a);
     if (!backends.isEmpty())
         for (const QString &a : {QStringLiteral("--plugin-data"), paths::dataDir() + QStringLiteral("/plugin-data"),
                                  QStringLiteral("--sdk"), plugins::sdkDir()})
@@ -654,10 +657,26 @@ inline QString writeSessionConfig(const LaunchConfig &c, const QString &historyP
                                   bool waitForServer = false) {
     const ProviderConfig provider = providerFor(c);
     QJsonArray servers;
-    for (const ToolChoice &choice : c.tools)
+    const QList<ServerConfig> saved = mcp::load();
+    for (const ToolChoice &choice : c.tools) {
+        // A server that runs a plugin's files runs only while the plugin can be used (on, its files
+        // as installed): the start page says why one is left out.
+        bool pluginOk = true;
+        for (const ServerConfig &s : saved) {
+            if (s.name != choice.name || s.locations.isEmpty())
+                continue;
+            const LocationConfig *loc = &s.locations.first();      // as McpTool::location() picks it
+            for (const LocationConfig &l : s.locations)
+                if (l.id == choice.location)
+                    loc = &l;
+            pluginOk = mcp::pluginMissing(mcp::pluginNeeded(*loc)).isEmpty();
+        }
+        if (!pluginOk)
+            continue;
         if (const McpTool *t = findTool(choice.name))
             if (const ToolLocation *l = t->location(choice.location))
                 servers.append(l->mcpServer);
+    }
     if (c.runCode && c.mode == LaunchConfig::PromptMode::Chat && !historyPath.isEmpty())
         servers.append(codeRunnerServer(historyPath));   // before the delegate: workers get it too
     const QJsonObject delegate = delegateServer(c, servers);

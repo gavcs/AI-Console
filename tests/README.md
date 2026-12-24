@@ -98,7 +98,15 @@ Requires the same toolchain as the app (Qt 6 via Homebrew, `clang++`) plus a
   install page, turned on to add its system, switch and preset and reach the
   code runner, a changed file turning it off, clashes, an update asking for
   more and Go back a version, manifests and archives that are refused, Remove
-  keeping its storage) are checked in
+  keeping its storage), plugins' programs (the plugin host: the handshake and
+  what it gives, calls, errors, timeouts, junk lines, chats, the workspace and
+  nothing outside it, permissions refused by name, outside apps checked and
+  started after asking, the Plugins tab and its panels, slash commands, run
+  commands' outcomes, a note sent with the next message, file actions on an
+  attachment, cards, events, chat presets, settings, crashes and restarts, a
+  handshake asking too much; with tests/plugins/host-tester, which speaks the
+  protocol by hand) and plugins' sandboxes (Check runs the probes; offered and
+  given to the code runner only once passed, again after a change) are checked in
   `session_driver.cpp`. Docker and Apple containers are checked through
   stand-ins: **`fake_docker.py`** (the `docker` CLI: records each command line,
   runs the program on this Mac) and **`fake_vm.py`** (the `aiconsole-vm`
@@ -106,6 +114,11 @@ Requires the same toolchain as the app (Qt 6 via Homebrew, `clang++`) plus a
   network, limits, user id, mounts, and exactly the powers it was allowed: in
   Docker a power means root with only that power), the order Automatic tries them in, and
   what is said when one can't be used. Neither starts a container or a VM.
+- **`sdk_checks.py`** — the plugin library (`sdk/python`, `aiconsole_plugin`):
+  the protocol's framing and handshake, concurrency, errors, timeouts, every
+  widget, outcomes, calls to the app, manifests good and refused, the check CLI
+  on the examples, and the sandbox probes (seatbelt-box passes them all;
+  tests/plugins/leaky-box fails those it should).
 - **`runtime_driver.cpp`**, **`runtime_checks.sh`** — the Python runtime the app
   downloads on first run (`Runtime.h`), against a local web server: a good
   install, reinstalling over one (through a redirect), a wrong checksum, a 404

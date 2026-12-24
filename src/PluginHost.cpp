@@ -13,13 +13,21 @@
 #include <QStringDecoder>
 #include <QTcpSocket>
 #include <QUrl>
+#include <QUuid>
+
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <cerrno>
+#include <cstring>
 
 #include "History.h"
 #include "McpServers.h"
 
 namespace {
 constexpr qint64 kMaxLine = 8ll << 20;          // a message's largest line
-constexpr qint64 kMaxFile = 8ll << 20;          // workspace/read and workspace/write
+constexpr qint64 kMaxFile = 6ll << 20;          // workspace/read and /write: base64 of it fits in a line
 constexpr qint64 kMaxPanel = 2ll << 20;         // a panel's content
 constexpr qint64 kMaxLog = 1ll << 20;           // a program's log, kept
 constexpr int kTimeoutMs = 30000;
@@ -55,30 +63,35 @@ bool validChat(const QString &chat) {
     return re.match(chat).hasMatch() && QFileInfo(history::rootDir() + '/' + chat).isDir();
 }
 
-// `rel` inside the workspace `ws`, or "" if it would leave it (.., an absolute path, a link out).
-QString inside(const QString &ws, const QString &rel, bool forWriting) {
-    if (rel.isEmpty() || QDir::isAbsolutePath(rel) || rel.contains(QChar(0)))
+// A path in a chat's workspace that a plugin asked for, split into its parts: "" in `why` if
+// it can be, else why not (an absolute path, .., a NUL).
+QStringList workspaceParts(const QString &rel, QString *why) {
+    const QString clean = QDir::cleanPath(rel);
+    if (rel.isEmpty() || QDir::isAbsolutePath(rel) || rel.contains(QChar(0)) || clean == QLatin1String("..") ||
+        clean.startsWith(QLatin1String("../"))) {
+        *why = QStringLiteral("%1 is not in the chat's workspace").arg(rel);
         return {};
-    const QString root = QFileInfo(ws).canonicalFilePath();
-    if (root.isEmpty())
-        return {};
-    const QString clean = QDir::cleanPath(root + '/' + rel);
-    if (clean != root && !clean.startsWith(root + '/'))
-        return {};
-    // What it really is: a link in the workspace can point out of it. For a file to be written,
-    // the nearest folder above it that exists (the rest is made inside that).
-    QString real;
-    if (QFileInfo::exists(clean)) {
-        real = QFileInfo(clean).canonicalFilePath();
-    } else if (forWriting) {
-        QString up = QFileInfo(clean).absolutePath();
-        while (!QFileInfo::exists(up) && up.size() > root.size())
-            up = QFileInfo(up).absolutePath();
-        real = QFileInfo(up).canonicalFilePath();
     }
-    if (real.isEmpty() || (real != root && !real.startsWith(root + '/')))
-        return {};
-    return clean;
+    return clean == QLatin1String(".") ? QStringList{} : clean.split('/', Qt::SkipEmptyParts);
+}
+
+// Open a folder in the workspace (`parts` below `root`), each step opened from the one before
+// without following links (openat with O_NOFOLLOW): a link anywhere in the path, even one put
+// there after a check, makes it fail rather than reach outside. `create`: make missing folders.
+// The folder's descriptor, or -1.
+int openFolder(const QString &root, const QStringList &parts, bool create) {
+    int fd = ::open(QFile::encodeName(root).constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    for (const QString &part : parts) {
+        if (fd < 0)
+            return -1;
+        const QByteArray name = QFile::encodeName(part);
+        int next = ::openat(fd, name.constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (next < 0 && errno == ENOENT && create && ::mkdirat(fd, name.constData(), 0755) == 0)
+            next = ::openat(fd, name.constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        ::close(fd);
+        fd = next;
+    }
+    return fd;
 }
 
 // The text of one saved message (its content, a string or OpenAI-style parts).
@@ -98,7 +111,16 @@ PluginHost &PluginHost::instance() {
     return *host;
 }
 
-PluginHost::PluginHost(QObject *parent) : QObject(parent) {}
+PluginHost::PluginHost(QObject *parent) : QObject(parent) {
+    // Every 30 s: a plugin whose files changed (or was turned off elsewhere) has its program stopped.
+    // Cheap: files are compared by size and time unless they changed (Plugins.h cachedSha256).
+    auto *watch = new QTimer(this);
+    connect(watch, &QTimer::timeout, this, [this] {
+        if (!m_programs.isEmpty())
+            sync();
+    });
+    watch->start(30000);
+}
 
 // ---- starting and stopping ---------------------------------------------------------------------
 
@@ -110,7 +132,8 @@ void PluginHost::sync() {
     for (const QString &id : m_programs.keys()) {
         const Program &prog = m_programs[id];
         const bool keep = wanted.contains(id) && wanted[id].dir == prog.plugin.dir &&
-                          wanted[id].m.version == prog.plugin.m.version && wanted[id].granted == prog.plugin.granted;
+                          wanted[id].m.version == prog.plugin.m.version && wanted[id].granted == prog.plugin.granted &&
+                          wanted[id].installed == prog.plugin.installed;
         if (!keep) {
             stop(id, QString());
             if (QTimer *restart = m_programs[id].restart)
@@ -217,8 +240,8 @@ void PluginHost::start(const QString &id) {
                              {"plugin", QJsonObject{{"id", id}, {"dir", p.dir}, {"data", data}}},
                              {"settings", plugins::settingsOf(p)}};
     send(id, QStringLiteral("initialize"), params, [this, id](const QJsonValue &result, const QJsonObject &err) {
-        if (!m_programs.contains(id))
-            return;
+        if (!m_programs.contains(id) || m_programs[id].stopping)
+            return;                                // stopped meanwhile: its reason stands
         Program &prog = m_programs[id];
         const QJsonObject r = result.toObject();
         QString why;
@@ -277,10 +300,7 @@ void PluginHost::stop(const QString &id, const QString &why) {
         if (w.reply)
             w.reply({}, error(-32603, QStringLiteral("the plugin's program stopped")));
     }
-    for (const Program::Queued &q : prog.queued)
-        if (q.reply)
-            q.reply({}, error(-32603, QStringLiteral("the plugin's program isn't running")));
-    prog.queued.clear();
+    failQueued(prog, QStringLiteral("the plugin's program isn't running"));
     QProcess *process = prog.process;
     if (process && process->state() != QProcess::NotRunning) {
         log(id, QStringLiteral("[app] stopping%1\n").arg(why.isEmpty() ? QString() : QStringLiteral(": ") + why).toUtf8());
@@ -325,6 +345,7 @@ void PluginHost::onFinished(const QString &id) {
             w.reply({}, error(-32603, QStringLiteral("the plugin's program stopped")));
     }
     prog.ready = false;
+    failQueued(prog, QStringLiteral("the plugin's program stopped"));
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
     prog.crashes << now;
     while (!prog.crashes.isEmpty() && now - prog.crashes.first() > kCrashWindowMs)
@@ -346,6 +367,19 @@ void PluginHost::onFinished(const QString &id) {
     }
     prog.restart->start(1000 << (prog.crashes.size() - 1));    // 1, 2, 4, 8 s
     emit statusChanged(id);
+}
+
+void PluginHost::failQueued(Program &prog, const QString &why) {
+    const auto queued = prog.queued;
+    prog.queued.clear();
+    for (const Program::Queued &q : queued)
+        if (q.reply)
+            q.reply({}, error(-32603, why));
+}
+
+QString PluginHost::name(const QString &plugin) const {
+    return m_programs.contains(plugin) && !m_programs[plugin].plugin.m.name.isEmpty() ? m_programs[plugin].plugin.m.name
+                                                                                       : plugin;
 }
 
 bool PluginHost::running(const QString &plugin) const {
@@ -397,6 +431,8 @@ void PluginHost::log(const QString &id, const QByteArray &text) {
 // ---- messages ----------------------------------------------------------------------------------
 
 void PluginHost::write(const QString &id, const QJsonObject &message) {
+    if (!m_programs.contains(id))
+        return;                                    // gone meanwhile (a late answer)
     Program &prog = m_programs[id];
     // (While it is still starting, QProcess keeps what is written until it runs.)
     if (prog.process && prog.process->state() != QProcess::NotRunning)
@@ -427,7 +463,8 @@ void PluginHost::send(const QString &id, const QString &method, const QJsonObjec
 
 void PluginHost::call(const QString &plugin, const QString &method, const QJsonObject &params, Reply reply,
                       int timeoutMs) {
-    if (!m_programs.contains(plugin) || (!m_programs[plugin].process && !m_programs[plugin].ready)) {
+    if (!m_programs.contains(plugin) || m_programs[plugin].stopping ||
+        (!m_programs[plugin].process && !m_programs[plugin].ready)) {
         if (reply)
             reply({}, error(-32603, QStringLiteral("the plugin's program isn't running")));
         return;
@@ -454,6 +491,8 @@ void PluginHost::event(const QString &name, const QString &chat, const QJsonObje
 }
 
 void PluginHost::onOutput(const QString &id) {
+    if (!m_programs.contains(id))
+        return;
     Program &prog = m_programs[id];
     if (!prog.process)
         return;
@@ -491,6 +530,8 @@ void PluginHost::handle(const QString &id, const QJsonObject &message) {
         return;                                   // other notifications: none the app takes
     }
     const qint64 rid = message["id"].toVariant().toLongLong();
+    if (!m_programs.contains(id))
+        return;
     Program &prog = m_programs[id];
     if (!prog.pending.contains(rid))
         return;                                   // late, or not ours
@@ -510,10 +551,24 @@ void PluginHost::fail(const QString &id, const QJsonValue &requestId, int code, 
     write(id, QJsonObject{{"jsonrpc", "2.0"}, {"id", requestId}, {"error", error(code, message, data)}});
 }
 
-bool PluginHost::ask(const QString &title, const QString &text) {
-    if (m_ask)
-        return m_ask(title, text);
-    return QMessageBox::question(QApplication::activeWindow(), title, text) == QMessageBox::Yes;
+int PluginHost::ask(const QString &id, const QString &title, const QString &text) {
+    if (!m_programs.contains(id) || m_programs[id].asking)
+        return -1;                                 // a plugin gets one question at a time
+    m_programs[id].asking = true;
+    bool yes = false;
+    if (m_ask) {
+        yes = m_ask(title, text);
+    } else {
+        // Plain text: what a plugin supplies (its name, a command, an address) is shown as it is.
+        QMessageBox box(QMessageBox::Question, title, text, QMessageBox::Yes | QMessageBox::No,
+                        QApplication::activeWindow());
+        box.setTextFormat(Qt::PlainText);
+        box.setDefaultButton(QMessageBox::No);
+        yes = box.exec() == QMessageBox::Yes;
+    }
+    if (m_programs.contains(id))
+        m_programs[id].asking = false;
+    return yes ? 1 : 0;
 }
 
 QString PluginHost::chatWorkspace(const QString &chat) const {
@@ -528,7 +583,13 @@ void PluginHost::request(const QString &id, const QJsonObject &message) {
     const QJsonValue rid = message["id"];
     const QString method = message["method"].toString();
     const QJsonObject params = message["params"].toObject();
-    const plugins::Plugin &p = m_programs[id].plugin;
+    if (!m_programs.contains(id) || m_programs[id].stopping)
+        return;                                    // it is being stopped: nothing more for it
+    if (!m_programs[id].ready) {
+        fail(id, rid, -32600, QStringLiteral("not before the handshake (initialize) is answered"));
+        return;
+    }
+    const plugins::Plugin p = m_programs[id].plugin;   // a copy: handling may stop and remove it
     const QString name = p.m.name;
     const auto needs = [&](const QString &permission) {
         if (plugins::allowed(p, permission))
@@ -546,6 +607,12 @@ void PluginHost::request(const QString &id, const QJsonObject &message) {
     };
 
     if (method == QLatin1String("ui/notify")) {
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        if (now - m_programs[id].lastNotify < 2000) {
+            fail(id, rid, -32004, QStringLiteral("at most one notification every 2 seconds"));
+            return;
+        }
+        m_programs[id].lastNotify = now;
         emit notified(id, params["title"].toString().left(60), params["text"].toString().left(300));
         respond(id, rid, QJsonObject{});
     } else if (method == QLatin1String("panel/update")) {
@@ -607,33 +674,74 @@ void PluginHost::request(const QString &id, const QJsonObject &message) {
             return;
         const QString ws = chatWorkspace(chat);
         QDir().mkpath(ws);
+        const QString root = QFileInfo(ws).canonicalFilePath();
         const QString rel = params["path"].toString(QStringLiteral("."));
-        const QString path = rel == QLatin1String(".") ? QFileInfo(ws).canonicalFilePath()
-                                                       : inside(ws, rel, method == QLatin1String("workspace/write"));
-        if (path.isEmpty()) {
-            fail(id, rid, -32003, QStringLiteral("%1 is not in the chat's workspace").arg(rel));
+        QString why;
+        QStringList parts = workspaceParts(rel, &why);
+        if (!why.isEmpty() || root.isEmpty()) {
+            fail(id, rid, -32003, why.isEmpty() ? QStringLiteral("the chat has no workspace") : why);
             return;
         }
+        const auto refused = [&](const QString &what) { fail(id, rid, -32003, what.arg(rel)); };
         if (method == QLatin1String("workspace/list")) {
-            QJsonArray entries;
-            for (const QFileInfo &fi : QDir(path).entryInfoList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden,
-                                                                QDir::DirsFirst | QDir::Name))
-                entries.append(QJsonObject{{"name", fi.fileName()}, {"dir", fi.isDir()}, {"size", fi.isDir() ? 0 : fi.size()}});
-            respond(id, rid, QJsonObject{{"entries", entries}});
-        } else if (method == QLatin1String("workspace/read")) {
-            QFile f(path);
-            if (!f.open(QIODevice::ReadOnly)) {
-                fail(id, rid, -32003, QStringLiteral("can't read %1").arg(rel));
+            const int dir = openFolder(root, parts, false);
+            DIR *d = dir < 0 ? nullptr : ::fdopendir(dir);
+            if (!d) {
+                if (dir >= 0)
+                    ::close(dir);
+                refused(QStringLiteral("%1 is not a folder in the chat's workspace (or goes through a link)"));
                 return;
             }
+            QJsonArray entries;
+            while (struct dirent *e = ::readdir(d)) {
+                const QString name = QFile::decodeName(e->d_name);
+                struct stat st;
+                if (name == QLatin1String(".") || name == QLatin1String("..") ||
+                    ::fstatat(::dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0)
+                    continue;
+                QJsonObject entry{{"name", name}, {"dir", S_ISDIR(st.st_mode)},
+                                  {"size", S_ISREG(st.st_mode) ? qint64(st.st_size) : 0}};
+                if (S_ISLNK(st.st_mode))
+                    entry["link"] = true;          // listed, never followed
+                entries.append(entry);
+                if (entries.size() >= 10000)
+                    break;
+            }
+            ::closedir(d);
+            respond(id, rid, QJsonObject{{"entries", entries}});
+            return;
+        }
+        if (parts.isEmpty()) {
+            refused(QStringLiteral("%1 is the workspace itself, not a file"));
+            return;
+        }
+        const QByteArray file = QFile::encodeName(parts.takeLast());
+        const int dir = openFolder(root, parts, method == QLatin1String("workspace/write"));
+        if (dir < 0) {
+            refused(QStringLiteral("%1 is not in the chat's workspace (or goes through a link)"));
+            return;
+        }
+        if (method == QLatin1String("workspace/read")) {
+            // No links, and nothing but a plain file (a FIFO would hold the app up): O_NONBLOCK, then fstat.
+            const int fd = ::openat(dir, file.constData(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+            ::close(dir);
+            struct stat st;
+            if (fd < 0 || ::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+                if (fd >= 0)
+                    ::close(fd);
+                refused(QStringLiteral("%1 is not a plain file in the chat's workspace"));
+                return;
+            }
+            QFile f;
+            f.open(fd, QIODevice::ReadOnly, QFileDevice::AutoCloseHandle);
             const qint64 offset = qMax<qint64>(0, params["offset"].toVariant().toLongLong());
-            const qint64 limit = qBound<qint64>(1, params["limit"].toVariant().toLongLong() > 0
-                                                       ? params["limit"].toVariant().toLongLong() : kMaxFile, kMaxFile);
+            const qint64 asked = params["limit"].toVariant().toLongLong();
+            const qint64 limit = qBound<qint64>(1, asked > 0 ? asked : kMaxFile, kMaxFile);
             f.seek(offset);
             const QByteArray bytes = f.read(limit);
             QStringDecoder utf8(QStringDecoder::Utf8);
             const QString text = utf8.decode(bytes);
-            QJsonObject r{{"size", f.size()}};
+            QJsonObject r{{"size", qint64(st.st_size)}};
             if (!utf8.hasError() && !bytes.contains('\0'))
                 r["text"] = text;
             else
@@ -642,18 +750,40 @@ void PluginHost::request(const QString &id, const QJsonObject &message) {
         } else if (method == QLatin1String("workspace/write")) {
             const QByteArray bytes = params.contains("base64") ? QByteArray::fromBase64(params["base64"].toString().toLatin1())
                                                                : params["text"].toString().toUtf8();
+            struct stat st;
             if (bytes.size() > kMaxFile) {
-                fail(id, rid, -32004, QStringLiteral("at most 8 MB at a time"));
+                ::close(dir);
+                fail(id, rid, -32004, QStringLiteral("at most 6 MB at a time"));
                 return;
             }
-            QDir().mkpath(QFileInfo(path).absolutePath());
-            QSaveFile f(path);
-            if (!f.open(QIODevice::WriteOnly) || f.write(bytes) < 0 || !f.commit()) {
-                fail(id, rid, -32603, QStringLiteral("can't write %1: %2").arg(rel, f.errorString()));
+            if (::fstatat(dir, file.constData(), &st, AT_SYMLINK_NOFOLLOW) == 0 && !S_ISREG(st.st_mode)) {
+                ::close(dir);
+                refused(QStringLiteral("%1 is there already and isn't a plain file (a link, a folder …)"));
+                return;
+            }
+            // A new file next to it, then renamed over it: rename replaces whatever is there, never
+            // writing through it.
+            const QByteArray tmp = ".aiconsole-write-" + QUuid::createUuid().toByteArray(QUuid::Id128);
+            const int fd = ::openat(dir, tmp.constData(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+            bool ok = fd >= 0;
+            for (qsizetype done = 0; ok && done < bytes.size();) {
+                const ssize_t n = ::write(fd, bytes.constData() + done, size_t(bytes.size() - done));
+                ok = n > 0;
+                done += ok ? n : 0;
+            }
+            if (fd >= 0)
+                ok = ::close(fd) == 0 && ok;
+            ok = ok && ::renameat(dir, tmp.constData(), dir, file.constData()) == 0;
+            if (!ok)
+                ::unlinkat(dir, tmp.constData(), 0);
+            ::close(dir);
+            if (!ok) {
+                fail(id, rid, -32603, QStringLiteral("can't write %1: %2").arg(rel, QString::fromLocal8Bit(strerror(errno))));
                 return;
             }
             respond(id, rid, QJsonObject{{"size", bytes.size()}});
         } else {
+            ::close(dir);
             fail(id, rid, -32601, QStringLiteral("no method %1").arg(method));
         }
     } else if (method == QLatin1String("app/check") || method == QLatin1String("app/start")) {
@@ -672,14 +802,16 @@ void PluginHost::request(const QString &id, const QJsonObject &message) {
                 fail(id, rid, -32602, QStringLiteral("%1 has no start command in the plugin's manifest").arg(appName));
                 return;
             }
-            const bool yes = ask(QStringLiteral("Start %1?").arg(appName),
-                                 QStringLiteral("The %1 plugin wants to start %2. It would run:\n\n%3")
-                                     .arg(name, appName, start));
-            const bool started = yes && QProcess::startDetached(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), start});
-            if (!yes)
+            const int yes = ask(id, QStringLiteral("Start %1?").arg(appName),
+                                QStringLiteral("The %1 plugin wants to start %2. It would run:\n\n%3")
+                                    .arg(name, appName, start));
+            if (yes < 0)
+                fail(id, rid, -32002, QStringLiteral("one of its questions to you is open already"));
+            else if (yes == 0)
                 fail(id, rid, -32002, QStringLiteral("you said no"));
             else
-                respond(id, rid, QJsonObject{{"started", started}});
+                respond(id, rid, QJsonObject{{"started", QProcess::startDetached(QStringLiteral("/bin/sh"),
+                                                                                 {QStringLiteral("-c"), start})}});
             return;
         }
         // app/check: can it be reached the way the manifest says?
@@ -733,9 +865,11 @@ void PluginHost::request(const QString &id, const QJsonObject &message) {
             fail(id, rid, -32602, QStringLiteral("app/open takes an https url or an existing path"));
             return;
         }
-        const bool yes = ask(QStringLiteral("Open this?"), QStringLiteral("The %1 plugin wants to open:\n\n%2")
-                                                               .arg(name, target.toDisplayString()));
-        if (!yes)
+        const int yes = ask(id, QStringLiteral("Open this?"), QStringLiteral("The %1 plugin wants to open:\n\n%2")
+                                                                  .arg(name, target.toDisplayString()));
+        if (yes < 0)
+            fail(id, rid, -32002, QStringLiteral("one of its questions to you is open already"));
+        else if (yes == 0)
             fail(id, rid, -32002, QStringLiteral("you said no"));
         else
             respond(id, rid, QJsonObject{{"opened", QDesktopServices::openUrl(target)}});

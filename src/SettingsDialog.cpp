@@ -26,6 +26,7 @@
 #include <QShowEvent>
 #include <QTabWidget>
 #include <tuple>
+#include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
 
@@ -144,6 +145,9 @@ SettingsDialog::SettingsDialog(const AppSettings &current, QWidget *parent) : QD
     programForm->addRow("Scripts folder:", withBrowse(m_scripts, this, true));
     m_sandbox = new QComboBox;
     m_sandbox->setObjectName("sandboxChoice");
+    // Not as wide as its longest entry (a plugin's can be long): its label keeps its room.
+    m_sandbox->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_sandbox->setMinimumContentsLength(28);
     m_sandbox->addItem("Automatic: Apple containers, else Docker if running, else macOS Seatbelt", "auto");
     m_sandbox->addItem("Apple containers only (macOS 26 or later, Apple silicon)", "apple");
     m_sandbox->addItem("Docker only", "docker");
@@ -338,6 +342,7 @@ void SettingsDialog::fillBackends() {
         auto *label = new QLabel(QStringLiteral("%1 — the %2 plugin · runs code in %3 · %4")
                                      .arg(title, b.plugin.m.name, isolation, state));
         label->setWordWrap(true);
+        label->setTextFormat(Qt::PlainText);
         label->setObjectName(QStringLiteral("backendState-") + b.c.id);
         auto *check = new QPushButton(b.passed ? "Check again" : "Check");
         check->setObjectName(QStringLiteral("checkBackend-") + b.c.id);
@@ -372,9 +377,16 @@ void SettingsDialog::checkBackend(const QString &plugin, const QString &backend,
     button->setEnabled(false);
     button->setText("Checking…");
     auto *run = new QProcess(this);
-    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    // The app's environment for its own Python (no __pycache__ in the signed app or the plugin),
+    // with the library; and a time limit, as a plugin's program might never answer.
+    QProcessEnvironment env = commands::environment();
     env.insert("PYTHONPATH", plugins::sdkDir());
+    env.insert("PYTHONDONTWRITEBYTECODE", "1");
     run->setProcessEnvironment(env);
+    auto *limit = new QTimer(run);
+    limit->setSingleShot(true);
+    connect(limit, &QTimer::timeout, run, [run] { run->kill(); });
+    limit->start(240000);
     connect(run, &QProcess::finished, this, [this, run, p, backend] {
         const QJsonObject result = QJsonDocument::fromJson(run->readAllStandardOutput()).object();
         run->deleteLater();

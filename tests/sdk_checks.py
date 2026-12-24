@@ -373,7 +373,7 @@ def program_checks():
         info = shown(h, "env")
         env = info["env"]
         allowed = {"PATH", "HOME", "LANG", "TMPDIR", "AICONSOLE_PLUGIN_ID", "AICONSOLE_PLUGIN_DIR", "AICONSOLE_PLUGIN_DATA",
-                   "AICONSOLE_API", "PYTHONPATH", "PYTHONUNBUFFERED", "EXTRA_FOR_TEST"}
+                   "AICONSOLE_API", "PYTHONPATH", "PYTHONUNBUFFERED", "PYTHONDONTWRITEBYTECODE", "EXTRA_FOR_TEST"}
         extra = set(env) - allowed - {"__CF_USER_TEXT_ENCODING", "LC_CTYPE"}     # what macOS and Python add
         check(not extra and allowed <= set(env), f"its environment is only section 2's (and extra_env){extra or ''}")
         check(env["AICONSOLE_PLUGIN_ID"] == "test.everything" and env["AICONSOLE_PLUGIN_DIR"] == str(EVERYTHING) and

@@ -246,12 +246,22 @@ inline QList<Backend> sandboxBackends() {
     return out;
 }
 
-// For the code runner: "<backend id>=<plugin folder>", each backend that passed (--backend-plugin).
+// For the code runner: "<backend id>=<plugin folder>", each backend that passed (--backend-plugin),
+// and "<backend id>=<digest of its files>" (--backend-digest): it checks them again before it
+// starts the plugin's program, as the probes held only for those files.
 inline QStringList codeRunnerBackends() {
     QStringList out;
     for (const Backend &b : sandboxBackends())
         if (b.passed)
             out << b.c.id + '=' + b.plugin.dir;
+    return out;
+}
+
+inline QStringList codeRunnerDigests() {
+    QStringList out;
+    for (const Backend &b : sandboxBackends())
+        if (b.passed)
+            out << b.c.id + '=' + plugins::filesDigest(b.plugin);
     return out;
 }
 

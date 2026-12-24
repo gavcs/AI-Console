@@ -1156,6 +1156,29 @@ PLUGIN_JOB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "plugin_jo
 ISOLATION_WORDS = {"vm": "a virtual machine", "container": "a container", "process": "a process on this Mac"}
 
 
+def files_digest(folder: str | os.PathLike) -> str:
+    """One digest of a plugin's files, as the app computes it (Plugins.h filesDigest): the SHA-256 of
+    "<path>:<sha256>\\n" for every file, in order of path; links, .DS_Store and .git left out."""
+    root = Path(folder)
+    files = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        rel_dir = Path(dirpath).relative_to(root)
+        dirnames[:] = [d for d in dirnames if not (rel_dir == Path(".") and d == ".git")]
+        for name in filenames:
+            p = Path(dirpath) / name
+            if name == ".DS_Store" or p.is_symlink() or not p.is_file():
+                continue
+            h = hashlib.sha256()
+            with open(p, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+            files.append((p.relative_to(root).as_posix(), h.hexdigest()))
+    digest = hashlib.sha256()
+    for rel, sha in sorted(files):
+        digest.update(f"{rel}:{sha}\n".encode())
+    return digest.hexdigest()
+
+
 class PluginBackend(Backend):
     """A plugin's sandbox (docs/plugin-protocol.md section 7): its program runs the code. The code
     runner starts that program itself, once, and keeps it while it lives (and again if it died).
@@ -1177,12 +1200,17 @@ class PluginBackend(Backend):
         self._client = None
         self._why = ""
         self._lock = threading.Lock()
+        self.digest = ""                 # its files' digest when it passed the probes (--backend-digest)
 
     def client(self):
-        """Its program, started (and its handshake done) if it isn't running."""
+        """Its program, started (and its handshake done) if it isn't running: only if its files are
+        still those that passed the probes."""
         with self._lock:
             if self._client is not None and self._client.alive:
                 return self._client
+            if self.digest and files_digest(self.dir) != self.digest:
+                raise RuntimeError("its files changed since it passed the checks: Check it again in Settings → "
+                                   "Sandbox")
             if SDK_DIR and SDK_DIR not in sys.path:
                 sys.path.insert(0, SDK_DIR)
             from aiconsole_plugin.client import ProgramClient   # noqa: PLC0415 (only with a plugin's sandbox)
@@ -1274,6 +1302,7 @@ class PluginBackend(Backend):
         spec = jobs / f"{job_id}.plugin.json"
         spec.write_text(json.dumps({
             "plugin_dir": self.dir, "data_dir": self.data, "sdk": SDK_DIR, "status": str(jobs / f"{job_id}.vm.json"),
+            "digest": self.digest,
             "params": self.params(image, program, script, ws, [], arch=arch, language=shell_language(None),
                                   network=network, memory_mb=memory_mb, timeout=timeout, as_root=as_root, caps=caps,
                                   box=box, env=env)}), encoding="utf-8")

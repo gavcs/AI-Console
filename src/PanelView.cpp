@@ -183,7 +183,7 @@ QWidget *PanelView::build(const QJsonObject &w, int depth) {
         auto *b = new QPushButton(w["text"].toString(w["url"].toString()) + QStringLiteral(" ↗"));
         b->setFlat(true);
         b->setCursor(Qt::PointingHandCursor);
-        b->setToolTip(w["url"].toString());
+        b->setToolTip(plainTip(w["url"].toString()));
         const QString url = w["url"].toString();
         connect(b, &QPushButton::clicked, this, [this, url] {
             if (onLink && QUrl(url).scheme() == QLatin1String("https"))
@@ -200,23 +200,32 @@ QWidget *PanelView::build(const QJsonObject &w, int depth) {
     if (type == QLatin1String("list")) {
         auto *list = new QListWidget;
         list->setObjectName("panelList");
+        m_count += int(w["items"].toArray().size());
         const QString selected = w["selected"].toString();
         for (const QJsonValue &v : w["items"].toArray()) {
             const QString detail = v["detail"].toString();
             auto *item = new QListWidgetItem(v["text"].toString() + (detail.isEmpty() ? QString() : "\n" + detail), list);
             item->setData(Qt::UserRole, v["id"].toVariant());
-            item->setToolTip(detail);
+            item->setToolTip(plainTip(detail));
             if (!selected.isEmpty() && v["id"].toString() == selected)
                 list->setCurrentItem(item);
         }
-        list->setMinimumHeight(qMin(320, 28 * int(list->count()) + 8));
+        // As tall as its items (up to a limit): a short list doesn't leave a box of empty space.
+        const int rowHeight = list->count() ? qMax(18, list->sizeHintForRow(0)) : 24;
+        list->setFixedHeight(qBound(rowHeight + 8, rowHeight * int(list->count()) + 8, 320));
         connect(list, &QListWidget::itemClicked, this, [act, action](QListWidgetItem *item) {
             act(action, QJsonValue::fromVariant(item->data(Qt::UserRole)));
         });
         return list;
     }
     if (type == QLatin1String("table")) {
-        const QJsonArray columns = w["columns"].toArray(), rows = w["rows"].toArray();
+        const QJsonArray columns = w["columns"].toArray().size() > 50 ? QJsonArray() : w["columns"].toArray();
+        QJsonArray rows = w["rows"].toArray();
+        // At most 50 000 cells (and the panel's widget limit counts them): a table can't hold the app up.
+        const qsizetype maxRows = columns.isEmpty() ? 0 : qMin<qsizetype>(50000 / columns.size(), kMaxWidgets * 10);
+        while (rows.size() > maxRows)
+            rows.removeLast();
+        m_count += int(rows.size() * columns.size() / 10);
         auto *table = new QTableWidget(int(rows.size()), int(columns.size()));
         table->setObjectName("panelTable");
         QStringList headers;
@@ -228,15 +237,16 @@ QWidget *PanelView::build(const QJsonObject &w, int depth) {
         table->setSelectionBehavior(QAbstractItemView::SelectRows);
         table->horizontalHeader()->setStretchLastSection(true);
         for (int r = 0; r < rows.size(); ++r) {
-            const QJsonArray cells = rows[r]["cells"].toArray();
+            const QJsonArray cells = rows.at(r)["cells"].toArray();
             for (int c = 0; c < columns.size(); ++c) {
                 auto *item = new QTableWidgetItem(cells.at(c).toVariant().toString());
-                item->setData(Qt::UserRole, rows[r]["id"].toVariant());
+                item->setData(Qt::UserRole, rows.at(r)["id"].toVariant());
                 table->setItem(r, c, item);
             }
         }
         table->resizeColumnsToContents();
-        table->setMinimumHeight(qMin(360, 26 * int(rows.size()) + 34));
+        const int rowHeight = rows.isEmpty() ? 24 : qMax(18, table->verticalHeader()->defaultSectionSize());
+        table->setFixedHeight(qBound(rowHeight + 34, rowHeight * int(rows.size()) + table->horizontalHeader()->sizeHint().height() + 6, 360));
         connect(table, &QTableWidget::cellClicked, this, [act, action, table](int r, int) {
             if (QTableWidgetItem *item = table->item(r, 0))
                 act(action, QJsonValue::fromVariant(item->data(Qt::UserRole)));
@@ -305,7 +315,7 @@ QWidget *PanelView::build(const QJsonObject &w, int depth) {
                 input = e;
             }
             input->setObjectName(QStringLiteral("field-") + fid);
-            form->addRow(f["label"].toString(), input);
+            form->addRow(line(f["label"].toString().left(80)), input);
             fields.append({fid, input});
         }
         const QJsonObject submit = w["submit"].toObject();

@@ -380,11 +380,10 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent) {
     auto *inputRow = new QHBoxLayout;
     inputRow->setAlignment(Qt::AlignBottom);
     inputRow->addWidget(m_attach, 0, Qt::AlignBottom);
-    m_commandsButton = new QToolButton;
+    m_commandsButton = new QPushButton("Commands…");
     m_commandsButton->setObjectName("pluginCommands");
-    m_commandsButton->setText("/");
     m_commandsButton->setToolTip("Your plugins' commands (or type / in the message box)");
-    connect(m_commandsButton, &QToolButton::clicked, this, [this] { showCommandsMenu(); });
+    connect(m_commandsButton, &QPushButton::clicked, this, [this] { showCommandsMenu(); });
     m_commandsButton->hide();
     inputRow->addWidget(m_commandsButton, 0, Qt::AlignBottom);
     inputRow->addWidget(m_input, 1);
@@ -761,6 +760,7 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent) {
     layout->addWidget(m_attachStrip);
     m_commandHint = new QLabel;
     m_commandHint->setObjectName("commandHint");
+    m_commandHint->setTextFormat(Qt::PlainText);
     m_commandHint->setStyleSheet(QStringLiteral("color: %1; padding: 0 4px;").arg(style::subtleColor()));
     m_commandHint->hide();
     layout->addWidget(m_commandHint);
@@ -833,6 +833,8 @@ void ChatPage::begin(const LaunchConfig &config, const Command &agentCommand, co
                      const QString &messagesPath) {
     stopAgent();
     m_config = config;
+    m_queuedSends.clear();                    // a plugin's message or note was for the chat before
+    m_pendingNotes.clear();
     m_turnActive = false;
     m_configuring = false;
     syncControls();
@@ -885,11 +887,19 @@ void ChatPage::submit() {
     if (text.startsWith('/') && runSlashCommand(&text))
         return;                               // a plugin's command that its program answers
     m_input->clear();
+    sendMessage(text, true);
+}
+
+// Send a message to the model: yours (with the files queued for it), or a plugin's (no files,
+// and the box you type in left alone).
+void ChatPage::sendMessage(const QString &text, bool withAttachments) {
+    if (!withAttachments && text.isEmpty())
+        return;
     m_turnToolCalls = 0;
     m_lastAnswer.clear();
     m_stickToBottom = true;
     addSpeaker("You");
-    if (!m_pendingPaths.isEmpty())
+    if (withAttachments && !m_pendingPaths.isEmpty())
         addUserAttachments(m_pendingPaths);
     if (!text.isEmpty())
         addUserText(text);
@@ -902,7 +912,7 @@ void ChatPage::submit() {
     emit userMessageSent(text);
 
     QJsonObject msg{{"type", "user"}, {"content", text}};
-    if (!m_pendingAttachments.isEmpty())
+    if (withAttachments && !m_pendingAttachments.isEmpty())
         msg["attachments"] = m_pendingAttachments;
     if (!m_pendingNotes.isEmpty()) {          // the app's own, for the model only (see history.py)
         msg["notes"] = QJsonArray::fromStringList(m_pendingNotes);
@@ -911,9 +921,11 @@ void ChatPage::submit() {
     m_agent.write(QJsonDocument(msg).toJson(QJsonDocument::Compact) + '\n');
     PluginHost::instance().event("chat.message", chatId(), QJsonObject{{"role", "user"}, {"text", text}});
 
-    m_pendingPaths.clear();
-    m_pendingAttachments = QJsonArray();
-    refreshAttachStrip();
+    if (withAttachments) {
+        m_pendingPaths.clear();
+        m_pendingAttachments = QJsonArray();
+        refreshAttachStrip();
+    }
 }
 
 // Ask the agent to stop writing. It answers with "stopped" and "done" (see
@@ -1096,6 +1108,7 @@ void ChatPage::handleEvent(const QJsonObject &ev) {
         addNote(m_replayed ? QStringLiteral("Continuing with: %1").arg(m_config.summary())
                            : QStringLiteral("Session started: %1").arg(m_config.summary()));
         setBusy(false);
+        QTimer::singleShot(0, this, [this] { sendQueued(); });   // one a plugin sent while it was starting
     } else if (type == "configured") {
         // The answer to applySettings(): the agent now uses what was asked for.
         if (!m_configuring)
@@ -1218,10 +1231,7 @@ void ChatPage::handleEvent(const QJsonObject &ev) {
         if (!m_lastAnswer.isEmpty())
             host.event("chat.message", chatId(), QJsonObject{{"role", "assistant"}, {"text", m_lastAnswer}});
         host.event("chat.turn_done", chatId(), QJsonObject{{"tool_calls", m_turnToolCalls}});
-        if (!m_queuedSends.isEmpty()) {           // a plugin's message that waited for this reply
-            const auto next = m_queuedSends.takeFirst();
-            QTimer::singleShot(0, this, [this, next] { pluginSend(next.first, next.second); });
-        }
+        QTimer::singleShot(0, this, [this] { sendQueued(); });   // a plugin's message that waited for this reply
     }
 }
 

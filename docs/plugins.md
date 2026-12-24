@@ -1,8 +1,10 @@
 # Plugins: the foundations
 
-**Status: phase 1 built** (section 14): manifests, installing, pinning,
-Settings → Plugins, and the `tool-server`, `system` and `switch` kinds. The
-plugin system is a **preview
+**Status: phases 0 to 3 built** (section 14): manifests, installing,
+pinning, Settings → Plugins, plugins' programs and the protocol, every kind of
+contribution below but `provider`, and sandboxes from plugins with their
+probes. [plugin-protocol.md](plugin-protocol.md) is the exact contract (plugin
+API 0.2). The plugin system is a **preview
 (API 0.x)** while only first-party plugins use it: anything here may change.
 It is frozen as **1.0** when outside authors are invited, and after that it
 only grows: nothing a published plugin relies on is taken away.
@@ -394,21 +396,30 @@ Not pluggable, so every plugin can rely on them:
   three emulation switches;
 - settings, the data folder, and the plugin system itself.
 
-## 13. Decided later
+## 13. Decided, and still open
 
-- Each kind's version 1: written when its first plugin is built (the RE
-  plugin for `chat-preset`, `command`, `file-action`, `panel`, `card`,
-  `settings`; the Windows VM for `sandbox-backend`).
-- The widgets for panels and cards, beyond the first set.
-- Whether plugins are turned on for the whole app or per chat (for now, the
-  whole app; chat presets and the start page choose what a chat uses).
+Decided while building phases 1 to 3:
+
+- Version 1 of every kind but `provider` is in
+  [plugin-protocol.md](plugin-protocol.md), with the first widget set.
+- Plugins are on or off for the whole app; chat presets and the start page
+  choose what a chat uses.
+- The Python library exists (`sdk/python`, `aiconsole_plugin`), with a
+  harness that runs a plugin as the app does and the backend probes. Plugins
+  don't need it: the protocol is the contract.
+- A program must not write in its own folder (it is pinned); Python
+  programs get `PYTHONDONTWRITEBYTECODE=1`.
+- Plugins' sandboxes are never part of Automatic: they are used only when
+  chosen in Settings → Sandbox.
+
+Still open:
+
+- More widgets for panels and cards (graphs, a disassembly view).
 - Running plugin programs under Seatbelt when they declare no network or
   files.
-- A community index (a GitHub repository listing reviewed plugins at pinned
-  commits), and signed releases.
-- An optional Python library for authors (the manifest, the protocol, events,
-  jobs) with a test harness that runs the app's checks and the backend probes
-  against a plugin. Plugins don't need it: the protocol is the contract.
+- The community index, in-app download and update notices, and signed
+  releases (phase 4).
+- The Windows VM and macOS VM sandbox plugins.
 
 ## 14. Phases
 
@@ -416,6 +427,6 @@ Not pluggable, so every plugin can rely on them:
 |---|---|
 | 0 | **Done.** Inside the app: each sandbox is a `Backend` in `python/sandbox.py` (`BACKENDS`, `AUTO_ORDER`), and what a run may ask for goes by what its backend can do; `include/Contributions.h` is the one place the app takes presets, systems and switches from; the switches are data (`python/sandbox_switches.json`) |
 | 1 | **Done.** Manifest, `plugins.json`, the loader (`include/Plugins.h`), Settings → Plugins (`PluginsPanel`), installing from an archive or a folder, pinning, updates and going back, clashes; the kinds that are nearly free (`tool-server`, `system`, `switch`), fed in through `include/Contributions.h` and, for the code runner, `--plugin`. Ghidra and HexStrike moved from the built-in presets into the first-party Reverse engineering plugin, which then moved out of the app into a repository of its own. Servers that need a plugin are marked on the start page. |
-| 2 | The program and the protocol (handshake, events, requests), outside apps, and the RE plugin's kinds (`chat-preset`, `command`, `file-action`, `panel`, `card`, `settings`); the RE workbench is built with them. The Python library and test harness. |
-| 3 | `sandbox-backend`, its probes, then the Windows VM and macOS VM plugins |
-| 4 | The community index, signing, API 1.0 |
+| 2 | **Done.** The program and the protocol (`docs/plugin-protocol.md`; `include/PluginHost.h`: the handshake, timeouts, restarts, every request checked against its permissions), events, outside apps (`app/check`, `app/start`), and the kinds `command`, `file-action`, `chat-preset`, `panel` (drawn by `PanelView`), `card` and `settings`. The Reverse engineering workbench (its own repository) is built with them: a findings notebook kept across chats, Findings, Ghidra and Hex panels, `/finding`, `/report`. The Python library, `sdk/python` (`aiconsole_plugin`), with its harness and check CLI. |
+| 3 | **Done** but for the two VM plugins. `sandbox-backend`: a plugin's sandbox is offered in Settings → Sandbox once it passes the probes for its files as they are; the code runner drives its program (`PluginBackend` in `python/sandbox.py`, jobs through `python/plugin_job.py`). `sdk/examples/seatbelt-box` is the reference. The Windows VM and macOS VM plugins are left for later (their GitHub issues are drafted). |
+| 4 | The community index (a JSON list of plugins with their download addresses and SHA-256), Browse and Install from it in Settings → Plugins, notices of newer versions, signing, API 1.0. The Reverse engineering plugin is the first to be listed. |

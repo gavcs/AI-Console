@@ -35,6 +35,7 @@
 #include "Commands.h"
 #include "EffortScale.h"
 #include "McpServers.h"
+#include "PanelView.h"
 #include "ServerDialog.h"
 #include "Style.h"
 
@@ -195,6 +196,7 @@ LaunchPage::LaunchPage(QWidget *parent)
                          "sandbox system, and tells the model what the chat is for");
     m_presetNote = new QLabel;
     m_presetNote->setObjectName("subtle");
+    m_presetNote->setTextFormat(Qt::PlainText);        // a plugin's words
     m_presetNote->setWordWrap(true);
     m_presetNote->hide();
     auto *presetRow = new QHBoxLayout;
@@ -480,7 +482,7 @@ void LaunchPage::fillPresets() {
         for (const plugins::Contribution &c : p.m.of("chat-preset")) {
             m_preset->addItem(QStringLiteral("%1 (%2)").arg(c.json.value("title").toString().left(60), p.m.name),
                               p.m.id + '\n' + c.id);
-            m_preset->setItemData(m_preset->count() - 1, c.json.value("description").toString(), Qt::ToolTipRole);
+            m_preset->setItemData(m_preset->count() - 1, plainTip(c.json.value("description").toString()), Qt::ToolTipRole);
         }
     m_preset->setCurrentIndex(qMax(0, m_preset->findData(kept)));
     const bool any = m_preset->count() > 1;

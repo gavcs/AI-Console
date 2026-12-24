@@ -51,8 +51,13 @@ public:
     bool wants(const QString &event) const;                    // a running program asked for it
     QString status(const QString &plugin) const;               // in words, for Settings → Plugins
     QString logPath(const QString &plugin) const;
+    QString name(const QString &plugin) const;                 // its name, as its manifest says
 
     void setChats(PluginChats *chats) { m_chats = chats; }
+    void forgetChats(PluginChats *chats) {
+        if (m_chats == chats)
+            m_chats = nullptr;
+    }
     // How the host asks you something (app/start, app/open); tests answer it themselves.
     void setAsker(std::function<bool(const QString &title, const QString &text)> asker) { m_ask = std::move(asker); }
 
@@ -85,7 +90,10 @@ private:
             int timeoutMs = 0;
         };
         QList<Queued> queued;                  // calls made before the handshake answered
+        bool asking = false;                   // one of its questions to you is open (app/start, app/open)
+        qint64 lastNotify = 0;                 // ui/notify: at most one every 2 s
     };
+    void failQueued(Program &prog, const QString &why);
 
     explicit PluginHost(QObject *parent = nullptr);
     void start(const QString &id);
@@ -100,7 +108,8 @@ private:
     void write(const QString &id, const QJsonObject &message);
     void send(const QString &id, const QString &method, const QJsonObject &params, Reply reply, int timeoutMs);
     void log(const QString &id, const QByteArray &text);
-    bool ask(const QString &title, const QString &text);
+    // Ask you something for a plugin: 1 yes, 0 no, -1 one of its questions is open already.
+    int ask(const QString &id, const QString &title, const QString &text);
     QString chatWorkspace(const QString &chat) const;
 
     QHash<QString, Program> m_programs;

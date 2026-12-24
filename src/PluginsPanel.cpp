@@ -19,6 +19,7 @@
 #include <QUrl>
 
 #include "Contributions.h"
+#include "PanelView.h"
 #include "PluginHost.h"
 
 namespace {
@@ -102,15 +103,16 @@ QString PluginsPanel::installPage(const plugins::Candidate &c, const plugins::Pl
 }
 
 PluginsPanel::PluginsPanel(QWidget *parent) : QWidget(parent) {
-    auto *intro = new QLabel("Plugins add to the app: MCP server presets, sandbox systems and sandbox switches, for "
-                             "now. Each is off until you turn it on (those that come with the app are on). Changes "
+    auto *intro = new QLabel("Plugins add to the app: MCP server presets, commands, file actions, chat presets, "
+                             "panels in your chats, sandboxes and more. Each is off until you turn it on. Changes "
                              "here are made at once; chats started from now on get them, and a plugin's switches "
-                             "show in the Sandbox tab the next time Settings opens.");
+                             "and sandboxes show in the Sandbox tab the next time Settings opens.");
     intro->setObjectName("subtle");
     intro->setWordWrap(true);
     m_list = new QListWidget;
     m_list->setObjectName("pluginList");
-    m_list->setMinimumHeight(120);
+    m_list->setMinimumHeight(90);
+    m_list->setMaximumHeight(200);              // the details below get the room
     m_details = new QLabel;
     m_details->setObjectName("pluginDetails");
     m_details->setWordWrap(true);
@@ -138,6 +140,7 @@ PluginsPanel::PluginsPanel(QWidget *parent) : QWidget(parent) {
     });
     m_program = new QLabel;
     m_program->setObjectName("pluginProgram");
+    m_program->setTextFormat(Qt::PlainText);          // it says what the program said (event names …)
     m_program->setWordWrap(true);
     m_settings = new QWidget;
     m_settings->setObjectName("pluginSettings");
@@ -237,7 +240,7 @@ void PluginsPanel::refresh() {
         item->setData(Qt::UserRole, p.m.id);
         item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
         item->setCheckState(p.on && p.problem.isEmpty() ? Qt::Checked : Qt::Unchecked);
-        item->setToolTip(p.m.description);
+        item->setToolTip(plainTip(p.m.description));
         if (p.m.id == keep)
             m_list->setCurrentItem(item);
     }
@@ -323,7 +326,9 @@ void PluginsPanel::showSettings(const plugins::Plugin &p) {
             input = e;
         }
         input->setObjectName(QStringLiteral("setting-") + id);
-        form->addRow(f["label"].toString().left(80) + ':', input);
+        auto *label = new QLabel(f["label"].toString().left(80) + ':');
+        label->setTextFormat(Qt::PlainText);
+        form->addRow(label, input);
         fields.append({id, input});
     }
     auto *save = new QPushButton("Save its settings");

@@ -94,6 +94,7 @@ def program_environment(plugin_id: str, plugin_dir: Path, data_dir: Path, *, is_
     if is_python:
         env["PYTHONPATH"] = str(sdk_path)
         env["PYTHONUNBUFFERED"] = "1"
+        env["PYTHONDONTWRITEBYTECODE"] = "1"     # the plugin's folder is pinned: no __pycache__ in it
     env.update(extra or {})
     return env
 

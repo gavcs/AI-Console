@@ -1056,6 +1056,13 @@ def plugin_backend_checks():
               "a plugin's sandbox chosen in Settings that isn't there now is refused, not swapped for another")
         b.close()
         check(not (b._client and b._client.alive), "its program stops with the code runner")
+        b.digest = "0" * 64
+        r = sandbox.run("python", "print(1)", str(ws), backend=bid)
+        check("files changed since it passed the checks" in r.error,
+              "its program isn't started if its files aren't those that passed the probes")
+        b.digest = sandbox.files_digest(box_dir)
+        check(sandbox.run("python", "print(1)", str(ws), backend=bid).stdout.strip() == "1", "...and is if they are")
+        b.close()
     finally:
         for k in [k for k, v in sandbox.BACKENDS.items() if isinstance(v, sandbox.PluginBackend)]:
             sandbox.BACKENDS[k].close()

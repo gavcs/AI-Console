@@ -1,6 +1,6 @@
 # QwO
 
-Q(c)onsole, with the :3 of OwO: QwO.
+Q(c)onsole, :3 QwO. (*Q-wow*)
 
 ## Prelude
 

@@ -60,9 +60,12 @@ import re
 import shlex
 import threading
 import time
+import tempfile
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
+
+import netscope
 
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 MAX_OUTPUT = 40_000              # characters of stdout / stderr kept, each
@@ -150,7 +153,7 @@ def system_refused(use: str, system: "System | None") -> str:
 
 def permissions(use: str, sandbox_name: str, *, network: bool, folder: str, root: bool, powers,
                 timeout: float, memory_mb: int = MAX_MEMORY_MB, system: "System | None" = None,
-                image: str = "", fixed: bool = False, arch: str = "arm64") -> list[dict]:
+                image: str = "", fixed: bool = False, arch: str = "arm64", hosts=()) -> list[dict]:
     """What a run asks for, one line each, for the user to see before allowing it:
     [{"label", "value", "warn"}]. Every line is there, risky or not. A System line when the
     run names one (or the chat has one set: `fixed`)."""
@@ -165,9 +168,7 @@ def permissions(use: str, sandbox_name: str, *, network: bool, folder: str, root
         lines.append(system_line(system, image, fixed))
     if arch == INTEL:
         lines.append(arch_line(arch))
-    lines.append({"label": "Network", "warn": network,
-                  "value": "the internet and your local network (it could send data anywhere)" if network
-                  else "none"})
+    lines.append(network_line(network, hosts))
     # One line per thing to look at, so that each ⚠ marks the thing itself, not a list.
     if root:
         lines.append({"label": "Runs as", "value": "root", "warn": True})
@@ -439,6 +440,8 @@ class Job:
     cleanup: list = field(default_factory=list)   # files to remove when it ends (its copy of the box)
     docker_name: str = ""
     stopped: str = ""
+    closer: contextlib.ExitStack | None = None    # its network scope's proxy, stopped when it ends
+    held: "_Scoped | None" = None
 
 
 def _job_status(job: Job, state: str, **more) -> None:
@@ -452,7 +455,7 @@ def _job_status(job: Job, state: str, **more) -> None:
 def start_job(job_id: str, command: str, workspace: str, jobs_dir: str, *, box: str = "", backend: str = "auto",
               network: bool = False, root: bool = False, powers=(), timeout: float = JOB_TIMEOUT,
               memory_mb: int = MAX_MEMORY_MB, system: "System | None" = None,
-              arch: str = "arm64") -> tuple[Job | None, str]:
+              arch: str = "arm64", hosts=(), network_log: str = "") -> tuple[Job | None, str]:
     """Start `command` (bash, in the chat's shell's folder) in the background, in a sandbox of its
     own: (the job, "") or (None, why not). Only in an Apple container or Docker. In an Apple
     container it gets a copy of the chat's box (an APFS clone: free until it writes), so other
@@ -468,6 +471,11 @@ def start_job(job_id: str, command: str, workspace: str, jobs_dir: str, *, box: 
         return None, f"unknown powers {', '.join(unknown)}"
     if refused := system_refused(use, system) or privileges_refused(use, root, powers) or arch_refused(use, arch):
         return None, refused
+    scope, why = scope_for(network, hosts)
+    if why:
+        return None, why
+    if scope is not None and not BACKENDS[use].scoped:
+        return None, f"a network scope isn't available in {BACKENDS[use].title} yet"
     ws = Path(workspace).expanduser()
     ws.mkdir(parents=True, exist_ok=True)
     ws = Path(_real(str(ws)))
@@ -479,11 +487,18 @@ def start_job(job_id: str, command: str, workspace: str, jobs_dir: str, *, box: 
     script = ws / f".job-{job_id}.sh"
     script.write_text(shell_script(command, save=False, system=system), encoding="utf-8")
     out = jobs / f"{job_id}.out"
+    closer, held, extra = None, None, {}
+    if scope is not None:
+        closer = contextlib.ExitStack()
+        held = closer.enter_context(scoped_proxy(scope, unix=True, network_log=network_log))
+        extra = {"proxy": held.proxy}
     cmd, more, name, why = BACKENDS[use].job_command(
         job_id, image, program, script, ws, jobs, as_root=as_root, caps=caps, memory_mb=memory_mb, timeout=timeout,
-        network=network, env=system_env(system), box=box, arch=arch)
+        network=network if scope is None else False, env=system_env(system), box=box, arch=arch, **extra)
     if why:
         script.unlink(missing_ok=True)
+        if closer:
+            closer.close()
         return None, why
     cleanup = [script, *more]
     try:
@@ -491,9 +506,11 @@ def start_job(job_id: str, command: str, workspace: str, jobs_dir: str, *, box: 
             proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=sink, stderr=subprocess.STDOUT,
                                     start_new_session=True)
     except OSError as e:
+        if closer:
+            closer.close()
         return None, f"could not start it: {e}"
     job = Job(job_id, command, proc, out, jobs / f"{job_id}.json", time.time(), timeout,
-              kind(backend, shell, system, arch), cleanup, name)
+              kind(backend, shell, system, arch), cleanup, name, closer=closer, held=held)
     _job_status(job, "running")
     return job, ""
 
@@ -534,6 +551,10 @@ def finish_job(job: Job) -> dict:
     for f in job.cleanup:
         with contextlib.suppress(OSError):
             Path(f).unlink()
+    if job.closer is not None:
+        job.closer.close()
+        job.closer = None
+        more["network"] = (job.held.summary if job.held else "") or "it reached nothing"
     _job_status(job, state, **more)
     return dict(more, state=state)
 
@@ -553,10 +574,12 @@ def job_output(job: Job, lines: int = 100) -> str:
 
 
 def job_permissions(use: str, sandbox_name: str, *, network: bool, root: bool, powers, timeout: float,
-                    system: "System | None" = None, fixed: bool = False, arch: str = "arm64") -> list[dict]:
+                    system: "System | None" = None, fixed: bool = False, arch: str = "arm64",
+                    hosts=()) -> list[dict]:
     """What a job asks for, one line each (as permissions(), plus how long it may run)."""
     lines = permissions(use, sandbox_name, network=network, folder="", root=root, powers=powers, timeout=timeout,
-                        system=system, image=image_for(shell_language(system), system)[0], fixed=fixed, arch=arch)
+                        system=system, image=image_for(shell_language(system), system)[0], fixed=fixed, arch=arch,
+                        hosts=hosts)
     for x in lines:
         if x["label"] == "Limits":
             x["value"] = f"runs in the background for up to {timeout / 60:g} min (Stop ends it), " \
@@ -973,6 +996,7 @@ class Backend:
     root_warning = ""           # shown on a card that runs as root in it (and such a run always asks)
     executes = True             # runs through execute() (Seatbelt runs in run() itself)
     jobs = False                # can run background jobs (start_job)
+    scoped = False              # can hold a run to a network scope (netscope.py), through the proxy
     plugin = ""                 # the plugin it comes from (its name), for a plugin's sandbox
 
     def state(self) -> str:
@@ -1027,6 +1051,7 @@ class Backend:
 class SeatbeltBackend(Backend):
     id, title, name, where = "seatbelt", "macOS Seatbelt", "macOS Seatbelt", ", which runs on your Mac itself"
     executes = False
+    scoped = True
 
     def has_language(self, lang: str) -> bool:
         return True                             # run() says so if this Mac has no such interpreter
@@ -1086,7 +1111,7 @@ class DockerBackend(Backend):
 
 class AppleBackend(Backend):
     id, title, name = "apple", "Apple container", "an Apple container"
-    isolation, linux, intel, jobs = "vm", True, True, True
+    isolation, linux, intel, jobs, scoped = "vm", True, True, True, True
 
     def state(self) -> str:
         return apple_state()
@@ -1125,7 +1150,7 @@ class AppleBackend(Backend):
         return _run_apple(res, image, program, script, ws, writable, arch=arch, **how)
 
     def job_command(self, job_id, image, program, script, ws, jobs, *, as_root, caps, memory_mb, timeout,
-                    network, env, box, arch):
+                    network, env, box, arch, proxy=None):
         k = vm_kernel()
         cmd = [VM_HELPER, "run", "--root", str(Path(VM_DIR) / "store"), "--kernel", str(Path(VM_DIR) / k["file"]),
                "--init", k["init_image"], "--image", image_ref(image),
@@ -1139,6 +1164,8 @@ class AppleBackend(Backend):
                *[a for e in env for a in ("--env", e)]]
         if network:
             cmd += ["--network"]
+        if proxy is not None:
+            cmd += guest_proxy_args(proxy)
         cleanup = []
         layer = box_layer(box, image, arch) if box else None
         if layer and layer.exists():
@@ -1146,7 +1173,7 @@ class AppleBackend(Backend):
             if subprocess.run(["/bin/cp", "-c", str(layer), str(copy)], capture_output=True).returncode == 0:
                 cmd += ["--layer", str(copy)]
                 cleanup.append(copy)
-        cmd += ["--", program, _in_guest(script, ws)]
+        cmd += ["--", *(guest_forwarder() if proxy is not None else []), program, _in_guest(script, ws)]
         cleanup.append(jobs / f"{job_id}.vm.json")
         return cmd, cleanup, "", ""
 
@@ -1438,8 +1465,10 @@ def too_wide(path: str) -> bool:
     return real == "/" or real == home or home.startswith(real.rstrip("/") + "/")
 
 
-def profile(workspace: str, read: list[str] = (), write: list[str] = (), network: bool = False) -> str:
-    """A deny-by-default Seatbelt profile. `read`/`write`: extra folders (real paths)."""
+def profile(workspace: str, read: list[str] = (), write: list[str] = (), network: bool = False,
+            proxy_port: int = 0) -> str:
+    """A deny-by-default Seatbelt profile. `read`/`write`: extra folders (real paths). `proxy_port`:
+    no network but QwO's proxy on 127.0.0.1 (a network scope)."""
     workspace = _real(workspace)
     read = [_real(p) for p in read if p]
     write = [_real(p) for p in write if p]
@@ -1479,6 +1508,11 @@ def profile(workspace: str, read: list[str] = (), write: list[str] = (), network
             " (global-name \"com.apple.SystemConfiguration.configd\") (global-name \"com.apple.networkd\"))",
             "(allow file-read* (subpath \"/private/var/run\") (literal \"/private/var/run/resolv.conf\"))",
         ]
+    elif proxy_port:
+        lines += [
+            f"(allow network-outbound (remote tcp \"localhost:{int(proxy_port)}\"))",
+            "(allow mach-lookup (global-name \"com.apple.trustd\") (global-name \"com.apple.trustd.agent\"))",
+        ]
     return "\n".join(lines) + "\n"
 
 
@@ -1495,6 +1529,7 @@ class RunResult:
     sandbox: str = ""
     error: str = ""                      # it could not be run at all
     note: str = ""                       # why this sandbox and not another ("Docker is not running")
+    network: str = ""                    # with a network scope: where it went ("reached pypi.org (2)")
 
 
 def _snapshot(root: Path) -> dict[str, tuple[int, int]]:
@@ -1580,7 +1615,79 @@ def _reader(stream, sink: list[str], limit: int):
 def run(language: str, code: str, workspace: str, *, files: dict[str, str] | None = None, stdin: str = "",
         timeout: float = DEFAULT_TIMEOUT, network: bool = False, folder: str = "",
         memory_mb: int = MAX_MEMORY_MB, backend: str = "seatbelt", root: bool = False,
-        powers=(), box: str = "", system: "System | None" = None, arch: str = "arm64") -> RunResult:
+        powers=(), box: str = "", system: "System | None" = None, arch: str = "arm64",
+        hosts=(), network_log: str = "") -> RunResult:
+    """As _run_once (below), and `hosts`: a network scope (netscope.py) instead of all of the network
+    or none: the run gets only QwO's proxy, which lets it reach those hosts and nothing else.
+    `network_log`: a file every connection is added to (the chat's)."""
+    scope, why = scope_for(network, hosts)
+    if why:
+        return RunResult(sandbox=kind(backend, language_name(language), system, arch), error=why)
+    if scope is None:
+        return _run_once(language, code, workspace, files=files, stdin=stdin, timeout=timeout, network=network,
+                         folder=folder, memory_mb=memory_mb, backend=backend, root=root, powers=powers, box=box,
+                         system=system, arch=arch)
+    use, why = choose(backend, language_name(language))
+    if use and not BACKENDS[use].scoped:
+        return RunResult(sandbox=kind(backend, language_name(language), system, arch),
+                         error=f"a network scope isn't available in {BACKENDS[use].title} yet: ask for no network, "
+                               f"or for the network everywhere")
+    with scoped_proxy(scope, unix=bool(use) and BACKENDS[use].executes, network_log=network_log) as held:
+        res = _run_once(language, code, workspace, files=files, stdin=stdin, timeout=timeout, network=False,
+                        folder=folder, memory_mb=memory_mb, backend=backend, root=root, powers=powers, box=box,
+                        system=system, arch=arch, proxy=held.proxy)
+    res.network = held.summary or "it reached nothing"
+    return res
+
+
+def scope_for(network: bool, hosts) -> tuple["netscope.Scope | None", str]:
+    """The scope a run asks for: (None when it has all of the network or none, why it can't be read)."""
+    if network or not hosts:
+        return None, ""
+    try:
+        scope = netscope.Scope.parse(list(hosts))
+    except ValueError as e:
+        return None, f"network scope: {e}"
+    if scope.everywhere:
+        return None, "network scope: * is the network everywhere: ask for network=true instead"
+    return (scope if scope.entries else None), ""
+
+
+class _Scoped:
+    def __init__(self, proxy: "netscope.Proxy", ledger: Path):
+        self.proxy, self.ledger, self.summary = proxy, ledger, ""
+
+
+@contextlib.contextmanager
+def scoped_proxy(scope: "netscope.Scope", *, unix: bool, network_log: str = ""):
+    """QwO's proxy for one run: on a Unix socket (relayed into a Linux box) or on 127.0.0.1 (for
+    Seatbelt). Yields it (.proxy, .ledger); on the way out, stops it, sums up where the run went
+    (.summary), adds its ledger to `network_log`, and removes its folder."""
+    where = tempfile.mkdtemp(prefix="qwo-net-")
+    ledger = Path(where) / "ledger.jsonl"
+    held = _Scoped(netscope.start(scope, ledger, unix_path=str(Path(where) / "proxy.sock") if unix else "",
+                                  tcp=not unix), ledger)
+    try:
+        yield held
+    finally:
+        held.proxy.stop()
+        held.summary = netscope.summary(ledger)
+        text = ""
+        with contextlib.suppress(OSError):
+            text = ledger.read_text(encoding="utf-8")
+        if network_log and text:
+            with contextlib.suppress(OSError):
+                Path(network_log).parent.mkdir(parents=True, exist_ok=True)
+                with open(network_log, "a", encoding="utf-8") as f:
+                    f.write(text)
+        shutil.rmtree(where, ignore_errors=True)
+
+
+def _run_once(language: str, code: str, workspace: str, *, files: dict[str, str] | None = None, stdin: str = "",
+              timeout: float = DEFAULT_TIMEOUT, network: bool = False, folder: str = "",
+              memory_mb: int = MAX_MEMORY_MB, backend: str = "seatbelt", root: bool = False,
+              powers=(), box: str = "", system: "System | None" = None, arch: str = "arm64",
+              proxy: "netscope.Proxy | None" = None) -> RunResult:
     """Run `code` in `language` inside a sandbox (see the top), in `workspace` (made if missing).
     `root` and `powers` (POWERS) only in an Apple container or Docker. `box`: the chat's box,
     used once something was installed in it (install()). `system`: in that system's image, not
@@ -1640,10 +1747,11 @@ def run(language: str, code: str, workspace: str, *, files: dict[str, str] | Non
         image, program = image_for(lang, system) if b.linux else ("", program)
         in_box = bool(box) and b.in_box(box, image, arch)
         with b.run_lock(box if in_box else "", image, arch):
+            extra = {"proxy": proxy} if proxy is not None else {}
             res = b.execute(res, image, program, script, ws, writable, stdin=stdin, network=network,
                             memory_mb=memory_mb, timeout=max(1.0, min(float(timeout or DEFAULT_TIMEOUT), MAX_TIMEOUT)),
                             as_root=as_root, caps=caps, box=box if in_box else "", env=system_env(system), arch=arch,
-                            language=lang)
+                            language=lang, **extra)
         if system is not None and "failed to find target executable" in res.error:
             # (the helper says so before the program starts; Docker gives exit code 127)
             res.error = (f"{program} is not in {system.name} yet: ask for it with install_tools (manager "
@@ -1655,7 +1763,8 @@ def run(language: str, code: str, workspace: str, *, files: dict[str, str] | Non
                 f"{system.name}, ask for it with install_tools (manager {system.manager})"
         return res
     try:
-        prof = profile(str(ws), read=[program_root(program)], write=writable, network=network)
+        prof = profile(str(ws), read=[program_root(program)], write=writable, network=network,
+                       proxy_port=proxy.port if proxy is not None else 0)
     except ValueError as e:
         res.error = str(e)
         return res
@@ -1667,6 +1776,8 @@ def run(language: str, code: str, workspace: str, *, files: dict[str, str] | Non
         "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUNBUFFERED": "1", "TERM": "dumb",
         RUN_MARK: run_id,                        # finds what it started, even outside its process group
     }
+    if proxy is not None:
+        env.update(netscope.env(proxy.url()))
     nproc = _user_processes() + MAX_PROCESSES
     cpu = int(timeout) + 5
 
@@ -1882,12 +1993,34 @@ def _remember_docker_box(box: str, tag: str) -> None:
         f.write_text(json.dumps(tags + [tag]))
 
 
+NETFWD_DIR = Path(__file__).resolve().parent / "netfwd"   # netfwd, built for Linux (vm/netfwd)
+GUEST_PROXY_PORT = 3128
+GUEST_PROXY_SOCKET = "/run/qwo-proxy.sock"
+GUEST_NETFWD_DIR = "/run/qwo-netfwd"
+
+
+def guest_proxy_args(proxy: "netscope.Proxy") -> list[str]:
+    """The helper's arguments for a box held to a scope: the proxy's socket and netfwd shared in,
+    and the variables that send programs to the proxy."""
+    url = f"http://127.0.0.1:{GUEST_PROXY_PORT}"
+    return (["--socket", f"{proxy.unix_path}:{GUEST_PROXY_SOCKET}",
+             "--ro-share", f"{NETFWD_DIR}:{GUEST_NETFWD_DIR}"] +
+            [a for k, v in netscope.env(url).items() for a in ("--env", f"{k}={v}")])
+
+
+def guest_forwarder() -> list[str]:
+    """What runs first in the box: netfwd, then the program (the VM's kernel is always arm64; it
+    runs an Intel box's programs through Rosetta, and netfwd natively)."""
+    return [f"{GUEST_NETFWD_DIR}/netfwd-linux-arm64", str(GUEST_PROXY_PORT), GUEST_PROXY_SOCKET, "--"]
+
+
 def _run_apple(res: RunResult, image: str, program: str, script: Path, ws: Path, writable: list[str], *, stdin: str,
                network: bool, memory_mb: int, timeout: float, as_root: bool = False,
                caps: list[str] = (), box: str = "", keep: bool = False, argv=None, arch: str = "arm64",
-               env=()) -> RunResult:
+               env=(), proxy: "netscope.Proxy | None" = None) -> RunResult:
     """`box`: run in the chat's box (its layer); with `keep`, the layer is made if it is not there
-    yet (an install). `argv`: run that instead of the program."""
+    yet (an install). `argv`: run that instead of the program. `proxy`: a network scope: no
+    network, but the proxy's socket relayed in and netfwd serving it at 127.0.0.1:3128."""
     k = vm_kernel()
     status = Path(VM_DIR) / "runs" / f"{uuid.uuid4().hex}.json"
     status.parent.mkdir(parents=True, exist_ok=True)
@@ -1905,11 +2038,15 @@ def _run_apple(res: RunResult, image: str, program: str, script: Path, ws: Path,
         cmd += ["--share", f]                          # at its own path, so the code names it as the user does
     if network:
         cmd += ["--network"]
+    fwd = []
+    if proxy is not None:
+        cmd += guest_proxy_args(proxy)
+        fwd = guest_forwarder()
     if box and (keep or box_layer(box, image, arch).exists()):
         cmd += ["--layer", str(box_layer(box, image, arch))]
         if not keep:
             res.note = (res.note + "; " if res.note else "") + "in this chat's box"
-    cmd += ["--", *(argv or [program, _in_guest(script, ws)])]
+    cmd += ["--", *fwd, *(argv or [program, _in_guest(script, ws)])]
     before = _snapshot(ws)
     start = time.monotonic()
     try:
@@ -1971,9 +2108,20 @@ def _run_apple(res: RunResult, image: str, program: str, script: Path, ws: Path,
     return res
 
 
-def describe(network: bool, folder: str, root: bool = False, powers=(), docker: bool = False) -> str:
+def network_line(network: bool, hosts=()) -> dict:
+    """The card's Network line: none, only these hosts, or everywhere (⚠)."""
+    if hosts and not network:
+        return {"label": "Network", "warn": False,
+                "value": f"only {', '.join(hosts)}, through QwO's proxy: anything else is refused, and every "
+                         "connection is logged"}
+    return {"label": "Network", "warn": network,
+            "value": "the internet and your local network (it could send data anywhere)" if network else "none"}
+
+
+def describe(network: bool, folder: str, root: bool = False, powers=(), docker: bool = False, hosts=()) -> str:
     """What the run may do, in a few words."""
-    parts = ["network allowed for this run" if network else "no network"]
+    parts = [f"network only to {', '.join(hosts)}" if hosts and not network
+             else "network allowed for this run" if network else "no network"]
     powers, _ = power_names(powers)
     if root:
         parts.append("as root")
@@ -1984,9 +2132,10 @@ def describe(network: bool, folder: str, root: bool = False, powers=(), docker: 
 
 
 def report(res: RunResult, *, network: bool = False, folder: str = "", note: str = "", root: bool = False,
-           powers=()) -> str:
+           powers=(), hosts=()) -> str:
     """The run, as text for the model (and the chat)."""
-    head = f"sandbox: {res.sandbox} ({describe(network, folder, root, powers, res.sandbox.startswith('Docker'))})"
+    head = (f"sandbox: {res.sandbox} "
+            f"({describe(network, folder, root, powers, res.sandbox.startswith('Docker'), hosts)})")
     if note:
         head += f" · {note}"
     if res.note:
@@ -2003,6 +2152,8 @@ def report(res: RunResult, *, network: bool = False, folder: str = "", note: str
             lines.append(text.rstrip("\n"))
     if not res.stdout and not res.stderr:
         lines.append("(no output)")
+    if res.network:
+        lines.append(f"network: {res.network}")
     if res.changed:
         shown = ", ".join(f"{n} ({s} bytes)" for n, s in res.changed[:40])
         more = f" and {len(res.changed) - 40} more" if len(res.changed) > 40 else ""

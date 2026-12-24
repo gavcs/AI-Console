@@ -85,6 +85,39 @@ def sandbox_checks():
     check(sandbox.run("python", code, str(WS), network=True).stdout.strip() == "connected",
           "network when the run allows it")
 
+    # 0.2.2: a network scope. Only QwO's proxy, which reaches the hosts in scope and refuses the rest.
+    import http.server
+
+    class Hello(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", "5")
+            self.end_headers()
+            self.wfile.write(b"hello")
+
+        def log_message(self, *a):
+            pass
+
+    web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Hello)
+    threading.Thread(target=web.serve_forever, daemon=True).start()
+    wport = web.server_address[1]
+    code = (f"import urllib.request, socket\n"
+            f"print(urllib.request.urlopen('http://127.0.0.1:{wport}/', timeout=10).read().decode())\n"
+            f"try:\n  urllib.request.urlopen('https://example.com/', timeout=10); print('REACHED')\n"
+            f"except Exception as e: print('refused' if '403' in str(e) else 'other: ' + str(e))\n"
+            f"try:\n  socket.create_connection(('127.0.0.1',{port}),3); print('direct REACHED')\n"
+            f"except OSError: print('direct blocked')")
+    log = TMP / "network.jsonl"
+    r = sandbox.run("python", code, str(WS), hosts=[f"127.0.0.1:{wport}"], network_log=str(log))
+    check(r.stdout.split() == ["hello", "refused", "direct", "blocked"],
+          "a run with a network scope reaches a host in scope through the proxy, and nothing else")
+    check(r.network.startswith(f"reached 127.0.0.1:{wport} (1)") and "refused example.com (1)" in r.network and
+          f"network: {r.network}" in sandbox.report(r, hosts=[f"127.0.0.1:{wport}"]) and
+          len(log.read_text().splitlines()) == 2, "...and its report and the chat's log say where it went")
+    r = sandbox.run("python", "print(1)", str(WS), hosts=["bad host!"])
+    check("network scope" in r.error and "can't read" in r.error, "a scope it can't read is refused, saying why")
+    web.shutdown()
+
     folder = TMP / "folder"
     folder.mkdir(exist_ok=True)
     code = f"open({str(folder / 'w.txt')!r},'w').write('hi'); print('wrote')"
@@ -258,6 +291,23 @@ async def server_checks():
         await call(s, "run_code", language="sh", code="echo f2", folder=str(TMP / "folder"))
         check(len(ap.seen) == n + 1 and ap.seen[-1].get("always_asks") == "it wants one of your folders"
               and ap.seen[-1].get("can_always") is False, "a folder still asks, and says why")
+        # 0.2.2: a network scope asks, shows its hosts (no ⚠), and "like this" covers the same hosts.
+        ALLOW.write_text(json.dumps({"mode": "like", "granted": {"network": False, "root": False, "powers": [],
+                                                                  "hosts": ["127.0.0.0/8:9"]}}))
+        n = len(ap.seen)
+        ap.answers = [{"decision": "deny"}]
+        out = await call(s, "run_code", language="sh", code="echo h", hosts=["example.com", "*.pythonhosted.org"])
+        req = ap.seen[-1] if len(ap.seen) == n + 1 else {}
+        net = next((x for x in req.get("permissions", []) if x["label"] == "Network"), {})
+        check(req.get("hosts") == ["example.com", "*.pythonhosted.org"] and req.get("network") is False and
+              not net.get("warn") and "only example.com, *.pythonhosted.org" in net.get("value", "") and "NOT RUN" in out,
+              "a run with a network scope asks, and its card lists the hosts")
+        n = len(ap.seen)
+        out = await call(s, "run_code", language="sh", code="echo likehost", hosts=["127.0.0.1:9"])
+        check(len(ap.seen) == n and "allowed for this chat" in out and "network only to 127.0.0.1:9" in out,
+              "hosts within what was allowed for this chat go ahead without asking")
+        out = await call(s, "run_code", language="sh", code="echo h", hosts=["bad host!"])
+        check("NOT RUN" in out and "can't read" in out and len(ap.seen) == n, "a scope it can't read isn't asked about")
         ALLOW.write_text(json.dumps({"mode": "all"}))
         n = len(ap.seen)
         out = await call(s, "run_code", language="sh", code="echo allnet", network=True)
@@ -541,6 +591,8 @@ def docker_checks():
     check(last[last.index("--network") + 1] == "bridge"
           and f"{os.path.realpath(folder)}:{os.path.realpath(folder)}" in last,
           "a run allowed the network and a folder gets them, the folder at its own path")
+    r = sandbox.run("sh", "echo hi", str(ws), backend="auto", hosts=["pypi.org"])
+    check("network scope isn't available in Docker" in r.error, "a network scope says it isn't available in Docker yet")
 
     def caps_of(a):
         return [a[i + 1] for i, x in enumerate(a) if x == "--cap-add"]
@@ -663,6 +715,17 @@ def apple_checks():
     check("--network" in args and args[args.index("--share") + 1] == os.path.realpath(folder),
           "a run allowed the network and a folder gets them")
     check("--cap" not in args, "a plain run gets no powers in the VM")
+    r = sandbox.run("sh", "echo hi", str(ws), backend="apple", hosts=["pypi.org"])
+    args = runs()[-1]
+    sock = args[args.index("--socket") + 1] if "--socket" in args else ""
+    tail = args[args.index("--") + 1:]
+    check("--network" not in args and sock.endswith(":" + sandbox.GUEST_PROXY_SOCKET) and
+          args[args.index("--ro-share") + 1] == f"{sandbox.NETFWD_DIR}:{sandbox.GUEST_NETFWD_DIR}" and
+          "HTTPS_PROXY=http://127.0.0.1:3128" in args and
+          tail[:4] == [f"{sandbox.GUEST_NETFWD_DIR}/netfwd-linux-arm64", "3128", sandbox.GUEST_PROXY_SOCKET, "--"] and
+          r.network == "it reached nothing", "a run with a network scope gets no network, only the proxy's socket and netfwd")
+    check((sandbox.NETFWD_DIR / "netfwd-linux-arm64").is_file() and (sandbox.NETFWD_DIR / "netfwd-linux-x86_64").is_file(),
+          "netfwd is there for Linux on arm64 and x86-64")
     sandbox.run("python", "print(1)", str(ws), backend="apple", powers=["net_raw", "ptrace"])
     args = runs()[-1]
     caps = [args[i + 1] for i, x in enumerate(args) if x == "--cap"]

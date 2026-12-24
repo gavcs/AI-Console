@@ -69,6 +69,7 @@ from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 
+import netscope  # noqa: E402
 import sandbox
 
 APPROVAL_WAIT = 15 * 60          # seconds a request waits for an answer
@@ -80,6 +81,7 @@ ALLOW_FILE: Path | None = None
 SYSTEM_FILE: Path | None = None    # the chat's system, if the user set one (the app writes it)
 WHO = ""                          # who asks, shown with the request (a worker's name)
 BOX = ""                          # the chat's box (what installs put in the system), see sandbox.py
+NETWORK_LOG = ""                  # every connection a run with a network scope made (netscope.py)
 STARTED = time.time()
 JOBS_DIR = ""                     # where jobs' output and state go (next to the workspace)
 JOBS: dict[str, "sandbox.Job"] = {}
@@ -96,6 +98,9 @@ mcp = FastMCP("sandbox", log_level="WARNING", instructions=(
     "can, else a Docker container when Docker is running, else macOS's Seatbelt), in this chat's workspace folder: no network, no access to the user's files, writes only to the workspace (files stay there between runs). The user approves "
     "each run in the chat and sees everything it asks for, so say in `purpose` what the run is for. "
     "Ask for network, a folder, root or powers only when the task needs it, and say why in `purpose`. "
+    "When a run needs the internet, name the hosts it needs in `hosts` (e.g. [\"pypi.org\", \"*.pythonhosted.org\"]) "
+    "rather than network=true: it then reaches only those, through a proxy (HTTP and HTTPS; programs that ignore "
+    "HTTP_PROXY get nothing), and the report says where it went. "
     "By default a run is your user with no special powers; `powers` gives only what a tool needs "
     "(net_raw for ping or nmap SYN scans, net_admin, ptrace for gdb or strace, net_bind_service), "
     "and `root` gives root. Those need an Apple container or Docker, not Seatbelt. "
@@ -141,7 +146,8 @@ def allow_mode() -> dict:
     g = a.get("granted") if isinstance(a.get("granted"), dict) else {}
     return {"mode": mode if mode in ("ask", "like", "all") else "ask",
             "granted": {"network": bool(g.get("network")), "root": bool(g.get("root")),
-                        "powers": [str(x) for x in g.get("powers") or [] if isinstance(x, str)]}}
+                        "powers": [str(x) for x in g.get("powers") or [] if isinstance(x, str)],
+                        "hosts": [str(x) for x in g.get("hosts") or [] if isinstance(x, str)]}}
 
 
 def chat_system() -> tuple[bool, "sandbox.System | None"]:
@@ -219,9 +225,39 @@ def pre_allowed(request: dict) -> str:
     if m["mode"] == "like":
         g = m["granted"]
         if ((not request.get("network") or g["network"]) and (not request.get("root") or g["root"])
-                and set(request.get("powers") or []) <= set(g["powers"])):
+                and set(request.get("powers") or []) <= set(g["powers"]) and hosts_granted(request, g)):
             return "allowed for this chat"
     return ""
+
+
+def hosts_granted(request: dict, granted: dict) -> bool:
+    """Whether the hosts a run asks for are within what was allowed for this chat."""
+    want = request.get("hosts") or []
+    if not want or granted.get("network"):
+        return True
+    try:
+        return netscope.Scope.parse(granted.get("hosts") or []).covers(netscope.Scope.parse(want))
+    except ValueError:
+        return False
+
+
+def scope_asked(network, hosts, use: str) -> tuple[bool, list[str], str]:
+    """(network everywhere?, the scope's hosts, why it can't run ("" if it can)). Hosts win over
+    network=true: the narrower ask."""
+    if isinstance(hosts, str):
+        hosts = hosts.replace(",", " ").split()
+    if not hosts:
+        return bool(network), [], ""
+    scope, why = sandbox.scope_for(False, hosts)
+    if why:
+        return False, [], why
+    if scope is None:
+        return False, [], ""
+    b = sandbox.BACKENDS.get(use)
+    if b is not None and not b.scoped:
+        return False, [], (f"a network scope (hosts) isn't available in {b.title} yet: ask for network=true "
+                           f"(everywhere) instead, or for no network")
+    return False, scope.texts(), ""
 
 
 def _cleanup():
@@ -301,7 +337,7 @@ def _inside(rel: str) -> Path:
 def run_code(language: str, code: str, purpose: str = "", files: dict[str, str] | None = None,
              stdin: str = "", timeout_seconds: int = sandbox.DEFAULT_TIMEOUT, network: bool = False,
              folder: str = "", root: bool = False, powers: list[str] | None = None, system: str = "",
-             arch: str = "") -> str:
+             arch: str = "", hosts: list[str] | None = None) -> str:
     """Run a program in the sandbox, once the user approves it. Returns its output and exit code.
 
     language: python, bash, sh, zsh, javascript (Node), ruby or perl (what this Mac has).
@@ -310,7 +346,10 @@ def run_code(language: str, code: str, purpose: str = "", files: dict[str, str] 
     files: other files to put in the workspace first, {"name": "text"}.
     stdin: text for the program's standard input.
     timeout_seconds: stop it after this long (at most 600).
-    network: true only if the run must reach the internet (the user is always asked).
+    network: true only if the run must reach the internet anywhere (the user is always asked).
+    hosts: instead of network, only these hosts, e.g. ["pypi.org", "*.pythonhosted.org", "github.com:22",
+        "10.0.0.0/24"] (*.name is the name and everything under it; ports 80 and 443 unless named).
+        Everything else is refused and every connection is logged. Prefer it to network=true.
     folder: a folder of the user's that the run may read and change (the user is always asked).
     root: true only if the run must be root in the box (e.g. to install packages).
     powers: special powers it needs as your user, only these: net_raw (raw sockets: ping, nmap
@@ -322,31 +361,31 @@ def run_code(language: str, code: str, purpose: str = "", files: dict[str, str] 
         tools), with a box of its own; leave it out for this Mac's own (arm64).
     """
     return _run(language, code, purpose, files=files, stdin=stdin, timeout_seconds=timeout_seconds,
-                network=network, folder=folder, root=root, powers=powers, system=system, arch=arch)
+                network=network, folder=folder, root=root, powers=powers, system=system, arch=arch, hosts=hosts)
 
 
 @mcp.tool()
 def run_shell(command: str, purpose: str = "", timeout_seconds: int = sandbox.DEFAULT_TIMEOUT,
               network: bool = False, folder: str = "", root: bool = False, powers: list[str] | None = None,
-              system: str = "", arch: str = "") -> str:
+              system: str = "", arch: str = "", hosts: list[str] | None = None) -> str:
     """Run a bash command (sh in a system without bash) in this chat's shell, once the user approves it: it starts in the folder
     the last one ended in, with the variables it exported (use `export`), so you can work step by
     step (cd into a folder, set a variable, run a tool you installed). Each command still runs in
     a sandbox of its own, with only what it is allowed; background processes end with it (use
-    start_job for long ones). Same options as run_code, system and arch included.
+    start_job for long ones). Same options as run_code, system, arch and hosts included.
     """
     cwd = sandbox.shell_cwd(str(WORKSPACE))
     fixed, chosen, why = pick_system(system)
     return _run(sandbox.shell_language(chosen) if not why else "bash", sandbox.shell_script(command, system=chosen),
                 purpose,
                 timeout_seconds=timeout_seconds, network=network, folder=folder, root=root, powers=powers,
-                shown=command, kind="shell", cwd=cwd, system=system, arch=arch)
+                shown=command, kind="shell", cwd=cwd, system=system, arch=arch, hosts=hosts)
 
 
 def _run(language: str, code: str, purpose: str = "", *, files: dict[str, str] | None = None, stdin: str = "",
          timeout_seconds: int = sandbox.DEFAULT_TIMEOUT, network: bool = False, folder: str = "",
          root: bool = False, powers: list[str] | None = None, shown: str | None = None, kind: str = "",
-         cwd: str = "", system: str = "", arch: str = "") -> str:
+         cwd: str = "", system: str = "", arch: str = "", hosts=None) -> str:
     """run_code and run_shell: ask, run, report. `shown`: what the user sees as the code (the
     shell's command, not its wrapper)."""
     lang = sandbox.language_name(language)
@@ -362,6 +401,9 @@ def _run(language: str, code: str, purpose: str = "", *, files: dict[str, str] |
         return f"NOT RUN: {language!r} is not available. This Mac has: {', '.join(sandbox.languages())}"
     if use == "seatbelt" and not sandbox.available():
         return "NOT RUN: no sandbox is available on this computer"
+    network, hosts, why = scope_asked(network, hosts, use)
+    if why:
+        return f"NOT RUN: {why}"
     folder = os.path.expanduser(folder.strip()) if folder else ""
     if folder and sandbox.too_wide(folder):
         return f"NOT RUN: {folder} is too wide to hand to the sandbox: choose a folder inside it"
@@ -378,12 +420,12 @@ def _run(language: str, code: str, purpose: str = "", *, files: dict[str, str] |
     name = sandbox.kind(BACKEND, lang, chosen, cpu)
     request = {"language": lang, "arch": cpu, "code": shown[:CODE_SHOWN], "code_cut": len(shown) > CODE_SHOWN,
                "purpose": purpose.strip()[:500], "files": sorted((files or {}).keys())[:50],
-               "network": bool(network), "folder": folder, "root": root, "powers": names, "use": use,
-               "timeout": timeout, "sandbox": name, "system": chosen.id if chosen else "",
+               "network": bool(network), "hosts": hosts, "folder": folder, "root": root, "powers": names,
+               "use": use, "timeout": timeout, "sandbox": name, "system": chosen.id if chosen else "",
                "permissions": sandbox.permissions(use, name, network=bool(network), folder=folder, root=root,
                                                   powers=names, timeout=timeout, system=chosen,
                                                   image=sandbox.image_for(lang, chosen)[0], fixed=fixed,
-                                                  arch=cpu)}
+                                                  arch=cpu, hosts=hosts)}
     if kind:
         request["kind"] = kind
     if kind == "shell":
@@ -396,8 +438,9 @@ def _run(language: str, code: str, purpose: str = "", *, files: dict[str, str] |
     else:
         res = sandbox.run(lang, code, str(WORKSPACE), files=files, stdin=stdin, timeout=request["timeout"],
                           network=bool(network), folder=folder, backend=BACKEND, root=root, powers=names,
-                          box=BOX, system=chosen, arch=cpu)
-        report = sandbox.report(res, network=bool(network), folder=folder, note=how, root=root, powers=names)
+                          box=BOX, system=chosen, arch=cpu, hosts=hosts, network_log=NETWORK_LOG)
+        report = sandbox.report(res, network=bool(network), folder=folder, note=how, root=root, powers=names,
+                                hosts=hosts)
     with _recent_lock:
         RECENT.append({"when": time.strftime("%H:%M:%S"), "language": ("shell" if kind == "shell" else lang) +
                        (f" ({chosen.id})" if chosen else "") + (" (Intel)" if cpu == sandbox.INTEL else ""),
@@ -430,12 +473,13 @@ def _watch(job: "sandbox.Job") -> None:
 
 @mcp.tool()
 def start_job(command: str, purpose: str = "", timeout_minutes: int = 30, network: bool = False,
-              root: bool = False, powers: list[str] | None = None, system: str = "", arch: str = "") -> str:
+              root: bool = False, powers: list[str] | None = None, system: str = "", arch: str = "",
+              hosts: list[str] | None = None) -> str:
     """Start a long bash command (sh in a system without bash) in the background, once the user approves it: a listener, a scan,
     a build. Returns its job id at once; read its output with job_output, end it with stop_job.
     It starts in the chat's shell's folder, with its exported variables, and sees what was
     installed in the box. timeout_minutes: it is stopped after this long (at most 240). network,
-    root, powers, system, arch: as for run_code. Only in an Apple container or Docker.
+    hosts, root, powers, system, arch: as for run_code. Only in an Apple container or Docker.
     """
     fixed, chosen, cpu, why = pick(system, arch)
     if why := why or missing(chosen):
@@ -452,15 +496,18 @@ def start_job(command: str, purpose: str = "", timeout_minutes: int = 30, networ
         return f"NOT STARTED: unknown powers {', '.join(unknown)}. The ones there are: {', '.join(sandbox.POWERS)}"
     if refused := sandbox.arch_refused(use, cpu):
         return f"NOT STARTED: {refused}"
+    network, hosts, why = scope_asked(network, hosts, use)
+    if why:
+        return f"NOT STARTED: {why}"
     timeout = max(60, min(int(timeout_minutes or 30) * 60, sandbox.MAX_JOB_TIMEOUT))
     cwd = sandbox.shell_cwd(str(WORKSPACE))
     name = sandbox.kind(BACKEND, shell, chosen, cpu)
     perms = sandbox.job_permissions(use, name, network=bool(network), root=bool(root), powers=names, timeout=timeout,
-                                    system=chosen, fixed=fixed, arch=cpu)
+                                    system=chosen, fixed=fixed, arch=cpu, hosts=hosts)
     perms.insert(1 + bool(chosen or fixed) + (cpu == sandbox.INTEL), {"label": "Starts in", "value": f"{cwd} (the shell's folder)",
                                                "warn": False})
     request = {"kind": "job", "language": shell, "sandbox": name, "system": chosen.id if chosen else "", "arch": cpu, "code": command[:CODE_SHOWN], "code_cut": len(command) > CODE_SHOWN,
-               "purpose": purpose.strip()[:500], "files": [], "network": bool(network), "folder": "",
+               "purpose": purpose.strip()[:500], "files": [], "network": bool(network), "hosts": hosts, "folder": "",
                "root": bool(root), "powers": names, "use": use, "timeout": timeout, "cwd": cwd,
                "permissions": perms}
     allowed, how, rid = ask(request)
@@ -470,14 +517,14 @@ def start_job(command: str, purpose: str = "", timeout_minutes: int = 30, networ
         job_id = "job-" + uuid.uuid4().hex[:6]
         job, why = sandbox.start_job(job_id, command, str(WORKSPACE), JOBS_DIR, box=BOX, backend=BACKEND,
                                      network=bool(network), root=bool(root), powers=names, timeout=timeout,
-                                     system=chosen, arch=cpu)
+                                     system=chosen, arch=cpu, hosts=hosts, network_log=NETWORK_LOG)
         if not job:
             report = f"sandbox: {name}\nNOT STARTED: {why}"
         else:
             with _jobs_lock:
                 JOBS[job_id] = job
             threading.Thread(target=_watch, args=(job,), daemon=True).start()
-            report = (f"sandbox: {name} ({sandbox.describe(bool(network), '', bool(root), names, use == 'docker')}) "
+            report = (f"sandbox: {name} ({sandbox.describe(bool(network), '', bool(root), names, use == 'docker', hosts)}) "
                       f"· {how}\nJOB STARTED: {job_id}, running in the background for up to "
                       f"{timeout // 60} min. Read it with job_output(\"{job_id}\"); stop it with stop_job.")
             if rid and APPROVALS is not None:
@@ -729,7 +776,7 @@ def read_file(path: str, offset: int = 0, limit: int = 400) -> str:
 
 
 def main(argv=None):
-    global WORKSPACE, APPROVALS, ALLOW_FILE, SYSTEM_FILE, WHO, BACKEND, BOX, JOBS_DIR
+    global WORKSPACE, APPROVALS, ALLOW_FILE, SYSTEM_FILE, WHO, BACKEND, BOX, JOBS_DIR, NETWORK_LOG
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--workspace", required=True, help="the chat's workspace folder")
     ap.add_argument("--approvals", help="folder where requests wait for the app's answer")
@@ -765,6 +812,7 @@ def main(argv=None):
         sandbox.USER_SYSTEMS = str(Path(a.systems).expanduser())
     WHO = a.who or os.environ.get("AI_CONSOLE_WORKER", "")
     BOX = str(Path(a.box).expanduser() if a.box else WORKSPACE.parent / "box")
+    NETWORK_LOG = str(WORKSPACE.parent / "network.jsonl")
     JOBS_DIR = str(WORKSPACE.parent / "sandbox_jobs")
     BACKEND = a.sandbox
     sandbox.PLUGIN_DIRS = [str(Path(d).expanduser()) for d in a.plugin]

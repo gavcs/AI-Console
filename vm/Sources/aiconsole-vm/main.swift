@@ -16,12 +16,16 @@
 //                    [--workspace DIR] [--share DIR]... [--layer FILE] [--env NAME=VALUE]... [--memory MB] [--cpus N]
 //                    [--timeout SECONDS] [--network] [--uid N] [--gid N] [--cap NAME]...
 //                    [--platform linux/amd64] [--rosetta] [--status FILE]
+//                    [--socket HOST_PATH:GUEST_PATH]... [--ro-share HOST_DIR:GUEST_DIR]...
 //                    -- PROGRAM [ARGS...]
 //       --root      where images and their unpacked file systems are kept
 //       --kernel    the Linux kernel (vmlinux) to boot
 //       --init      the init image (vminitd), e.g. ghcr.io/apple/containerization/vminit:0.60.1
 //       --image     the image to run in, e.g. docker.io/library/python:3.13-slim
 //       --workdir   the program's working folder in the VM, e.g. /workspace
+//       --socket    a Unix socket on this Mac relayed into the VM at GUEST_PATH (anyone in the
+//                   VM may connect): how a box whose network has a scope reaches QwO's proxy
+//       --ro-share  a folder of this Mac shared in at GUEST_DIR, read-only
 //       --workspace the folder of this Mac shared in at --workdir, read-write
 //                   (without it, the folder --workdir names, at its own path)
 //       --share     a folder of this Mac shared in at the same path, read-write
@@ -68,6 +72,8 @@ struct Options {
     var workdir = ""
     var workspace = ""
     var shares: [String] = []
+    var roShares: [(String, String)] = []
+    var sockets: [(String, String)] = []
     var env: [String] = []
     var memoryMB: UInt64 = 2048
     var cpus = 2
@@ -106,6 +112,12 @@ func parse(_ args: [String]) -> Options {
         case "--workdir": o.workdir = value()
         case "--workspace": o.workspace = value()
         case "--share": o.shares.append(value())
+        case "--ro-share", "--socket":
+            let pair = value()
+            guard let colon = pair.firstIndex(of: ":"), colon != pair.startIndex,
+                  pair.index(after: colon) != pair.endIndex else { fail("\(a) needs HOST:GUEST") }
+            let item = (String(pair[..<colon]), String(pair[pair.index(after: colon)...]))
+            if a == "--socket" { o.sockets.append(item) } else { o.roShares.append(item) }
         case "--env": o.env.append(value())
         case "--memory": o.memoryMB = UInt64(value()) ?? o.memoryMB
         case "--cpus": o.cpus = Int(value()) ?? o.cpus
@@ -310,6 +322,14 @@ func run(_ o: Options) async -> Int32 {
                                         destination: o.workdir))
             for dir in Set(o.shares) where dir != o.workdir {
                 config.mounts.append(.share(source: dir, destination: dir))
+            }
+            for (host, guest) in o.roShares {
+                config.mounts.append(.share(source: host, destination: guest, options: ["ro"]))
+            }
+            for (host, guest) in o.sockets {
+                config.sockets.append(UnixSocketConfiguration(
+                    source: URL(fileURLWithPath: host), destination: URL(fileURLWithPath: guest),
+                    permissions: FilePermissions(rawValue: 0o777), direction: .into))
             }
             if o.network {
                 // Virtualization's own NAT (no entitlement beyond virtualization, unlike vmnet):

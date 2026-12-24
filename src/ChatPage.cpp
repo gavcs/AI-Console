@@ -2426,6 +2426,12 @@ void ChatPage::drawRunCode() {
         QStringList what;
         if (g.value("network").toBool())
             what << QStringLiteral("the network");
+        else if (!g.value("hosts").toArray().isEmpty()) {
+            QStringList hosts;
+            for (const QJsonValue &v : g.value("hosts").toArray())
+                hosts << v.toString();
+            what << QStringLiteral("the network to ") + hosts.join(QStringLiteral(", "));
+        }
         if (g.value("root").toBool())
             what << QStringLiteral("root");
         for (const QJsonValue &v : g.value("powers").toArray())
@@ -3252,6 +3258,14 @@ void ChatPage::answerApproval(const QString &id, bool allow, Grant grant) {
                                 ? before.value("granted").toObject() : QJsonObject();
             const QJsonObject &req = run->request;
             g["network"] = g.value("network").toBool() || req.value("network").toBool();
+            // A network scope's hosts add up; once the network everywhere is allowed, they don't matter.
+            QStringList hosts;
+            for (const QJsonValue &v : g.value("hosts").toArray())
+                hosts << v.toString();
+            for (const QJsonValue &v : req.value("hosts").toArray())
+                if (!hosts.contains(v.toString()))
+                    hosts << v.toString();
+            g["hosts"] = QJsonArray::fromStringList(g.value("network").toBool() ? QStringList() : hosts);
             g["root"] = g.value("root").toBool() || req.value("root").toBool();
             QStringList powers;
             for (const QJsonValue &v : g.value("powers").toArray())

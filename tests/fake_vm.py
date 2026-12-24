@@ -59,6 +59,8 @@ if args[:1] == ["fetch-kernel"]:
 
 if args[:1] == ["run"]:
     cmd = args[args.index("--") + 1:]
+    if cmd[:1] and cmd[0].endswith("/netfwd-linux-arm64") and cmd[3:4] == ["--"]:
+        cmd = cmd[4:]                          # netfwd is a Linux program: the run goes on without it here
     env = {"PATH": os.environ.get("PATH", "")}
     for i, a in enumerate(args):
         if a == "--env":

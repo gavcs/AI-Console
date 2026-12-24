@@ -497,7 +497,25 @@ still waiting for you; a reopened chat shows earlier prompts' runs folded.
 
 - **Always for this chat** lets later runs that ask for no more than this one
   go ahead without asking: Always on a run with the network grants the
-  network, on one with `net_raw` grants that power, and so on.
+  network, on one with `net_raw` grants that power, on one with a network
+  scope grants those hosts, and so on.
+
+**Network scope.** A run can ask for only the hosts it needs (`pypi.org`,
+`*.pythonhosted.org`, `github.com:22`, `10.0.0.0/24`) instead of the whole
+network, and the model is asked to. Its card lists them. The run then gets no
+network of its own, only QwO's proxy on this Mac, which lets HTTP and HTTPS
+(and anything sent through `CONNECT`) reach those hosts and refuses the rest.
+The proxy looks names up itself and refuses one that points at this Mac or
+your local network unless the scope names that address. `*.name` is the name
+and everything under it; ports are 80 and 443 unless the entry names others.
+Every connection, reached or refused, is in the run's report ("network:
+reached pypi.org (3); refused example.com (1)") and in the chat's
+`network.jsonl` beside its workspace. Programs that ignore `HTTP_PROXY`
+(`nmap`, `ssh`, raw sockets) reach nothing under a scope. It works in Seatbelt
+and Apple containers; Docker isn't there yet, so a scoped run there says so
+(ask for no network, or for all of it). In an Apple container, the proxy's
+socket is relayed into the box, where `netfwd` (vm/netfwd, a small static
+Linux program) serves it on 127.0.0.1:3128.
 - **Allow all** (on a card, or on the Chat tab) lets every run go ahead,
   whatever it asks for. Each still shows on the Runs tab with what it ran with.
 - Either way, two kinds of run always ask: one that wants a folder of yours,
@@ -662,9 +680,9 @@ What a run can do:
   `read_file`, which need no approval. **Show workspace** opens it in Finder;
 - nothing else of yours: your home folder, `~/.ssh`, `~/.codex`, the
   keychains and your documents can't be read, nor their names listed;
-- no network, unless you allowed it for that run (then the internet and your
-  local network, including services on this Mac that listen on all its
-  addresses);
+- no network, unless you allowed it for that run: either only the hosts the
+  run names (a **network scope**, below), or the internet and your local
+  network, including services on this Mac that listen on all its addresses;
 - one folder of yours, read and write, if you allowed it for that run (never
   your whole home folder, nor anything above it).
 

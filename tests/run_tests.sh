@@ -255,6 +255,12 @@ if "$PYTHON" "$TESTS/sandbox_checks.py" "$ROOT" "$TMP/sandbox" > "$TMP/sandbox_c
 then ok "$(grep -c '^  ok' "$TMP/sandbox_checks.log") code runner checks (nothing outside its workspace, no network, limits; every run approved)"
 else bad "code runner checks"; grep -E "FAILED|Error|error" "$TMP/sandbox_checks.log" | head -10; fi
 
+echo "== code runner: network scope and its proxy =="
+mkdir -p "$TMP/netscope"
+if "$PYTHON" "$TESTS/netscope_checks.py" "$ROOT" "$TMP/netscope" > "$TMP/netscope_checks.log" 2>&1
+then ok "$(grep -c '^  ok' "$TMP/netscope_checks.log") network scope checks (hosts in scope reached, the rest refused and logged)"
+else bad "network scope checks"; grep -E "FAILED|Error|error" "$TMP/netscope_checks.log" | head -10; fi
+
 echo "== plugins: the Python library (sdk/python) =="
 mkdir -p "$TMP/sdk"
 if "$PYTHON" "$TESTS/sdk_checks.py" "$ROOT" "$TMP/sdk" > "$TMP/sdk_checks.log" 2>&1

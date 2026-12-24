@@ -9,6 +9,7 @@
 #include <QListWidget>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QVBoxLayout>
 
 #include "PanelView.h"
@@ -30,8 +31,8 @@ QString status(const pluginindex::Entry &e, QString *button) {
         return QStringLiteral("not installed");
     }
     if (p.origin == QLatin1String("development")) {
-        *button = QString();
-        return QStringLiteral("in development here (%1)").arg(p.m.version);
+        *button = QStringLiteral("Switch to %1").arg(best->version);
+        return QStringLiteral("you have a development copy (%1); switching keeps its folder").arg(p.m.version);
     }
     if (plugins::compareVersions(best->version, p.m.version) > 0) {
         *button = QStringLiteral("Update to %1").arg(best->version);
@@ -102,7 +103,13 @@ PluginBrowser::PluginBrowser(PluginsPanel *panel, QWidget *parent) : QDialog(par
     v->addWidget(m_state);
     v->addWidget(m_list, 1);
     v->addLayout(buttons);
-    v->addWidget(m_details, 1);
+    auto *scroll = new QScrollArea;             // a long description scrolls
+    scroll->setObjectName("browserScroll");
+    scroll->setWidget(m_details);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    v->addWidget(scroll, 1);
     v->addWidget(m_daily);
     v->addWidget(close);
     reload();

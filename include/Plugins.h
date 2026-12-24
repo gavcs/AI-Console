@@ -417,11 +417,15 @@ struct Plugin {
     QString  sha256;            // of the archive it was installed from
     QJsonArray granted;         // the permissions you allowed it
     QString  installed;         // when (a reinstall of the same version is another program)
+    QString  recordedVersion;   // the version you installed (a development folder may have moved on since)
+    bool     asksMore = false;  // off only because it asks for more than you allowed
     bool usable() const { return on && problem.isEmpty(); }
 };
 
 // Every plugin: those that come with the app, then those installed, by id. `full`: read every
 // installed file again rather than trusting what was read before (see cachedSha256).
+inline QString permissionText(const QJsonObject &p);
+
 inline QList<Plugin> all(bool full = false) {
     QList<Plugin> out;
     const QJsonObject record = readRecord();
@@ -452,6 +456,7 @@ inline QList<Plugin> all(bool full = false) {
         p.sha256 = r.value("sha256").toString();
         p.granted = r.value("granted").toArray();
         p.installed = r.value("installed").toString();
+        p.recordedVersion = r.value("version").toString();
         if (ids.contains(it.key()) || !idPattern().match(it.key()).hasMatch())
             continue;
         if (!readManifest(p.dir, &p.m, &p.problem)) {
@@ -486,11 +491,15 @@ inline QList<Plugin> all(bool full = false) {
         }
         if (p.problem.isEmpty()) {
             // Asking for more than you allowed it (a development plugin can change its manifest).
+            QStringList more;
             for (const QJsonValue &perm : p.m.permissions)
-                if (!p.granted.contains(perm)) {
-                    p.problem = QStringLiteral("it now asks for more than you allowed it: install it again");
-                    break;
-                }
+                if (!p.granted.contains(perm))
+                    more << permissionText(perm.toObject());
+            if (!more.isEmpty()) {
+                p.problem = QStringLiteral("it now asks for more than you allowed (it %1): it is off until you "
+                                           "allow that").arg(more.join(QStringLiteral("; it ")));
+                p.asksMore = true;
+            }
         }
         ids << it.key();
         out << p;
@@ -756,11 +765,9 @@ struct Changes {
     bool any() const { return !newPermissions.isEmpty() || !goneContributions.isEmpty() || !newContributions.isEmpty(); }
 };
 
-inline QString permissionText(const QJsonObject &p);
-
 inline Changes changes(const Plugin &old, const Manifest &now) {
     Changes ch;
-    ch.fromVersion = old.m.version;
+    ch.fromVersion = old.recordedVersion.isEmpty() ? old.m.version : old.recordedVersion;
     for (const QJsonValue &p : now.permissions)
         if (!old.granted.contains(p))
             ch.newPermissions << permissionText(p.toObject());
@@ -798,11 +805,26 @@ inline bool install(const Candidate &c, QString *error) {
     r["version"] = c.m.version;
     r["source"] = c.m.source;
     r["origin"] = c.origin;
-    r["on"] = had && existing.on && existing.problem.isEmpty();
+    // Installing again what asked for more allows it: it stays on if it was on.
+    r["on"] = had && existing.on && (existing.problem.isEmpty() || (existing.asksMore && c.origin == existing.origin));
     r["granted"] = c.m.permissions;
     r["installed"] = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
     if (c.origin == QLatin1String("development")) {
         r["path"] = c.dir;
+        // Switching from the installed copy: it's kept, so Go back a version returns to it.
+        const QString target = installDir() + '/' + c.m.id;
+        const QString previous = installDir() + QStringLiteral("/.previous/") + c.m.id;
+        if (had && existing.origin == QLatin1String("installed") && QFileInfo::exists(target)) {
+            QDir().mkpath(installDir() + QStringLiteral("/.previous"));
+            QDir(previous).removeRecursively();
+            if (!QDir().rename(target, previous)) {
+                *error = QStringLiteral("could not set the installed copy aside");
+                return false;
+            }
+            QJsonObject before = list.value(c.m.id).toObject();
+            before.remove("previous");
+            r["previous"] = before;
+        }
     } else {
         const QString target = installDir() + '/' + c.m.id;
         const QString previous = installDir() + QStringLiteral("/.previous/") + c.m.id;
@@ -889,18 +911,27 @@ inline bool goBack(const QString &id, QString *error) {
         return false;
     }
     const QString current = installDir() + '/' + id, previous = installDir() + QStringLiteral("/.previous/") + id;
-    const QString swap = previous + QStringLiteral(".swap");
-    QDir(swap).removeRecursively();
-    if (!QDir().rename(current, swap) || !QDir().rename(previous, current) || !QDir().rename(swap, previous)) {
-        *error = QStringLiteral("could not swap the two versions");
-        return false;
-    }
     QJsonObject record = readRecord();
     QJsonObject list = record.value("plugins").toObject();
     QJsonObject now = list.value(id).toObject();
     QJsonObject before = now.value("previous").toObject();
     now.remove("previous");
-    before["previous"] = now;
+    if (now.value("origin").toString() == QLatin1String("development")) {
+        // From a development folder back to the installed copy: the folder is left alone, and is
+        // nothing to keep here (pick it again to go back to it).
+        if (!QDir().rename(previous, current)) {
+            *error = QStringLiteral("could not put the installed copy back");
+            return false;
+        }
+    } else {
+        const QString swap = previous + QStringLiteral(".swap");
+        QDir(swap).removeRecursively();
+        if (!QDir().rename(current, swap) || !QDir().rename(previous, current) || !QDir().rename(swap, previous)) {
+            *error = QStringLiteral("could not swap the two versions");
+            return false;
+        }
+        before["previous"] = now;
+    }
     before["on"] = now.value("on");
     list[id] = before;
     record["plugins"] = list;

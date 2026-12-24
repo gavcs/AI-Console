@@ -50,5 +50,7 @@ private:
     QLineEdit      *m_python   = nullptr;
     QLineEdit      *m_claude   = nullptr;
     QLineEdit      *m_scripts  = nullptr;
+    QCheckBox      *m_checkUpdates = nullptr;
+    QCheckBox      *m_autoUpdate   = nullptr;
     AppSettings     m_result;
 };

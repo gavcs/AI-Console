@@ -13,7 +13,7 @@
 #include <QStringList>
 #include <algorithm>
 
-#define AI_CONSOLE_VERSION "0.2.0"
+#define AI_CONSOLE_VERSION "0.2.1"
 
 // ---------------------------------------------------------------------------
 // What differs from one machine to the next: which providers answer (Claude
@@ -75,6 +75,8 @@ struct AppSettings {
     QStringList sandboxExtras;      // switches turned on (Settings → Sandbox; Contributions.h): "intel",
                                     // "cpus", "windows" ...; none until the user turns one on
     bool        setupDone = false;   // the first-run setup window was finished (or skipped)
+    bool        checkUpdates = true;  // ask GitHub once a day whether a newer QwO is out (AppUpdate.h)
+    bool        autoUpdate = false;   // and, if one is, download and prepare it; it goes in place at quit
 };
 
 namespace settings {
@@ -231,6 +233,10 @@ inline AppSettings load() {
     text("scriptsDir", &s.scriptsDir);
     text("theme", &s.theme);
     text("appearance", &s.appearance);
+    if (o.contains("checkUpdates"))
+        s.checkUpdates = o["checkUpdates"].toBool(true);
+    if (o.contains("autoUpdate"))
+        s.autoUpdate = o["autoUpdate"].toBool(false);
     if (o.contains("recentHours"))
         s.recentHours = qBound(0, o["recentHours"].toInt(24), 24 * 30);
     // The app's own sandboxes, or a plugin's (its backend's id: Contributions.h sandboxBackends()).
@@ -296,6 +302,8 @@ inline bool save(const AppSettings &s, QString *error = nullptr) {
                         {"recentHours", s.recentHours},
                         {"sandbox", s.sandbox},
                         {"sandboxExtras", QJsonArray::fromStringList(s.sandboxExtras)},
+                        {"checkUpdates", s.checkUpdates},
+                        {"autoUpdate", s.autoUpdate},
                         {"setupDone", s.setupDone}};
     QSaveFile f(path());
     // API keys are in this file: readable by you only.

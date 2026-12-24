@@ -82,8 +82,30 @@ a model server.
 
 A release that is not notarized by Apple opens with a warning the first time:
 macOS says it cannot check the app for malicious software. Open it anyway
-from **System Settings → Privacy & Security → Open Anyway** (or Control-click
-the app, **Open**), once.
+from **System Settings → Privacy & Security → Open Anyway**, once.
+
+### Updating
+
+Once a day QwO asks GitHub for its newest release (never a draft or a
+pre-release), sending nothing but the request; **QwO → Check for Updates…**
+asks at any time. When one is out, a line at the top of the window says so,
+with **What's new** and **Update**. Updating:
+
+1. downloads the new DMG and the release's `SHA256SUMS` into the data folder's
+   `updates/`, and checks the DMG's SHA-256;
+2. opens the DMG read-only, copies QwO out beside the app you have, and checks
+   its signature, its bundle id and its version (and, once QwO is signed with a
+   Developer ID, that it's from the same developer);
+3. when you quit (or **Restart now**), puts it in place of the old one. The
+   old one is kept until the new one has started, and with Restart now it is
+   put back if the new one doesn't start.
+
+**Settings → Programs and folders** has "Check once a day for a newer QwO" (on)
+and "Install updates automatically" (off: on, steps 1 and 2 happen by
+themselves and step 3 at quit). QwO can't update itself when it runs from its
+disk image, from macOS's temporary copy (App Translocation: move it to
+Applications first) or from a folder you can't write to; it says so and offers
+the releases page. A development build doesn't update itself.
 
 ## Quick start (from source)
 
@@ -885,6 +907,7 @@ folder the first time the app starts (nothing already there is overwritten).
 | `model_traits.json` | What the app has learned about how a model marks its reasoning. |
 | `vm/` | Apple containers: their kernel, and `store/` (the images they have fetched, and the init image unpacked). Delete it to free the space; Set up fetches the kernel again. |
 | `runtime/` | The Python the app downloaded on first run (with the MCP client). Delete it and the setup window can fetch it again. |
+| `updates/` | Updating QwO: when it last asked GitHub, a download in progress, `update.log` (what the updater did) and the updater itself. Safe to delete while no update is under way. |
 | `session.json`, `script_session.json`, `delegate.json`, `claude_mcp.json`, `claude_workspace/` | Working files for the session in progress (`delegate.json` holds the workers' addresses and keys). |
 
 
@@ -1048,7 +1071,11 @@ its code is.
 - **Installing a newer version** says what it asks for that's new, and keeps
   the version it replaces: **Go back a version** puts that back.
 - **Install for development…** uses a plugin from its folder, unpinned, so
-  your changes show at once.
+  your changes show at once. Installing it allows what it asks for; if its
+  `plugin.json` later asks for more, it is turned off, the list names what it
+  asks for, and **Allow what it asks for…** shows its install page again.
+  Browse plugins offers **Switch to** the index's version of a plugin you have
+  a development copy of: your folder is left alone.
 - **Remove** deletes its files; its storage (`plugin-data/<id>/` in the data
   folder) is kept unless you untick that.
 

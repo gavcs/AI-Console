@@ -27,7 +27,9 @@
 #include <QVBoxLayout>
 #include <algorithm>
 
+#include "AppUpdate.h"
 #include "ChatPage.h"
+#include "UpdateBar.h"
 #include "PluginHost.h"
 #include "PluginIndex.h"
 #include "Commands.h"
@@ -87,6 +89,10 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
         PluginHost::instance().sync();
         m_chat->refreshPlugins();
         checkPluginUpdates();
+        // A newer QwO: asked for once a day, unless turned off (Settings → Programs and folders).
+        if (qEnvironmentVariableIsEmpty("AI_CONSOLE_NO_UPDATE_CHECK") && settings::current().checkUpdates &&
+            appupdate::dueForCheck())
+            AppUpdater::instance().check(false);
     });
     m_scriptGen = new ProcessPage;
     m_scriptRun = new ProcessPage;
@@ -210,8 +216,17 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
 
     row->addWidget(sidebar);
     row->addWidget(m_rail);
-    row->addWidget(m_pages, 1);
+    // The pages, with the line about updating QwO above them when there is one.
+    auto *pagesColumn = new QWidget;
+    auto *pc = new QVBoxLayout(pagesColumn);
+    pc->setContentsMargins(0, 0, 0, 0);
+    pc->setSpacing(0);
+    m_updateBar = new UpdateBar;
+    pc->addWidget(m_updateBar);
+    pc->addWidget(m_pages, 1);
+    row->addWidget(pagesColumn, 1);
     setCentralWidget(central);
+    m_updateBar->say(appupdate::startUp(QStringLiteral(AI_CONSOLE_VERSION), appupdate::runningBundle()));
 
     connect(m_launch, &LaunchPage::serverPageRequested, this, &MainWindow::showServerPage);
     connect(m_launch, &LaunchPage::toolPageRequested,   this, &MainWindow::showToolPage);
@@ -302,6 +317,9 @@ void MainWindow::buildMenus() {
     prefs->setMenuRole(QAction::PreferencesRole);
     QAction *about = file->addAction("About QwO", this, &MainWindow::showAbout);
     about->setMenuRole(QAction::AboutRole);
+    QAction *updates = file->addAction("Check for Updates…", this, [] { AppUpdater::instance().check(true); });
+    updates->setObjectName("checkForUpdates");
+    updates->setMenuRole(QAction::ApplicationSpecificRole);
 
     QMenu *view = menuBar()->addMenu("View");
     m_sidebarAction = view->addAction("Hide Sidebar", this, [this] { setSidebarHidden(m_sidebar->isVisible()); });
@@ -502,6 +520,7 @@ void MainWindow::shutdown() {
         return;
     m_shutDown = true;
 
+    AppUpdater::instance().installOnQuit();   // a prepared update goes in place once the app has quit
     m_chat->stopAgent();
     PluginHost::instance().stopAll();      // app.quitting, then each plugin's program is stopped
     m_scriptGen->stop();

@@ -143,6 +143,20 @@ SettingsDialog::SettingsDialog(const AppSettings &current, QWidget *parent) : QD
                          "your own, choose a Python that has them (and the mcp package).")));
     programForm->addRow("Claude Code:", withBrowse(m_claude, this, false));
     programForm->addRow("Scripts folder:", withBrowse(m_scripts, this, true));
+    m_checkUpdates = new QCheckBox("Check once a day for a newer QwO");
+    m_checkUpdates->setObjectName("checkUpdates");
+    m_checkUpdates->setChecked(current.checkUpdates);
+    m_autoUpdate = new QCheckBox("Install updates automatically");
+    m_autoUpdate->setObjectName("autoUpdate");
+    m_autoUpdate->setChecked(current.autoUpdate);
+    m_autoUpdate->setEnabled(current.checkUpdates);
+    connect(m_checkUpdates, &QCheckBox::toggled, m_autoUpdate, &QWidget::setEnabled);
+    programForm->addRow("Updates:", m_checkUpdates);
+    programForm->addRow(QString(), m_autoUpdate);
+    programForm->addRow(QString(), hint("Asks GitHub for QwO's newest release, sending nothing but the request. "
+                                        "Automatically, the new version is downloaded and checked in the "
+                                        "background, and put in place when you quit. QwO → Check for Updates… "
+                                        "asks at any time."));
     m_sandbox = new QComboBox;
     m_sandbox->setObjectName("sandboxChoice");
     // Not as wide as its longest entry (a plugin's can be long): its label keeps its room.
@@ -426,6 +440,8 @@ void SettingsDialog::accept() {
     m_result.python     = m_python->text().trimmed().isEmpty() ? QStringLiteral("python3") : m_python->text().trimmed();
     m_result.claude     = m_claude->text().trimmed();
     m_result.scriptsDir = m_scripts->text().trimmed();
+    m_result.checkUpdates = m_checkUpdates->isChecked();
+    m_result.autoUpdate   = m_autoUpdate->isChecked();
     m_result.theme      = pickedTheme();
     m_result.appearance = m_appearance->currentData().toString();
     m_result.recentHours = m_recentHours->value();

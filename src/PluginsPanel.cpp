@@ -1,12 +1,15 @@
 #include "PluginsPanel.h"
 
 #include <QCheckBox>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QFileDialog>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QListWidget>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QSignalBlocker>
 #include <QVBoxLayout>
 
@@ -16,6 +19,9 @@
 #include <QDoubleSpinBox>
 #include <QFormLayout>
 #include <QLineEdit>
+#include <QScreen>
+#include <QTextBrowser>
+#include <QTextDocument>
 #include <QUrl>
 
 #include "Contributions.h"
@@ -44,7 +50,7 @@ QString list(const QStringList &items) {
 
 // What a plugin is, in words: shared by the install page and the details under the list.
 QString about(const plugins::Manifest &m) {
-    QString html = QStringLiteral("<b>%1</b> %2 · by %3 · %4<br>%5<br>Source: <a href=\"%6\">%6</a>")
+    QString html = QStringLiteral("<p><b>%1</b> %2 · by %3 · %4<br>%5<br>Source: <a href=\"%6\">%6</a></p>")
                        .arg(esc(m.name), esc(m.version), esc(m.author), esc(m.license), esc(m.description), esc(m.source));
     QStringList gives, asks, needs;
     for (const plugins::Contribution &c : m.contributions)
@@ -81,22 +87,58 @@ QString PluginsPanel::installPage(const plugins::Candidate &c, const plugins::Pl
         html += QStringLiteral("<p>%1</p>").arg(esc(from));
     if (!c.error.isEmpty())
         return QStringLiteral("<b>This can't be installed:</b> %1").arg(esc(c.error));
-    if (installed) {
+    if (installed && installed->origin == QLatin1String("development") && c.origin != installed->origin) {
+        html += QStringLiteral("<p><b>Switch</b> from your development copy (%1, used from %2) to this version. "
+                               "Your folder is left where it is, and the plugin's data and settings are kept.</p>")
+                    .arg(esc(installed->m.version), esc(QDir::toNativeSeparators(installed->dir)));
+    } else if (installed && installed->origin == QLatin1String("installed") && c.origin == QLatin1String("development")) {
+        html += QStringLiteral("<p><b>Switch</b> from the installed copy (%1) to your development folder: it is used "
+                               "from %2, so changes you make show at once, and it isn't pinned. The installed copy "
+                               "is kept: <b>Go back a version</b> returns to it.</p>")
+                    .arg(esc(installed->m.version), esc(QDir::toNativeSeparators(c.dir)));
+        const QStringList more = plugins::changes(*installed, c.m).newPermissions;
+        if (!more.isEmpty())
+            html += QStringLiteral("<p><b>⚠ It asks for more than before:</b>%1</p>").arg(list(more));
+        html += QStringLiteral("<hr>");
+    } else if (installed && installed->origin == QLatin1String("development")) {
+        // The same development folder picked again (or Allow): it's about what it may do now.
         const plugins::Changes ch = plugins::changes(*installed, c.m);
-        html += QStringLiteral("<p><b>Update</b> from %1 to %2.").arg(esc(ch.fromVersion), esc(c.m.version));
+        html += QStringLiteral("<p>You use <b>%1</b> from %2.").arg(esc(c.m.name), esc(QDir::toNativeSeparators(c.dir)));
+        if (ch.fromVersion != c.m.version)
+            html += QStringLiteral(" Its folder now has %1 (you installed %2).").arg(esc(c.m.version), esc(ch.fromVersion));
+        html += QStringLiteral("</p>");
         if (!ch.newPermissions.isEmpty())
-            html += QStringLiteral("<br><b>⚠ It asks for more than before:</b>%1").arg(list(ch.newPermissions));
+            html += QStringLiteral("<p><b>⚠ It now asks for more than you allowed:</b>%1<b>Allow</b> lets it do "
+                                   "that; until then it stays off.</p>").arg(list(ch.newPermissions));
+        else
+            html += QStringLiteral("<p>It asks for nothing you haven't allowed.</p>");
         if (!ch.newContributions.isEmpty())
-            html += QStringLiteral("<br>New:%1").arg(list(ch.newContributions));
+            html += QStringLiteral("<p>New:%1</p>").arg(list(ch.newContributions));
         if (!ch.goneContributions.isEmpty())
-            html += QStringLiteral("<br>No longer has:%1").arg(list(ch.goneContributions));
+            html += QStringLiteral("<p>No longer has:%1</p>").arg(list(ch.goneContributions));
+        html += QStringLiteral("<hr>");
+    } else if (installed) {
+        const plugins::Changes ch = plugins::changes(*installed, c.m);
+        if (ch.fromVersion == c.m.version)
+            html += QStringLiteral("<p><b>Install</b> %1 again.").arg(esc(c.m.version));
+        else
+            html += QStringLiteral("<p><b>Update</b> from %1 to %2.").arg(esc(ch.fromVersion), esc(c.m.version));
         if (!ch.any())
             html += QStringLiteral(" It asks for nothing new.");
         html += QStringLiteral(" The version it replaces is kept, to go back to.</p>");
+        if (!ch.newPermissions.isEmpty())
+            html += QStringLiteral("<p><b>⚠ It asks for more than before:</b>%1</p>").arg(list(ch.newPermissions));
+        if (!ch.newContributions.isEmpty())
+            html += QStringLiteral("<p>New:%1</p>").arg(list(ch.newContributions));
+        if (!ch.goneContributions.isEmpty())
+            html += QStringLiteral("<p>No longer has:%1</p>").arg(list(ch.goneContributions));
+        html += QStringLiteral("<hr>");
     }
     html += about(c.m);
     if (!clash.isEmpty())
         html += QStringLiteral("<p><b>This can't be installed:</b> %1.</p>").arg(esc(clash));
+    else if (c.origin == QLatin1String("development") && installed)
+        ;                                           // the top of the page already says where it's used from
     else if (c.origin == QLatin1String("development"))
         html += QStringLiteral("<p>Installed for development: it stays in %1 and is used from there, so changes "
                                "you make show at once. It isn't pinned.</p>").arg(esc(QDir::toNativeSeparators(c.dir)));
@@ -140,7 +182,17 @@ PluginsPanel::PluginsPanel(QWidget *parent) : QWidget(parent) {
                             "releases page");
     auto *fromFolder = new QPushButton("Install for development…");
     fromFolder->setObjectName("installFolder");
-    fromFolder->setToolTip("A plugin you are writing: used from its folder, not pinned");
+    fromFolder->setToolTip("A plugin you are writing: used from its folder, not pinned. Its install page "
+                           "shows what it asks for, and installing allows that. When it asks for more later, "
+                           "it is off until you allow that too.");
+    m_allow = new QPushButton("Allow what it asks for…");
+    m_allow->setObjectName("allowPlugin");
+    m_allow->setToolTip("Shows its install page again, with what it asks for now");
+    connect(m_allow, &QPushButton::clicked, this, [this] {
+        plugins::Plugin p;
+        if (plugins::find(selectedId(), &p) && p.origin == QLatin1String("development"))
+            offer(plugins::stageFolder(p.dir));
+    });
     m_goBack = new QPushButton("Go back a version");
     m_goBack->setObjectName("goBackPlugin");
     m_remove = new QPushButton("Remove");
@@ -217,22 +269,42 @@ PluginsPanel::PluginsPanel(QWidget *parent) : QWidget(parent) {
         changed();
     });
 
-    auto *buttons = new QHBoxLayout;
-    buttons->addWidget(browse);
-    buttons->addWidget(fromArchive);
-    buttons->addWidget(fromFolder);
-    buttons->addStretch(1);
-    buttons->addWidget(m_showLog);
-    buttons->addWidget(m_goBack);
-    buttons->addWidget(m_remove);
+    // Two rows: getting plugins, then what to do with the one selected (one row cut their text off).
+    auto *getting = new QHBoxLayout;
+    getting->addWidget(browse);
+    getting->addWidget(fromArchive);
+    getting->addWidget(fromFolder);
+    getting->addStretch(1);
+    auto *selected = new QHBoxLayout;
+    selected->addWidget(m_allow);
+    selected->addWidget(m_showLog);
+    selected->addWidget(m_goBack);
+    selected->addWidget(m_remove);
+    selected->addStretch(1);
+
+    // The selected plugin's details, program and settings scroll together: a plugin can say a lot.
+    auto *page = new QWidget;
+    page->setObjectName("pluginPage");
+    auto *pv = new QVBoxLayout(page);
+    pv->setContentsMargins(0, 0, 6, 0);
+    pv->addWidget(m_program);
+    pv->addWidget(m_details);
+    pv->addWidget(m_settings);
+    pv->addStretch(1);
+    auto *scroll = new QScrollArea;
+    scroll->setObjectName("pluginScroll");
+    scroll->setWidget(page);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+
     auto *v = new QVBoxLayout(this);
     v->setContentsMargins(0, 0, 0, 0);
     v->addWidget(intro);
     v->addWidget(m_list);
-    v->addLayout(buttons);
-    v->addWidget(m_program);
-    v->addWidget(m_details);
-    v->addWidget(m_settings, 1, Qt::AlignTop);
+    v->addLayout(getting);
+    v->addLayout(selected);
+    v->addWidget(scroll, 1);
     refresh();
 }
 
@@ -274,7 +346,11 @@ void PluginsPanel::showDetails() {
     const bool found = !id.isEmpty() && plugins::find(id, &p);
     m_remove->setEnabled(found && p.origin != QLatin1String("app"));
     m_goBack->setEnabled(found && plugins::hasPrevious(id));
+    m_goBack->setText(found && p.origin == QLatin1String("development") && plugins::hasPrevious(id)
+                          ? QStringLiteral("Back to the installed copy")
+                          : QStringLiteral("Go back a version"));
     m_showLog->setVisible(found && QFileInfo::exists(PluginHost::instance().logPath(id)));
+    m_allow->setVisible(found && p.origin == QLatin1String("development") && !p.problem.isEmpty());
     m_program->setVisible(found && p.m.hasProgram());
     if (found && p.m.hasProgram())
         m_program->setText(QStringLiteral("Its program: %1").arg(PluginHost::instance().status(id)));
@@ -382,17 +458,50 @@ bool PluginsPanel::offer(const plugins::Candidate &c, const QString &from) {
     QString clash = c.error.isEmpty() ? contrib::clash(c.m) : QString();
     if (update && installed.origin == QLatin1String("app"))
         clash = QStringLiteral("a plugin with this id comes with the app");
-    QMessageBox page(QMessageBox::NoIcon, update ? "Update plugin" : "Install plugin",
-                     installPage(c, update ? &installed : nullptr, clash, from), QMessageBox::NoButton, this);
+    const bool fromDevelopment = update && installed.origin == QLatin1String("development");
+    const bool switching = update && installed.origin != QLatin1String("app") && c.origin != installed.origin;
+    const bool again = fromDevelopment && !switching;
+    const bool allowing = again && !plugins::changes(installed, c.m).newPermissions.isEmpty();
+    const QString title = switching                  ? QStringLiteral("Switch plugin")
+                          : again                    ? QStringLiteral("Install plugin again")
+                          : update                   ? QStringLiteral("Update plugin")
+                                                     : QStringLiteral("Install plugin");
+    // A window of its own, not a message box: the page can be long, so it scrolls and can be resized.
+    QDialog page(this);
     page.setObjectName("pluginInstallPage");
-    page.setTextFormat(Qt::RichText);
+    page.setWindowTitle(title);
+    page.setSizeGripEnabled(true);
+    auto *text = new QTextBrowser;
+    text->setObjectName("pluginInstallText");
+    text->setOpenExternalLinks(true);
+    text->document()->setIndentWidth(18);
+    text->document()->setDocumentMargin(10);
+    text->setHtml(installPage(c, update ? &installed : nullptr, clash, from));
+    auto *buttons = new QDialogButtonBox;
     QPushButton *yes = nullptr;
-    if (c.error.isEmpty() && clash.isEmpty())
-        yes = page.addButton(update ? "Update" : "Install", QMessageBox::AcceptRole);
-    page.addButton(yes ? QMessageBox::Cancel : QMessageBox::Close);
-    page.exec();
+    if (c.error.isEmpty() && clash.isEmpty()) {
+        yes = buttons->addButton(switching  ? "Switch"
+                                 : allowing ? "Allow"
+                                 : again    ? "Install again"
+                                 : update   ? "Update"
+                                            : "Install",
+                                 QDialogButtonBox::AcceptRole);
+        yes->setDefault(true);
+        buttons->addButton(QDialogButtonBox::Cancel);
+    } else {
+        buttons->addButton(QDialogButtonBox::Close);
+    }
+    connect(buttons, &QDialogButtonBox::accepted, &page, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &page, &QDialog::reject);
+    auto *layout = new QVBoxLayout(&page);
+    layout->addWidget(text, 1);
+    layout->addWidget(buttons);
+    page.setMinimumSize(380, 260);
+    const QRect room = screen() ? screen()->availableGeometry() : QRect(0, 0, 1200, 900);
+    page.resize(qMin(600, room.width() - 80), qMin(640, room.height() * 4 / 5));
+    const bool accepted = page.exec() == QDialog::Accepted;
     bool done = false;
-    if (yes && page.clickedButton() == yes) {
+    if (yes && accepted) {
         QString why;
         done = plugins::install(c, &why);
         if (!done)

@@ -340,7 +340,11 @@ write outside the workspace, limits ignored), and one that fails isn't offered.
 - a release archive (`.zip`, `.tar.gz`, `.tar.xz`) you downloaded: the app
   shows its SHA-256 and installs it only if you say yes;
 - a folder on this Mac, for development: it stays where it is, isn't pinned,
-  and is marked "development" everywhere it shows.
+  and is marked "development" everywhere it shows. Installing it allows what
+  its `plugin.json` asks for; if that later asks for more, the plugin is off
+  (the list names what) until **Allow what it asks for…** shows its install
+  page again. An index's version of the same plugin is offered as **Switch
+  to …**, which replaces the development entry and leaves the folder alone.
 
 **The install page** shows, before anything runs: name, author, version,
 license, source, what it contributes (and what this app version will skip),

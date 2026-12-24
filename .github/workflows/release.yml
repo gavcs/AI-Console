@@ -54,7 +54,7 @@ jobs:
       QT_VER: "6.8.3"
       HAS_CERT: ${{ secrets.MACOS_CERTIFICATE != '' }}   # (a step's `if` can't see that step's own env)
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
           fetch-depth: 0                 # the tags, for what changed since the last release
@@ -74,10 +74,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
-      - uses: astral-sh/setup-uv@v6     # the Python runtime and Qt (aqtinstall) come through uv
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951   # v10.4.2 (it has no major tag); the Python runtime and Qt (aqtinstall) come through uv
 
       - name: Qt (cached)
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/Qt/${{ env.QT_VER }}
           key: qt-${{ env.QT_VER }}-macos-qtbase

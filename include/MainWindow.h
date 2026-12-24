@@ -11,6 +11,7 @@ class QStackedWidget;
 class LaunchPage;
 class ChatPage;
 class ProcessPage;
+class UpdateBar;
 
 // Top-level window: the list of saved sessions on the left, and the pages it
 // switches between on the right.
@@ -84,6 +85,7 @@ private:
     QListWidget    *m_sessions  = nullptr;
     QWidget        *m_sidebar   = nullptr;
     QWidget        *m_rail      = nullptr;    // in place of the sidebar while it is hidden
+    UpdateBar      *m_updateBar = nullptr;    // about updating QwO, above the pages
     QVBoxLayout    *m_railRecent = nullptr;   // ...with a button for each chat used recently
     QAction        *m_sidebarAction = nullptr;
     QStackedWidget *m_pages     = nullptr;

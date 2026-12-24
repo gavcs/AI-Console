@@ -260,7 +260,8 @@ QPushButton:hover { border-color: %accent; }
 QPushButton:pressed { background: %hover; }
 QPushButton:focus { outline: none; }
 QPushButton:disabled { color: %subtle; background: transparent; }
-QPushButton#primary, QPushButton:default { background: %accent; color: %onAccent; border-color: %accent; font-weight: 600; }
+QPushButton#primary, QPushButton:default { background: %accent; color: %onAccent; border-color: %accent; }
+QPushButton#primary { font-weight: 600; }
 QPushButton#primary:hover, QPushButton:default:hover { background: %accentHover; border-color: %accentHover; }
 QPushButton#primary:disabled, QPushButton:default:disabled { background: %border; border-color: %border; color: %subtle; }
 QPushButton:flat { background: transparent; border: none; color: %accent; padding: 5px 6px; }

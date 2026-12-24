@@ -1472,10 +1472,10 @@ void LaunchPage::setToolStatus(const QString &name, bool up) {
         if (!row.status || plugin.isEmpty())
             return;
         if (!missing.isEmpty()) {
-            row.status->setText(QStringLiteral("%1 ⚠ needs the %2 plugin: %3")
-                                    .arg(kRedDot, plugin.toHtmlEscaped(), missing.toHtmlEscaped()));
-            row.status->setToolTip(QStringLiteral("This server runs files of the %1 plugin. Settings → Plugins "
-                                                  "installs it or turns it on.").arg(plugin));
+            // Short on the row (a long plugin name cut it off); the whole of it in the tooltip.
+            row.status->setText(QStringLiteral("%1 ⚠ needs a plugin").arg(kRedDot));
+            row.status->setToolTip(plainTip(QStringLiteral("This server runs files of the %1 plugin (%2). Settings "
+                                                           "→ Plugins installs it or turns it on.").arg(plugin, missing)));
         } else {
             row.status->setToolTip((row.status->toolTip().isEmpty() ? QString() : row.status->toolTip() + '\n') +
                                    QStringLiteral("Uses the %1 plugin.").arg(plugin));

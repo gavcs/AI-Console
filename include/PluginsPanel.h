@@ -33,6 +33,7 @@ private:
     QPushButton *m_remove  = nullptr;
     QPushButton *m_goBack  = nullptr;
     QPushButton *m_showLog = nullptr;     // its program's log
+    QPushButton *m_allow   = nullptr;     // a development plugin that asks for more: its install page again
     QLabel      *m_program = nullptr;     // its program: running, starting, why it stopped
     QWidget     *m_settings = nullptr;    // its settings form, if it has one
     void showSettings(const plugins::Plugin &p);

@@ -1,0 +1,35 @@
+# The Linux kernel Apple containers boot, published once as its own release (every app version
+# uses it): run it from Actions → kernel → Run workflow. It takes the kernel out of Kata
+# Containers' release (packaging/make_kernel.sh: checked against python/vm_kernel.json), and
+# publishes it with its source note to the release python/vm_kernel.json's release_url names.
+name: kernel
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  kernel:
+    runs-on: macos-26                    # the helper that unpacks it needs the macOS 26 SDK
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Take it out of Kata's release
+        run: bash packaging/make_kernel.sh
+      - name: Publish it
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          url="$(python3 -c 'import json; print(json.load(open("python/vm_kernel.json"))["release_url"])')"
+          tag="$(printf '%s' "$url" | sed -n 's#.*/releases/download/\([^/]*\)/.*#\1#p')"
+          file="$(python3 -c 'import json; print(json.load(open("python/vm_kernel.json"))["file"])')"
+          [ -n "$tag" ] || { echo "::error::no release tag in $url"; exit 1; }
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "dist/$file" "dist/$file.SOURCE.txt" --clobber
+          else
+            gh release create "$tag" --target "$GITHUB_SHA" --title "Kernel for Apple containers ($tag)" \
+              --notes-file "dist/$file.SOURCE.txt" "dist/$file" "dist/$file.SOURCE.txt"
+          fi
+          echo "Published $file to $tag" >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,168 @@
+# Release: build QwO for a version tag and put it in a DRAFT release.
+#
+#   1. Set the version in include/Settings.h (AI_CONSOLE_VERSION), commit, push.
+#   2. git tag v<version> && git push origin v<version>
+#   3. This runs the tests, builds the universal app and its Python runtime, and makes a draft
+#      release "QwO <version>" with the DMG, the runtime and their SHA-256s.
+#   4. On GitHub (Releases), write the description in place of the placeholder and Publish.
+#      Nothing is public until then; a release published with the placeholder still in it is
+#      put back to draft (release-check.yml).
+#
+# Signing is ad hoc unless these secrets are set (Settings → Secrets → Actions):
+#   MACOS_CERTIFICATE           a Developer ID Application certificate and key, .p12, base64
+#   MACOS_CERTIFICATE_PASSWORD  its password
+#   CODESIGN_IDENTITY           "Developer ID Application: Name (TEAMID)"
+# and, to notarize the DMG (needs the above):
+#   NOTARY_KEY                  an App Store Connect API key (.p8), base64
+#   NOTARY_KEY_ID, NOTARY_ISSUER
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The version tag to build (it must exist), e.g. v0.2.0"
+        required: true
+      skip_tests:
+        description: "Build without running the tests first"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write                        # to make the draft release
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  tests:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.skip_tests) }}
+    uses: ./.github/workflows/tests.yml
+
+  build:
+    needs: tests
+    if: ${{ always() && (needs.tests.result == 'success' || needs.tests.result == 'skipped') }}
+    # The Apple containers helper needs the macOS 26 SDK (and arm64): on an older runner the
+    # app is built without it (packaging/make_app.sh says so).
+    runs-on: macos-26
+    timeout-minutes: 120
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      QT_VER: "6.8.3"
+      HAS_CERT: ${{ secrets.MACOS_CERTIFICATE != '' }}   # (a step's `if` can't see that step's own env)
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+          fetch-depth: 0                 # the tags, for what changed since the last release
+
+      - name: The tag is the version
+        run: |
+          version="$(sed -n 's/^#define AI_CONSOLE_VERSION "\(.*\)"/\1/p' include/Settings.h)"
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::the tag is $TAG but include/Settings.h says $version: tag v$version, or change the version"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          if gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null | grep -qx false; then
+            echo "::error::$TAG is published already: a published release isn't built again"
+            exit 1
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - uses: astral-sh/setup-uv@v6     # the Python runtime and Qt (aqtinstall) come through uv
+
+      - name: Qt (cached)
+        uses: actions/cache@v4
+        with:
+          path: ~/Qt/${{ env.QT_VER }}
+          key: qt-${{ env.QT_VER }}-macos-qtbase
+
+      - name: Get Qt
+        run: '[ -x "$HOME/Qt/$QT_VER/macos/bin/qmake" ] || bash packaging/get_qt.sh "$QT_VER"'
+
+      - name: Signing keychain
+        if: ${{ env.HAS_CERT == 'true' }}
+        env:
+          CERT: ${{ secrets.MACOS_CERTIFICATE }}
+          CERT_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          NOTARY_KEY: ${{ secrets.NOTARY_KEY }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER }}
+        run: |
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password="$(uuidgen)"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          printf '%s' "$CERT" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$CERT_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          if [ -n "$NOTARY_KEY" ]; then
+            printf '%s' "$NOTARY_KEY" | base64 --decode > "$RUNNER_TEMP/notary.p8"
+            xcrun notarytool store-credentials qwo-notary --key "$RUNNER_TEMP/notary.p8" \
+              --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" --keychain "$keychain"
+            rm -f "$RUNNER_TEMP/notary.p8"
+            echo "NOTARY_PROFILE=qwo-notary" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build the DMG and the Python runtime
+        env:
+          CODESIGN_IDENTITY: ${{ secrets.CODESIGN_IDENTITY }}
+          # Where the app will download its Python from: this release.
+          RUNTIME_BASE_URL: https://github.com/${{ github.repository }}/releases/download/${{ env.TAG }}
+        run: |
+          [ -n "$CODESIGN_IDENTITY" ] || unset CODESIGN_IDENTITY     # ad hoc
+          make dmg
+
+      - name: Checksums and the draft's description
+        run: |
+          cd dist
+          shasum -a 256 QwO-*.dmg python-runtime-*.tar.xz > SHA256SUMS
+          cat SHA256SUMS
+          previous="$(git describe --tags --abbrev=0 --match 'v*' "$TAG^" 2>/dev/null || true)"
+          {
+            echo "<!-- QWO-RELEASE-NOTES: write what's new in place of this line, then Publish. -->"
+            echo
+            echo "## Install"
+            echo
+            echo "Download \`$(ls QwO-*.dmg)\`, open it and drag QwO to Applications. On first run QwO"
+            echo "downloads its Python (\`$(ls python-runtime-*.tar.xz)\`, checked against its SHA-256)."
+            echo
+            if [ -n "$previous" ]; then
+              echo "<details><summary>Commits since $previous</summary>"
+              echo
+              git log --no-merges --format='- %s' "$previous..$TAG"
+              echo
+              echo "</details>"
+              echo
+            fi
+            echo '```'
+            cat SHA256SUMS
+            echo '```'
+          } > "$RUNNER_TEMP/notes.md"
+
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          files=(dist/QwO-*.dmg dist/python-runtime-*.tar.xz dist/SHA256SUMS)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # A draft from an earlier run of this tag: its files are replaced, its description kept.
+            gh release upload "$TAG" "${files[@]}" --clobber
+          else
+            gh release create "$TAG" --draft --verify-tag --title "QwO $VERSION" \
+              --notes-file "$RUNNER_TEMP/notes.md" "${files[@]}"
+          fi
+          echo "### Draft release ready" >> "$GITHUB_STEP_SUMMARY"
+          echo "Write its description and Publish: $(gh release view "$TAG" --json url --jq .url)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove the signing keychain
+        if: ${{ always() }}
+        run: '[ ! -f "$RUNNER_TEMP/signing.keychain-db" ] || security delete-keychain "$RUNNER_TEMP/signing.keychain-db"'

@@ -1,0 +1,30 @@
+# A release is published only with a real description: one published with the draft's
+# placeholder still in it (or with nothing written) is put back to draft, saying why.
+name: release check
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  description:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Its description was written
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+          BODY: ${{ github.event.release.body }}
+          REPO: ${{ github.repository }}
+        run: |
+          # What is left once the parts the workflow wrote (install steps, commits, checksums) are taken out.
+          written="$(printf '%s' "$BODY" | sed -e '/^## Install/,$d' | tr -d '[:space:]')"
+          if printf '%s' "$BODY" | grep -q 'QWO-RELEASE-NOTES' || [ -z "$written" ]; then
+            gh release edit "$TAG" --repo "$REPO" --draft=true
+            echo "::error::$TAG was published without a description: it is a draft again. Write what's new in place of the placeholder, then Publish."
+            exit 1
+          fi
+          echo "$TAG has a description: published."

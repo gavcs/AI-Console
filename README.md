@@ -957,6 +957,46 @@ but only for your own macOS version or newer), `ARCHS`, and for signing
 and `NOTARY_PROFILE` (a `notarytool` keychain profile, to notarize and staple
 the DMG so it opens without a warning).
 
+### Releasing with GitHub Actions
+
+Releases are built on GitHub ([.github/workflows/release.yml](.github/workflows/release.yml)),
+and nothing is public until you have written what's new:
+
+1. Set the version in `include/Settings.h` (`AI_CONSOLE_VERSION`), commit and
+   push.
+2. Tag it and push the tag:
+
+   ```zsh
+   git tag v0.2.0
+   ```
+   ```zsh
+   git push origin v0.2.0
+   ```
+
+3. The workflow runs the tests, builds the universal app on a macOS 26 runner
+   (so the Apple containers helper is in it), and makes a **draft** release
+   "QwO 0.2.0" with the DMG, the Python runtime (the app downloads it from this
+   release, checked against the SHA-256 compiled in) and their checksums. Its
+   description is a placeholder, with the install steps, the commits since the
+   last release and the checksums under it.
+4. On GitHub (**Releases**), edit the draft: write what's new in place of the
+   placeholder, then **Publish**. A release published with the placeholder
+   still there, or with nothing written, is put back to draft
+   ([release-check.yml](.github/workflows/release-check.yml)).
+
+A tag that doesn't match the version stops the build, and a published release
+isn't built again; running it again for a draft replaces the draft's files and
+keeps its description. **Actions → release → Run workflow** builds an existing
+tag by hand (and can skip the tests). Without signing secrets the app is
+signed ad hoc, as a local build is; with `MACOS_CERTIFICATE`,
+`MACOS_CERTIFICATE_PASSWORD` and `CODESIGN_IDENTITY` it is signed with your
+Developer ID, and with `NOTARY_KEY`, `NOTARY_KEY_ID` and `NOTARY_ISSUER` (an
+App Store Connect API key) the DMG is notarized too.
+
+The kernel is published once, apart from the versions: **Actions → kernel →
+Run workflow** takes it out of Kata's release and publishes it, with its source
+note, to the release `python/vm_kernel.json` names.
+
 ## Tests
 
 ```zsh

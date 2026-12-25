@@ -868,6 +868,9 @@ void ChatPage::begin(const LaunchConfig &config, const Command &agentCommand, co
     }
     buildResources();
     m_jobs = {};
+    m_shotsSeen.clear();
+    m_shotsKnown = false;
+    m_screensOpened.clear();
     m_jobsSeen.clear();
     m_jobsTimer.start();
     m_tokensIn = m_tokensOut = 0;
@@ -1509,7 +1512,8 @@ void ChatPage::replay(const QString &messagesPath) {
 // The code runner's tool, as each backend names it ("sandbox__run_code", "mcp__sandbox__run_code").
 static bool isRunCode(const QString &name) {
     return name.endsWith(QLatin1String("sandbox__run_code")) || name.endsWith(QLatin1String("sandbox__install_tools")) ||
-           name.endsWith(QLatin1String("sandbox__run_shell")) || name.endsWith(QLatin1String("sandbox__start_job"));
+           name.endsWith(QLatin1String("sandbox__run_shell")) || name.endsWith(QLatin1String("sandbox__start_job")) ||
+           name.endsWith(QLatin1String("sandbox__start_app"));
 }
 
 // "apt install nmap binwalk": an install, in a line (its card's code, and how a request finds its card).
@@ -1589,6 +1593,7 @@ void ChatPage::addToolCall(const QString &name, const QJsonValue &arguments, con
 
 // What a tool answered: its first few lines, and a button that shows the rest.
 void ChatPage::addToolResult(const QJsonValue &content, const QString &id) {
+    refreshSandboxJobs();                     // a screenshot it took shows now, before the reply goes on
     QString text = (content.isString() ? content.toString() : compactJson(content, 1 << 20)).trimmed();
     // MCP servers often wrap a tool's text answer as {"result": "..."}: show the text.
     if (text.startsWith(QLatin1Char('{'))) {
@@ -1943,12 +1948,52 @@ static bool pidAlive(qint64 pid) {
 
 static QWidget *foldedCode(const QString &text, const QString &lang, const char *name);   // (below)
 
+// A screenshot the model took of a GUI program's screen, in the transcript: click it to open it.
+void ChatPage::addScreenshot(const QString &path) {
+    const QPixmap pm(path);
+    if (pm.isNull())
+        return;
+    auto *box = new QWidget;
+    box->setObjectName("screenshotInChat");
+    auto *v = new QVBoxLayout(box);
+    v->setContentsMargins(0, 2, 0, 2);
+    v->setSpacing(4);
+    const QString job = QFileInfo(path).completeBaseName().section(QLatin1Char('-'), 3);
+    auto *caption = new QLabel(QStringLiteral("📷  A screenshot of %1's screen").arg(job.isEmpty() ? QStringLiteral("the program") : job));
+    caption->setObjectName("subtle");
+    auto *picture = new QPushButton;
+    picture->setObjectName("screenshotPicture");
+    picture->setFlat(true);
+    picture->setCursor(Qt::PointingHandCursor);
+    picture->setToolTip("Open it full size");
+    const QPixmap small = pm.scaledToWidth(qMin(pm.width(), 560), Qt::SmoothTransformation);
+    picture->setIcon(QIcon(small));
+    picture->setIconSize(small.size());
+    picture->setFixedSize(small.size() + QSize(4, 4));
+    connect(picture, &QPushButton::clicked, this, [path] { QDesktopServices::openUrl(QUrl::fromLocalFile(path)); });
+    v->addWidget(caption);
+    v->addWidget(picture, 0, Qt::AlignLeft);
+    m_stickToBottom = true;
+    addBlock(box);
+}
+
 // Background jobs (python/mcp_sandbox.py start_job): each running one's card shows its
 // latest output, and how it ended once it has.
 void ChatPage::refreshSandboxJobs() {
     if (m_messagesPath.isEmpty())
         return;
     const QString dir = commands::codeRunnerPaths(m_messagesPath).jobs;
+    // The model's screenshots of a GUI program (python/mcp_sandbox.py screenshot): in the chat.
+    const QStringList shots = QDir(dir + QStringLiteral("/shots")).entryList({QStringLiteral("*.png")}, QDir::Files,
+                                                                           QDir::Name);
+    for (const QString &name : shots) {
+        if (m_shotsSeen.contains(name))
+            continue;
+        m_shotsSeen.insert(name);
+        if (m_shotsKnown)
+            addScreenshot(dir + QStringLiteral("/shots/") + name);
+    }
+    m_shotsKnown = true;
     for (Run &r : m_runs) {
         if (r.jobId.isEmpty() || r.jobEnded)
             continue;
@@ -2001,6 +2046,14 @@ void ChatPage::refreshSandboxJobs() {
             col->addLayout(row);
             col->addWidget(r.display);
             r.layout->insertWidget(r.layout->indexOf(r.jobStop), screen);
+            // The first time a program's screen is up: it opens, with the chat beside it.
+            if (!m_screensOpened.contains(r.jobId)) {
+                m_screensOpened.insert(r.jobId);
+                m_workToggle->setChecked(true);
+                showPanel(RunsTab);
+                if (DisplayOverlay *big = DisplayOverlay::open(this, socket, title))
+                    big->setBeside(true);
+            }
         }
         if (!state.isEmpty() && state != QLatin1String("running")) {
             r.jobEnded = r.done = true;

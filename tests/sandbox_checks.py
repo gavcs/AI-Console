@@ -312,6 +312,8 @@ async def server_checks():
         n = len(ap.seen)
         out = await call(s, "run_code", language="sh", code="echo allnet", network=True)
         check(len(ap.seen) == n and "Allow all is on" in out, "Allow all: a network run goes ahead without asking")
+        out = await call(s, "screenshot")
+        check("NO SCREEN" in out and "start_app" in out, "screenshot with no GUI program running says how to start one")
         # 0.2.2: danger mode :P: nothing asks, not even a run that wants one of your folders.
         ALLOW.write_text(json.dumps({"mode": "danger"}))
         n = len(ap.seen)

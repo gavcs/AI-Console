@@ -531,7 +531,9 @@ bars and can be moved, resized and stacked; without one they stay where they
 open. The model is asked to install openbox with TigerVNC. The screen shows on the program's card, scaled to it: click
 it to use the program with your mouse and keyboard (⌘ and ⌃ both act as
 Control; Tab and the arrows go to the program while it has focus), and the
-model can look at it with `screenshot`. **⤢ Larger view** shows the screen over
+model can look at it with `screenshot`; each screenshot it takes shows in the
+chat too (click it to open it full size). When a program's screen first comes
+up, it opens by itself in the larger view, with the chat beside it. **⤢ Larger view** shows the screen over
 the window at up to its real size; there, **◧ Chat beside it** keeps the chat
 on the left (drag the edge between them), where you can read it and answer
 runs, and **⛶ Full screen** takes the window full screen (✕ or Esc goes back).

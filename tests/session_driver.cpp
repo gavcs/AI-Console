@@ -1702,6 +1702,19 @@ static void checkCodeRunner() {
     check(!QFile::exists(p.allowFile) && badge->isHidden(), "...and clicking the header's badge turns it off");
     QFile::remove(p.approvals + "/r1c.json");
     QFile::remove(p.approvals + "/r1c.answer.json");
+    // A screenshot the model took of a GUI program's screen shows in the chat.
+    {
+        QDir().mkpath(p.jobs + "/shots");
+        QImage pic(320, 200, QImage::Format_RGB32);
+        pic.fill(QColor(40, 90, 200));
+        pic.save(p.jobs + "/shots/20261224-120000-ab12-job-abc123.png");
+        QWidget *shotBox = nullptr;
+        waitFor([&] { shotBox = chat.findChild<QWidget *>("screenshotInChat"); return shotBox != nullptr; }, 5000);
+        check(shotBox && inside(shotBox, "transcriptColumn") && byText<QLabel>(shotBox, "📷  A screenshot of job-abc123") &&
+                  shotBox->findChild<QPushButton *>("screenshotPicture"),
+              "a screenshot the model takes of a program's screen shows in the chat");
+        QFile::remove(p.jobs + "/shots/20261224-120000-ab12-job-abc123.png");
+    }
     QFile(go).open(QIODevice::WriteOnly);
     check(waitFor([&] { return !chat.isBusy(); }, 8000), "the reply finishes");
     bool output = false;

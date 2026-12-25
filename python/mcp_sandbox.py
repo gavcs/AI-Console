@@ -502,6 +502,8 @@ def start_app(command: str, purpose: str = "", timeout_minutes: int = 60, networ
     tigervnc-server-minimal), plus the program itself, and a window manager (openbox) so its windows
     get title bars and can be moved, resized and stacked: the screen starts openbox, fluxbox, icewm,
     xfwm4 or twm by itself when one is there. Colour works (24-bit). Only in an Apple container.
+    Your other runs (run_shell, run_code) are boxes of their own and can't reach this screen: put
+    what should run on it in this command (or start another app), and look with screenshot.
     """
     return _start(command, purpose, timeout_minutes, network=network, system=system, arch=arch, hosts=hosts,
                   display=True)
@@ -520,7 +522,17 @@ def screenshot(job_id: str = ""):
         png, w, h = vdisplay.screenshot(job.display)
     except vdisplay.VNCError as e:
         return f"NO SCREEN: {e} (if the app just started, wait a moment and try again)"
-    return [f"{job.id}'s screen, {w}×{h}:", Image(data=png, format="png")]
+    # For the chat too: the app shows each one in the conversation (whatever the model does with it).
+    saved = ""
+    with contextlib.suppress(OSError):
+        shots = Path(JOBS_DIR) / "shots"
+        shots.mkdir(parents=True, exist_ok=True)
+        name = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:4]}-{job.id}.png"
+        tmp = shots / (name + ".part")
+        tmp.write_bytes(png)
+        os.replace(tmp, shots / name)
+        saved = " (the user sees it in the chat)"
+    return [f"{job.id}'s screen, {w}×{h}{saved}:", Image(data=png, format="png")]
 
 
 def _start(command: str, purpose: str = "", timeout_minutes: int = 30, *, network: bool = False,

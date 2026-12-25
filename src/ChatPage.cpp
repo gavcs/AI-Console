@@ -1940,13 +1940,32 @@ void ChatPage::resourcesChanged() {
                                      : QStringLiteral("Can be applied when the reply is finished."));
 }
 
-namespace { QString seconds(double s); }
+namespace { QString seconds(double s); bool processAlive(qint64 pid); }
 
 static bool pidAlive(qint64 pid) {
     return pid > 0 && (::kill(pid_t(pid), 0) == 0 || errno == EPERM);
 }
 
 static QWidget *foldedCode(const QString &text, const QString &lang, const char *name);   // (below)
+
+// A program's screen, large (DisplayOverlay). While the chat is beside it, the side panel closes, so
+// the chat has the room the screen leaves; it comes back as it was.
+void ChatPage::openScreen(const QString &socket, const QString &title, bool beside) {
+    DisplayOverlay *big = DisplayOverlay::open(this, socket, title);
+    if (!big)
+        return;
+    connect(big, &DisplayOverlay::besideChanged, this, [this](bool on) {
+        if (on) {
+            m_panelBeforeScreen = m_workToggle->isChecked();
+            m_workToggle->setChecked(false);
+        } else if (m_panelBeforeScreen) {
+            m_workToggle->setChecked(true);
+            m_panelBeforeScreen = false;
+        }
+    });
+    if (beside)
+        big->setBeside(true);
+}
 
 // A screenshot the model took of a GUI program's screen, in the transcript: click it to open it.
 void ChatPage::addScreenshot(const QString &path) {
@@ -1998,7 +2017,7 @@ void ChatPage::refreshSandboxJobs() {
         if (r.jobId.isEmpty() || r.jobEnded)
             continue;
         QFile st(dir + '/' + r.jobId + ".json");
-        const QJsonObject info = st.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(st.readAll()).object()
+        QJsonObject info = st.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(st.readAll()).object()
                                                               : QJsonObject();
         QFile out(dir + '/' + r.jobId + ".out");
         QByteArray tail;
@@ -2024,7 +2043,20 @@ void ChatPage::refreshSandboxJobs() {
             if (r.jobOutput)
                 r.layout->insertWidget(r.layout->indexOf(r.jobStop), r.jobOutput);
         }
-        const QString state = info.value("state").toString();
+        QString state = info.value("state").toString();
+        if (state == QLatin1String("running") && info.value("pid").toInteger() > 0 &&
+            !processAlive(info.value("pid").toInteger())) {
+            // Its helper is gone and no code runner wrote how it ended (one was ended, or QwO was).
+            QFile vm(dir + '/' + r.jobId + ".vm.json");
+            const QJsonObject how = vm.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(vm.readAll()).object()
+                                                                 : QJsonObject();
+            state = QStringLiteral("stopped");
+            info["state"] = state;
+            info["why"] = how.value("stopped").toString(how.value("error").toString(QStringLiteral("it ended")))
+                              .remove(QRegularExpression(QStringLiteral("^stopped: ")));
+            info["seconds"] = how.value("seconds").toDouble(QDateTime::currentSecsSinceEpoch() -
+                                                             info.value("started").toDouble());
+        }
         // A GUI program's screen: shown on its card while it runs (python/display.py).
         if (state == QLatin1String("running") && !r.display && !info.value("display").toString().isEmpty()) {
             const QString socket = info.value("display").toString();
@@ -2033,7 +2065,7 @@ void ChatPage::refreshSandboxJobs() {
             larger->setObjectName("displayLarger");
             larger->setToolTip("Shows the screen over the whole window, at up to its real size (1280×800)");
             const QString title = QStringLiteral("GUI program · ") + r.jobId;
-            connect(larger, &QPushButton::clicked, this, [this, socket, title] { DisplayOverlay::open(this, socket, title); });
+            connect(larger, &QPushButton::clicked, this, [this, socket, title] { openScreen(socket, title, false); });
             auto *row = new QHBoxLayout;
             row->setContentsMargins(0, 0, 0, 0);
             row->addStretch(1);
@@ -2049,8 +2081,7 @@ void ChatPage::refreshSandboxJobs() {
             // The first time a program's screen is up: it opens, with the chat beside it.
             if (!m_screensOpened.contains(r.jobId)) {
                 m_screensOpened.insert(r.jobId);
-                if (DisplayOverlay *big = DisplayOverlay::open(this, socket, title))
-                    big->setBeside(true);
+                openScreen(socket, title, true);
             }
         }
         if (!state.isEmpty() && state != QLatin1String("running")) {

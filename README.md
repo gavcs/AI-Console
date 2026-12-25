@@ -539,7 +539,11 @@ on the left (drag the edge between them), where you can read it and answer
 runs, and **⛶ Full screen** takes the window full screen (✕ or Esc goes back).
 The display reaches the app through a
 Unix socket the box's helper relays out to a folder only you can open, never
-the network. The screen goes when the program ends, or when you press Stop.
+the network. The program stays up between messages (Codex starts a new code
+runner for each, which takes over), and ends when it does, when you press
+Stop, or when you quit QwO: its VM never runs on after QwO is gone. The screen
+updates about 15 times a second, and a view nobody sees (a folded card, a
+closed panel, the card's while the larger view is open) asks for none.
 - **Allow all** (on a card, or on the Chat tab) lets every run go ahead,
   whatever it asks for. Each still shows on the Runs tab with what it ran with.
 - Either way, two kinds of run always ask: one that wants a folder of yours,

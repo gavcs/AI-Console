@@ -60,6 +60,7 @@ import contextlib
 import atexit
 import collections
 import json
+import re
 import os
 import signal
 import threading
@@ -83,6 +84,7 @@ SYSTEM_FILE: Path | None = None    # the chat's system, if the user set one (the
 WHO = ""                          # who asks, shown with the request (a worker's name)
 BOX = ""                          # the chat's box (what installs put in the system), see sandbox.py
 NETWORK_LOG = ""                  # every connection a run with a network scope made (netscope.py)
+OWNER_PID = 0                     # QwO itself: background jobs end with it, not with this server
 STARTED = time.time()
 JOBS_DIR = ""                     # where jobs' output and state go (next to the workspace)
 JOBS: dict[str, "sandbox.Job"] = {}
@@ -266,7 +268,10 @@ def scope_asked(network, hosts, use: str) -> tuple[bool, list[str], str]:
 
 
 def _cleanup():
-    for job in list(JOBS.values()):           # jobs end with the server (the chat's agent)
+    # Jobs end with the server (the chat's agent), unless QwO said who owns them: then they end with
+    # QwO itself (their helper watches it), so that a GUI program stays up between Codex's
+    # messages (Codex ends its servers after each), and the next server looks after them.
+    for job in list(JOBS.values()) if not OWNER_PID else []:
         with contextlib.suppress(Exception):
             sandbox.stop_job(job, "the chat's agent stopped")
             sandbox.finish_job(job)
@@ -512,6 +517,7 @@ def start_app(command: str, purpose: str = "", timeout_minutes: int = 60, networ
 @mcp.tool()
 def screenshot(job_id: str = ""):
     """A picture of a GUI program's virtual screen (start_app), as the user sees it on its card. job_id: the app's job; leave it out for the newest one still running."""
+    _adopt_all()
     with _jobs_lock:
         apps = [j for j in JOBS.values() if j.display and j.proc.poll() is None]
     job = next((j for j in apps if j.id == job_id), None) if job_id else (apps[-1] if apps else None)
@@ -582,7 +588,8 @@ def _start(command: str, purpose: str = "", timeout_minutes: int = 30, *, networ
         job_id = "job-" + uuid.uuid4().hex[:6]
         job, why = sandbox.start_job(job_id, command, str(WORKSPACE), JOBS_DIR, box=BOX, backend=BACKEND,
                                      network=bool(network), root=bool(root), powers=names, timeout=timeout,
-                                     system=chosen, arch=cpu, hosts=hosts, network_log=NETWORK_LOG, display=display)
+                                     system=chosen, arch=cpu, hosts=hosts, network_log=NETWORK_LOG, display=display,
+                                     owner_pid=OWNER_PID)
         if not job:
             report = f"sandbox: {name}\nNOT STARTED: {why}"
         else:
@@ -604,8 +611,32 @@ def _start(command: str, purpose: str = "", timeout_minutes: int = 30, *, networ
 
 
 def _find_job(job_id: str):
+    job_id = (job_id or "").strip()
     with _jobs_lock:
-        return JOBS.get((job_id or "").strip())
+        job = JOBS.get(job_id)
+    return job or _adopt(job_id)
+
+
+def _adopt(job_id: str):
+    """A job an earlier code runner of this chat started, still running (Codex ends its servers
+    between messages): this one looks after it from now on."""
+    if not job_id or not JOBS_DIR or not re.fullmatch(r"job-[0-9a-z]{1,20}", job_id):
+        return None
+    job = sandbox.adopt_job(JOBS_DIR, job_id)
+    if job is None:
+        return None
+    with _jobs_lock:
+        if job_id in JOBS:
+            return JOBS[job_id]
+        JOBS[job_id] = job
+    threading.Thread(target=_watch, args=(job,), daemon=True).start()
+    return job
+
+
+def _adopt_all() -> None:
+    for f in sorted(Path(JOBS_DIR).glob("job-*.json")) if JOBS_DIR else []:
+        if not f.name.endswith(".vm.json"):
+            _adopt(f.stem)
 
 
 @mcp.tool()
@@ -644,6 +675,7 @@ def stop_job(job_id: str) -> str:
 @mcp.tool()
 def list_jobs() -> str:
     """This chat's jobs (since its code runner started) and their states."""
+    _adopt_all()
     with _jobs_lock:
         jobs = list(JOBS.values())
     if not jobs:
@@ -842,7 +874,7 @@ def read_file(path: str, offset: int = 0, limit: int = 400) -> str:
 
 
 def main(argv=None):
-    global WORKSPACE, APPROVALS, ALLOW_FILE, SYSTEM_FILE, WHO, BACKEND, BOX, JOBS_DIR, NETWORK_LOG
+    global WORKSPACE, APPROVALS, ALLOW_FILE, SYSTEM_FILE, WHO, BACKEND, BOX, JOBS_DIR, NETWORK_LOG, OWNER_PID
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--workspace", required=True, help="the chat's workspace folder")
     ap.add_argument("--approvals", help="folder where requests wait for the app's answer")
@@ -867,6 +899,7 @@ def main(argv=None):
     ap.add_argument("--plugin-data", default="", help="the plugins' storage (<data>/plugin-data)")
     ap.add_argument("--sdk", default="", help="aiconsole_plugin, to drive plugins' sandboxes")
     ap.add_argument("--vm-helper", default="", help="the aiconsole-vm helper (Apple containers)")
+    ap.add_argument("--owner-pid", type=int, default=0, help="QwO's pid: background jobs end with it")
     ap.add_argument("--vm-dir", default="", help="where its kernel and images are kept")
     a = ap.parse_args(argv)
     WORKSPACE = Path(a.workspace).expanduser()
@@ -879,6 +912,7 @@ def main(argv=None):
     WHO = a.who or os.environ.get("AI_CONSOLE_WORKER", "")
     BOX = str(Path(a.box).expanduser() if a.box else WORKSPACE.parent / "box")
     NETWORK_LOG = str(WORKSPACE.parent / "network.jsonl")
+    OWNER_PID = a.owner_pid
     JOBS_DIR = str(WORKSPACE.parent / "sandbox_jobs")
     BACKEND = a.sandbox
     sandbox.PLUGIN_DIRS = [str(Path(d).expanduser()) for d in a.plugin]
@@ -905,6 +939,7 @@ def main(argv=None):
         # Stopped by its client (Codex ends its servers with each message): take back
         # what still waits, so that the chat doesn't keep asking about it.
         signal.signal(signal.SIGTERM, lambda *_: (_cleanup(), os._exit(0)))
+        _adopt_all()                          # what an earlier server of this chat left running
         mcp.run()
 
 

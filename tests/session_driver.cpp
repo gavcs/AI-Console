@@ -1318,8 +1318,11 @@ static void checkDisplayView() {
         DisplayOverlay *big = DisplayOverlay::open(&window, sock, "GUI program · test");
         const bool over = big && big->geometry() == window.rect() && big->isVisible() &&
                           waitFor([&] { return big->view()->connected(); }, 5000);
-        if (big)
+        QList<bool> said;
+        if (big) {
+            QObject::connect(big, &DisplayOverlay::besideChanged, [&said](bool on) { said << on; });
             big->setBeside(true);
+        }
         const bool beside = big && big->x() > 0 && big->x() + big->width() == window.width() && big->width() < 1000 &&
                             content->contentsMargins().right() == big->width();
         QPointer<DisplayOverlay> gone(big);
@@ -1329,7 +1332,8 @@ static void checkDisplayView() {
             QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
             return gone.isNull();
         }, 2000);
-        check(over && beside && gone.isNull() && !window.isFullScreen() && content->contentsMargins().right() == 0,
+        check(over && beside && gone.isNull() && !window.isFullScreen() && content->contentsMargins().right() == 0 &&
+                  said == QList<bool>{true, false} && window.width() - content->contentsMargins().right() >= 500,
               "⤢ Larger view shows the screen over the window, or beside the chat (which makes room for it), and goes back");
     }
     view.clearFocus();
@@ -1620,8 +1624,9 @@ static void checkCodeRunner() {
                 if (s["name"] == "sandbox")
                     args = QVariant(s["args"].toArray().toVariantList()).toStringList();
             check(args.value(args.indexOf("--vm-helper") + 1) == commands::vmHelper() &&
-                      args.value(args.indexOf("--vm-dir") + 1) == commands::vmDir(),
-                  "the code runner is told where the helper and its kernel are");
+                      args.value(args.indexOf("--vm-dir") + 1) == commands::vmDir() &&
+                      args.value(args.indexOf("--owner-pid") + 1) == QString::number(QCoreApplication::applicationPid()),
+                  "the code runner is told where the helper and its kernel are, and that its jobs end with QwO");
             QFile::remove(commands::vmDir() + '/' + commands::vmKernel()["file"].toString());
         }
     }

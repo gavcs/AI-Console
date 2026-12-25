@@ -17,7 +17,7 @@
 //                    [--timeout SECONDS] [--network] [--uid N] [--gid N] [--cap NAME]...
 //                    [--platform linux/amd64] [--rosetta] [--status FILE]
 //                    [--socket HOST_PATH:GUEST_PATH]... [--socket-out GUEST_PATH:HOST_PATH]...
-//                    [--ro-share HOST_DIR:GUEST_DIR]...
+//                    [--ro-share HOST_DIR:GUEST_DIR]... [--owner-pid PID] [--stop-file FILE]
 //                    -- PROGRAM [ARGS...]
 //       --root      where images and their unpacked file systems are kept
 //       --kernel    the Linux kernel (vmlinux) to boot
@@ -29,6 +29,9 @@
 //       --socket-out a Unix socket in the VM (made there later, by the program) served on this Mac at
 //                   HOST_PATH (only you may connect): how a box's virtual display reaches QwO
 //       --ro-share  a folder of this Mac shared in at GUEST_DIR, read-only
+//       --owner-pid the VM stops when that process is gone (QwO itself, for a background job);
+//                   without it, when the process that started the helper is
+//       --stop-file the VM stops when this file appears (the Stop button)
 //       --workspace the folder of this Mac shared in at --workdir, read-write
 //                   (without it, the folder --workdir names, at its own path)
 //       --share     a folder of this Mac shared in at the same path, read-write
@@ -78,6 +81,8 @@ struct Options {
     var roShares: [(String, String)] = []
     var sockets: [(String, String)] = []
     var socketsOut: [(String, String)] = []
+    var ownerPid: Int32 = 0
+    var stopFile = ""
     var env: [String] = []
     var memoryMB: UInt64 = 2048
     var cpus = 2
@@ -116,6 +121,8 @@ func parse(_ args: [String]) -> Options {
         case "--workdir": o.workdir = value()
         case "--workspace": o.workspace = value()
         case "--share": o.shares.append(value())
+        case "--owner-pid": o.ownerPid = Int32(value()) ?? 0
+        case "--stop-file": o.stopFile = value()
         case "--ro-share", "--socket", "--socket-out":
             let pair = value()
             guard let colon = pair.firstIndex(of: ":"), colon != pair.startIndex,
@@ -397,8 +404,39 @@ func run(_ o: Options) async -> Int32 {
             timedOut.set()
             try? await container.kill(.kill)
         }
+        // Never outliving its owner: QwO itself (--owner-pid, a background job, which outlives the
+        // code runner that started it: Codex ends its servers between messages), else what started
+        // the helper. Unseen, a GUI program can use whole cores. And the Stop button (--stop-file).
+        let starter = getppid()
+        let orphaned = Flag()
+        let stopped = Flag()
+        let owner = o.ownerPid
+        let stopFile = o.stopFile
+        let watch = Task {
+            while !Task.isCancelled {
+                try await Task.sleep(nanoseconds: 1_000_000_000)
+                let gone = owner > 0 ? (kill(owner, 0) != 0 && errno == ESRCH) : getppid() != starter
+                if gone {
+                    orphaned.set()
+                    try? await container.kill(.kill)
+                    return
+                }
+                if !stopFile.isEmpty && FileManager.default.fileExists(atPath: stopFile) {
+                    stopped.set()
+                    try? await container.kill(.kill)
+                    return
+                }
+            }
+        }
         let exit = try await container.wait()
         limit.cancel()
+        watch.cancel()
+        if orphaned.isSet {
+            status["error"] = owner > 0 ? "stopped: QwO closed" : "stopped: what started it (QwO's code runner) is gone"
+        }
+        if stopped.isSet {
+            status["stopped"] = "stopped by the user"
+        }
         try? await container.stop()
         status["exit_code"] = exit.exitCode
         status["timed_out"] = timedOut.isSet

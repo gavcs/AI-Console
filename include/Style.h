@@ -353,6 +353,7 @@ QLabel#approvalInChatCode { background: %card; border: 1px solid %border; border
 QPushButton#approvalChip { background: transparent; border: none; color: %accent; padding: 5px 6px; }
 QPushButton#approvalChip:hover { text-decoration: underline; }
 QWidget#displayOverlay QLabel#displayOverlayTitle { font-weight: 600; }
+QPushButton#displayOverlayBeside:checked, QPushButton#displayOverlayFull:checked { background: %selected; border-color: %accent; }
 QLabel#approvalWarning { font-weight: 600; }
 QLabel#approvalState { font-weight: 600; }
 QLabel#ranWith { color: %subtle; }

@@ -459,7 +459,8 @@ def _job_status(job: Job, state: str, **more) -> None:
 def start_job(job_id: str, command: str, workspace: str, jobs_dir: str, *, box: str = "", backend: str = "auto",
               network: bool = False, root: bool = False, powers=(), timeout: float = JOB_TIMEOUT,
               memory_mb: int = MAX_MEMORY_MB, system: "System | None" = None,
-              arch: str = "arm64", hosts=(), network_log: str = "", display: bool = False) -> tuple[Job | None, str]:
+              arch: str = "arm64", hosts=(), network_log: str = "", display: bool = False,
+              owner_pid: int = 0) -> tuple[Job | None, str]:
     """Start `command` (bash, in the chat's shell's folder) in the background, in a sandbox of its
     own: (the job, "") or (None, why not). Only in an Apple container or Docker. In an Apple
     container it gets a copy of the chat's box (an APFS clone: free until it writes), so other
@@ -505,6 +506,8 @@ def start_job(job_id: str, command: str, workspace: str, jobs_dir: str, *, box: 
         closer = contextlib.ExitStack()
         held = closer.enter_context(scoped_proxy(scope, unix=True, network_log=network_log))
         extra = {"proxy": held.proxy}
+    if owner_pid and BACKENDS[use].id == "apple":
+        extra["owner_pid"] = owner_pid
     cmd, more, name, why = BACKENDS[use].job_command(
         job_id, image, program, script, ws, jobs, as_root=as_root, caps=caps, memory_mb=memory_mb, timeout=timeout,
         network=network if scope is None else False, env=system_env(system), box=box, arch=arch, **extra)
@@ -547,6 +550,50 @@ def stop_job(job: Job, why: str = "stopped") -> None:
             os.killpg(job.proc.pid, signal.SIGKILL)
 
 
+class _Adopted:
+    """A job's helper that another code runner started (Codex ends its servers between messages):
+    poll() and wait() as a Popen's, by its pid."""
+
+    def __init__(self, pid: int):
+        self.pid = pid
+        self.returncode = None
+
+    def poll(self):
+        if self.returncode is None:
+            try:
+                os.kill(self.pid, 0)
+            except ProcessLookupError:
+                self.returncode = 0
+            except PermissionError:
+                pass
+        return self.returncode
+
+    def wait(self, timeout=None):
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while self.poll() is None:
+            if deadline is not None and time.monotonic() > deadline:
+                raise subprocess.TimeoutExpired(str(self.pid), timeout)
+            time.sleep(0.2)
+        return self.returncode
+
+
+def adopt_job(jobs_dir: str, job_id: str) -> Job | None:
+    """A job this code runner didn't start, still running (its status says so and its helper is
+    there): to read, look at, stop and finish as if it had."""
+    jobs = Path(jobs_dir)
+    try:
+        info = json.loads((jobs / f"{job_id}.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    pid = int(info.get("pid") or 0)
+    if info.get("state") != "running" or pid <= 0 or _Adopted(pid).poll() is not None:
+        return None
+    return Job(job_id, str(info.get("command", "")), _Adopted(pid), jobs / f"{job_id}.out", jobs / f"{job_id}.json",
+               float(info.get("started") or time.time()), float(info.get("timeout") or JOB_TIMEOUT),
+               str(info.get("sandbox", "")), [jobs / f"{job_id}.ext4", jobs / f"{job_id}.vm.json"],
+               display=str(info.get("display", "")))
+
+
 def finish_job(job: Job) -> dict:
     """Once it has ended: its last state, written for the app, and its copy of the box removed."""
     code = job.proc.wait()
@@ -557,6 +604,10 @@ def finish_job(job: Job) -> dict:
         code = int(vm["exit_code"])
     if vm.get("timed_out") and not job.stopped:
         job.stopped = f"time limit ({job.timeout / 60:g} min)"
+    if vm.get("stopped") and not job.stopped:
+        job.stopped = str(vm["stopped"])
+    if str(vm.get("error", "")).startswith("stopped: ") and not job.stopped:
+        job.stopped = str(vm["error"])[9:]
     state = "stopped" if job.stopped else ("done" if code == 0 else "failed")
     more = {"exit_code": code, "ended": time.time(), "seconds": round(time.time() - job.started, 1)}
     if job.stopped:
@@ -1168,7 +1219,7 @@ class AppleBackend(Backend):
         return _run_apple(res, image, program, script, ws, writable, arch=arch, **how)
 
     def job_command(self, job_id, image, program, script, ws, jobs, *, as_root, caps, memory_mb, timeout,
-                    network, env, box, arch, proxy=None, display=""):
+                    network, env, box, arch, proxy=None, display="", owner_pid=0):
         k = vm_kernel()
         cmd = [VM_HELPER, "run", "--root", str(Path(VM_DIR) / "store"), "--kernel", str(Path(VM_DIR) / k["file"]),
                "--init", k["init_image"], "--image", image_ref(image),
@@ -1186,6 +1237,11 @@ class AppleBackend(Backend):
             cmd += guest_proxy_args(proxy)
         if display:
             cmd += ["--socket-out", f"{vdisplay.GUEST_SOCKET}:{display}"]
+        # It outlives the code runner (Codex ends its servers between messages), not QwO; the Stop
+        # button reaches it even when no code runner is there to pass it on.
+        if owner_pid:
+            cmd += ["--owner-pid", str(owner_pid)]
+        cmd += ["--stop-file", str(jobs / f"{job_id}.stop")]
         cleanup = []
         layer = box_layer(box, image, arch) if box else None
         if layer and layer.exists():

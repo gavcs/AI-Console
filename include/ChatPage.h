@@ -191,6 +191,7 @@ private:
     void setChatSystem(const QString &id);    // "" lets the model choose
     void refreshSandboxJobs();
     void addScreenshot(const QString &path);  // one the model took of a GUI program, in the transcript
+    void openScreen(const QString &socket, const QString &title, bool beside);   // DisplayOverlay
     void checkApprovals();                    // new requests -> cards; gone ones -> "no longer waiting"
     enum class Grant { Once, LikeThis, All, Danger };
     bool turnOnDanger();                      // asks once; danger mode :P: no run asks at all
@@ -373,6 +374,7 @@ private:
     QSet<QString>   m_shotsSeen;              // the model's screenshots already in the transcript (jobs/shots)
     bool            m_shotsKnown = false;     // the ones from before this view are not shown again
     QSet<QString>   m_screensOpened;          // GUI programs whose screen opened by itself
+    bool            m_panelBeforeScreen = false;   // the side panel was open before the screen came beside the chat
     QPushButton    *m_jobsChip     = nullptr; // transcript: worker jobs still running
     int             m_jobShown     = 0;       // the job page's job
     PanelTab        m_jobFrom      = ActiveTab;   // the tab it was opened from (Back)

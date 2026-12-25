@@ -8,6 +8,7 @@
 #include <QLocalSocket>
 #include <QMainWindow>
 #include <QMouseEvent>
+#include <QDateTime>
 #include <QPainter>
 #include <QTimer>
 #include <QWheelEvent>
@@ -42,7 +43,7 @@ DisplayView::DisplayView(const QString &socketPath, QWidget *parent) : QWidget(p
     connect(m_retry, &QTimer::timeout, this, &DisplayView::tryConnect);
     m_refresh = new QTimer(this);
     m_refresh->setSingleShot(true);
-    m_refresh->setInterval(33);                     // at most ~30 updates a second
+    m_refresh->setInterval(66);                     // at most ~15 updates a second
     connect(m_refresh, &QTimer::timeout, this, [this] { requestUpdate(true); });
     say(QStringLiteral("Waiting for the screen…"));
     tryConnect();
@@ -252,14 +253,34 @@ bool DisplayView::readUpdate() {
     }
     m_rectsLeft = -1;
     m_waitingUpdate = false;
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    m_busy = now - m_lastFrame < 200;               // changing fast: drawn without smoothing
+    m_lastFrame = now;
     update();
     m_refresh->start();
     return true;
 }
 
+bool DisplayView::idle() const {
+    // Nobody sees it: hidden (a folded card, a closed panel), or its window is minimised; or it is
+    // a card's small view while the large view of the same screen is open.
+    if (!isVisible() || (window() && window()->isMinimized()))
+        return true;
+    if (m_upscale && window())
+        for (DisplayOverlay *o : window()->findChildren<DisplayOverlay *>(QString(), Qt::FindDirectChildrenOnly))
+            if (o->isVisible() && o->view() && o->view()->socketPath() == m_path)
+                return true;
+    return false;
+}
+
 void DisplayView::requestUpdate(bool incremental) {
     if (m_stage != Stage::Normal || m_waitingUpdate || m_screen.isNull())
         return;
+    if (incremental && idle()) {
+        m_refresh->start(500);                     // looks again in a while; nothing is pulled meanwhile
+        return;
+    }
+    m_refresh->setInterval(66);
     QByteArray b;
     b.append(char(3)).append(char(incremental ? 1 : 0));
     put16(b, 0);
@@ -301,7 +322,7 @@ void DisplayView::paintEvent(QPaintEvent *) {
     QPainter p(this);
     p.fillRect(rect(), QColor(16, 16, 18));
     if (m_stage == Stage::Normal || (!m_screen.isNull() && m_stage == Stage::Closed)) {
-        p.setRenderHint(QPainter::SmoothPixmapTransform);
+        p.setRenderHint(QPainter::SmoothPixmapTransform, !m_busy);
         p.drawImage(target(), m_screen);
         if (hasFocus()) {
             p.setPen(QPen(palette().highlight().color(), 2));
@@ -416,6 +437,12 @@ void DisplayView::keyReleaseEvent(QKeyEvent *e) {
         sendKey(keysymFor(e), false);
 }
 
+void DisplayView::showEvent(QShowEvent *e) {
+    QWidget::showEvent(e);
+    if (m_stage == Stage::Normal && !m_waitingUpdate)
+        requestUpdate(true);                       // seen again: up to date at once
+}
+
 void DisplayView::focusOutEvent(QFocusEvent *e) {
     for (quint32 k : QList<quint32>(m_down))           // nothing stays held down in the program
         sendKey(k, false);
@@ -505,7 +532,7 @@ void DisplayOverlay::place() {
         m_edge->hide();
         return;
     }
-    const int w = qBound(360, int(all.width() * m_share), qMax(360, all.width() - 320));
+    const int w = qBound(360, int(all.width() * m_share), qMax(360, all.width() - 520));
     reserve(w);
     setGeometry(all.width() - w, 0, w, all.height());
     m_edge->setGeometry(0, 0, 8, height());
@@ -523,11 +550,14 @@ void DisplayOverlay::reserve(int width) {
 }
 
 void DisplayOverlay::setBeside(bool on) {
+    const bool changed = m_beside != on;
     m_beside = on;
     if (m_besideButton->isChecked() != on)
         m_besideButton->setChecked(on);
     place();
     update();
+    if (changed)
+        emit besideChanged(on);
 }
 
 void DisplayOverlay::setFullScreen(bool on) {
@@ -578,6 +608,8 @@ void DisplayOverlay::keyPressEvent(QKeyEvent *e) {
 void DisplayOverlay::closeEvent(QCloseEvent *e) {
     setFullScreen(false);                          // only if it went in for this
     reserve(0);                                    // the chat gets its room back
+    if (m_beside)
+        emit besideChanged(false);
     QWidget::closeEvent(e);
 }
 

@@ -646,6 +646,10 @@ inline QJsonObject codeRunnerServer(const QString &messagesPath) {
     if (!vmHelper().isEmpty())
         for (const QString &a : {QStringLiteral("--vm-helper"), vmHelper(), QStringLiteral("--vm-dir"), vmDir()})
             args.append(a);
+    // Background jobs (GUI programs among them) end with QwO, not with the code runner (Codex ends
+    // its servers between messages).
+    for (const QString &a : {QStringLiteral("--owner-pid"), QString::number(QCoreApplication::applicationPid())})
+        args.append(a);
     return QJsonObject{{"name", "sandbox"},
                        {"transport", "stdio"},
                        {"command", pythonProgram()},

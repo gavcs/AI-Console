@@ -85,7 +85,9 @@ k = sandbox.vm_kernel()
 sandbox._apple_seen = (0.0, "")
 ws = TMP / "ws"
 jobs = TMP / "jobs"
-job, why = sandbox.start_job("job-app", "sleep 1", str(ws), str(jobs), backend="apple", display=True, timeout=30)
+owner = subprocess.Popen(["/bin/sleep", "60"])
+job, why = sandbox.start_job("job-app", "sleep 3", str(ws), str(jobs), backend="apple", display=True, timeout=30,
+                             owner_pid=owner.pid)
 args = []
 for _ in range(100):                          # the job's helper writes its call once it has started
     calls = [json.loads(x) for x in open(TMP / "fake_vm" / "calls.jsonl")] if (TMP / "fake_vm" / "calls.jsonl").exists() else []
@@ -98,10 +100,25 @@ status = json.loads(Path(job.status).read_text()) if job else {}
 check(job is not None and out == f"{display.GUEST_SOCKET}:{job.display}" and status.get("display") == job.display and
       len(job.display) < 104 and oct(os.stat(Path(job.display).parent).st_mode & 0o777) == "0o700",
       "a display job relays the box's display out to a socket in a folder only you can open, and its status names it")
+check(args[args.index("--owner-pid") + 1] == str(owner.pid) if "--owner-pid" in args else False,
+      "a job ends with QwO (its owner), not with the code runner that started it")
+check("--stop-file" in args and args[args.index("--stop-file") + 1] == str(jobs / "job-app.stop"),
+      "...and the Stop button reaches its helper even with no code runner there")
+long, _ = sandbox.start_job("job-long", "sleep 4", str(ws), str(jobs), backend="apple", timeout=30, owner_pid=owner.pid)
+adopted = sandbox.adopt_job(str(jobs), "job-long") if long else None
+check(adopted is not None and adopted.proc.pid == long.proc.pid and adopted.proc.poll() is None,
+      "a code runner that comes later (Codex starts one a message) takes over a job still running")
+if long:
+    sandbox.stop_job(adopted, "test")
+    check(long.proc.wait(timeout=10) is not None, "...and can stop it")
+    sandbox.finish_job(long)
+owner.kill()
+owner.wait()
 if job:
     sandbox.finish_job(job)
     check(not Path(job.display).parent.exists() and "display" not in json.loads(Path(job.status).read_text()),
           "...which goes when the job ends")
+check(sandbox.adopt_job(str(jobs), "job-app") is None, "...and no code runner takes over a job that has ended")
 job, why = sandbox.start_job("job-app2", "sleep 1", str(ws), str(jobs), backend="seatbelt", display=True)
 check(job is None and why, "other sandboxes can't run GUI programs, and say so")
 

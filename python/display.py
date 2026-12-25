@@ -41,7 +41,7 @@ def job_script(command: str) -> str:
         "first (install_tools)' >&2; exit 127; }\n"
         f"rm -f {GUEST_SOCKET}\n"
         f"Xvnc {DISPLAY} -geometry {w}x{h} -depth 24 -SecurityTypes None -rfbport -1 "
-        f"-rfbunixpath {GUEST_SOCKET} -nolisten tcp -AlwaysShared -desktop QwO >/tmp/qwo-xvnc.log 2>&1 &\n"
+        f"-rfbunixpath {GUEST_SOCKET} -nolisten tcp -AlwaysShared -FrameRate 15 -desktop QwO >/tmp/qwo-xvnc.log 2>&1 &\n"
         "i=0\n"
         f"while [ ! -S {GUEST_SOCKET} ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done\n"
         f"[ -S {GUEST_SOCKET} ] || {{ echo 'QwO: the display did not start:' >&2; cat /tmp/qwo-xvnc.log >&2; exit 1; }}\n"

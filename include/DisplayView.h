@@ -50,6 +50,7 @@ protected:
     void keyPressEvent(QKeyEvent *e) override;
     void keyReleaseEvent(QKeyEvent *e) override;
     void focusOutEvent(QFocusEvent *e) override;
+    void showEvent(QShowEvent *e) override;
     bool focusNextPrevChild(bool) override { return false; }   // Tab goes to the program
 
 private:
@@ -59,6 +60,7 @@ private:
     bool step();                     // handles one thing from the buffer; false when it needs more
     bool readUpdate();
     void requestUpdate(bool incremental);
+    bool idle() const;               // nobody sees it: it pulls no updates
     void sendPointer(const QPointF &p, Qt::MouseButtons buttons, int extra = 0);
     void sendKey(quint32 keysym, bool down);
     static quint32 keysymFor(const QKeyEvent *e);
@@ -79,6 +81,8 @@ private:
     QList<quint32> m_down;           // keys held, released on focus loss
     QString m_state;
     bool m_upscale = true;
+    bool m_busy = false;             // frames coming fast: drawn without smoothing
+    qint64 m_lastFrame = 0;
 };
 
 // The same screen, large: over the window (not a window of its own), scaled to fit and never past
@@ -95,6 +99,9 @@ public:
     void setBeside(bool on);
     void setFullScreen(bool on);
 
+signals:
+    void besideChanged(bool on);               // (and false when it closes)
+
 protected:
     bool eventFilter(QObject *o, QEvent *e) override;
     void keyPressEvent(QKeyEvent *e) override;
@@ -110,7 +117,7 @@ private:
     QPushButton *m_besideButton = nullptr;
     QPushButton *m_fullButton = nullptr;
     bool m_beside = false;
-    double m_share = 0.62;                     // beside the chat: how much of the window's width it takes
+    double m_share = 0.5;                      // beside the chat: how much of the window's width it takes
     bool m_madeFullScreen = false;             // it put the window in full screen (and takes it out)
     // Beside the chat, the window's content (its central widget) gives up the screen's width, so the
     // chat sits beside it rather than under it. Its own margins, to put back.

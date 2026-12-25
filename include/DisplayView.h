@@ -1,6 +1,8 @@
 #pragma once
 #include <QByteArray>
 #include <QImage>
+#include <QMargins>
+#include <QPointer>
 #include <QString>
 #include <QWidget>
 
@@ -110,4 +112,9 @@ private:
     bool m_beside = false;
     double m_share = 0.62;                     // beside the chat: how much of the window's width it takes
     bool m_madeFullScreen = false;             // it put the window in full screen (and takes it out)
+    // Beside the chat, the window's content (its central widget) gives up the screen's width, so the
+    // chat sits beside it rather than under it. Its own margins, to put back.
+    QPointer<QWidget> m_reserved;
+    QMargins m_savedMargins;
+    void reserve(int width);                   // 0: gives it all back
 };

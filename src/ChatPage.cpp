@@ -2049,8 +2049,6 @@ void ChatPage::refreshSandboxJobs() {
             // The first time a program's screen is up: it opens, with the chat beside it.
             if (!m_screensOpened.contains(r.jobId)) {
                 m_screensOpened.insert(r.jobId);
-                m_workToggle->setChecked(true);
-                showPanel(RunsTab);
                 if (DisplayOverlay *big = DisplayOverlay::open(this, socket, title))
                     big->setBeside(true);
             }

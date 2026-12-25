@@ -22,6 +22,8 @@
 
 #include "temp_data.h"
 #include <QDialog>
+#include <QMainWindow>
+#include <QVBoxLayout>
 #include <QMessageBox>
 #include <QPointer>
 #include <QMouseEvent>
@@ -1305,9 +1307,12 @@ static void checkDisplayView() {
                      got.contains("{\"key\": 99, \"down\": true}");
           }, 5000),
           "...and passes clicks (at the right place) and keys to the program, Control+letter as the letter");
-    // The larger view: over the window, then beside the chat, then back.
+    // The larger view: over the window, then beside the chat (which moves over to make room), then back.
     {
-        QWidget window;
+        QMainWindow window;
+        auto *content = new QWidget;
+        new QVBoxLayout(content);
+        window.setCentralWidget(content);
         window.resize(1000, 700);
         window.show();
         DisplayOverlay *big = DisplayOverlay::open(&window, sock, "GUI program · test");
@@ -1315,7 +1320,8 @@ static void checkDisplayView() {
                           waitFor([&] { return big->view()->connected(); }, 5000);
         if (big)
             big->setBeside(true);
-        const bool beside = big && big->x() > 0 && big->x() + big->width() == window.width() && big->width() < 1000;
+        const bool beside = big && big->x() > 0 && big->x() + big->width() == window.width() && big->width() < 1000 &&
+                            content->contentsMargins().right() == big->width();
         QPointer<DisplayOverlay> gone(big);
         if (big)
             big->close();
@@ -1323,8 +1329,8 @@ static void checkDisplayView() {
             QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
             return gone.isNull();
         }, 2000);
-        check(over && beside && gone.isNull() && !window.isFullScreen(),
-              "⤢ Larger view shows the screen over the window, or beside the chat, and goes back");
+        check(over && beside && gone.isNull() && !window.isFullScreen() && content->contentsMargins().right() == 0,
+              "⤢ Larger view shows the screen over the window, or beside the chat (which makes room for it), and goes back");
     }
     view.clearFocus();
     QWidget other;

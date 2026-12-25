@@ -6,6 +6,7 @@
 #include <QPushButton>
 #include <QVBoxLayout>
 #include <QLocalSocket>
+#include <QMainWindow>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QTimer>
@@ -480,6 +481,10 @@ DisplayOverlay::DisplayOverlay(QWidget *over, const QString &socketPath, const Q
         if (state == QLatin1String("The screen closed"))
             close();
     });
+    auto *main = qobject_cast<QMainWindow *>(over);
+    m_reserved = main && main->centralWidget() ? main->centralWidget() : nullptr;
+    if (m_reserved)
+        m_savedMargins = m_reserved->contentsMargins();
     m_edge = new QWidget(this);
     m_edge->setObjectName("displayOverlayEdge");
     m_edge->setCursor(Qt::SplitHCursor);
@@ -495,15 +500,26 @@ void DisplayOverlay::place() {
         return;
     const QRect all = top->rect();
     if (!m_beside) {
+        reserve(0);
         setGeometry(all);
         m_edge->hide();
         return;
     }
     const int w = qBound(360, int(all.width() * m_share), qMax(360, all.width() - 320));
+    reserve(w);
     setGeometry(all.width() - w, 0, w, all.height());
     m_edge->setGeometry(0, 0, 8, height());
     m_edge->show();
     m_edge->raise();
+}
+
+void DisplayOverlay::reserve(int width) {
+    if (!m_reserved)
+        return;
+    QMargins m = m_savedMargins;
+    m.setRight(m.right() + width);
+    if (m_reserved->contentsMargins() != m)
+        m_reserved->setContentsMargins(m);
 }
 
 void DisplayOverlay::setBeside(bool on) {
@@ -561,6 +577,7 @@ void DisplayOverlay::keyPressEvent(QKeyEvent *e) {
 
 void DisplayOverlay::closeEvent(QCloseEvent *e) {
     setFullScreen(false);                          // only if it went in for this
+    reserve(0);                                    // the chat gets its room back
     QWidget::closeEvent(e);
 }
 

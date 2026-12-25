@@ -524,8 +524,11 @@ Linux program) serves it on 127.0.0.1:3128.
 **GUI programs.** In an Apple container the model can start a graphical
 (X11) program with `start_app`: a browser, an IDE, a disassembler's GUI, a
 Windows program under Wine. It runs in the chat's box as a background job, on a
-virtual screen (1280×800) from TigerVNC's Xvnc, which the model installs first
-(`install_tools`). The screen shows on the program's card, scaled to it: click
+virtual screen (1280×800, in colour) from TigerVNC's Xvnc, which the model
+installs first (`install_tools`). If the box has a window manager (openbox,
+fluxbox, icewm, xfwm4 or twm), the screen starts it first, so windows get title
+bars and can be moved, resized and stacked; without one they stay where they
+open. The model is asked to install openbox with TigerVNC. The screen shows on the program's card, scaled to it: click
 it to use the program with your mouse and keyboard (⌘ and ⌃ both act as
 Control; Tab and the arrows go to the program while it has focus), and the
 model can look at it with `screenshot`. **⤢ Larger view** shows the screen over
@@ -539,6 +542,12 @@ the network. The screen goes when the program ends, or when you press Stop.
   whatever it asks for. Each still shows on the Runs tab with what it ran with.
 - Either way, two kinds of run always ask: one that wants a folder of yours,
   and root in Docker (below).
+- **danger mode :P** (on the Chat tab, on a run's card, and on the run in the
+  chat) asks you once, then no run of the chat asks at all: not for the
+  network, root, powers, one of your folders, or root in Docker. Runs still
+  happen in the sandbox with what they ask for, and show on the Runs tab. While
+  it's on, the chat's header says **⚠ danger mode :P**; click it to turn it off
+  (or use Ask again).
 - **Ask again** on the Chat tab goes back to asking for every run.
 
 A request nobody answers is dropped after 15 minutes; stopping the reply

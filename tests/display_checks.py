@@ -67,8 +67,11 @@ except display.VNCError as e:
 # ---- the display job ------------------------------------------------------------------------
 script = display.job_script("xclock")
 check(f"-rfbunixpath {display.GUEST_SOCKET}" in script and "-SecurityTypes None" in script and
-      "-rfbport -1" in script and "export DISPLAY=:1\nxclock" in script and script.index("Xvnc :1") < script.index("xclock"),
+      "-rfbport -1" in script and "export DISPLAY=:1\n" in script and script.rstrip().endswith("\nxclock") and
+      script.index("Xvnc :1") < script.index("export DISPLAY") < script.index("\nxclock"),
       "the job starts Xvnc on the box's socket (no TCP, no password), then the program on its display")
+check("for wm in openbox fluxbox icewm xfwm4 twm" in script and script.index("for wm in") < script.index("\nxclock"),
+      "a window manager starts before the program, when the box has one")
 check(display.GUEST_SOCKET.startswith("/var/tmp/") and display.XVNC_PACKAGES["apt"] == ["tigervnc-standalone-server"],
       "the socket is on the box's own file system; where Xvnc comes from is known")
 

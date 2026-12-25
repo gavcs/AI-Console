@@ -136,7 +136,9 @@ def _write_json(path: Path, obj) -> None:
 
 
 def allow_mode() -> dict:
-    """The chat's approval mode (--allow-file): {"mode": "ask" | "like" | "all", "granted": {...}}."""
+    """The chat's approval mode (--allow-file): {"mode": "ask" | "like" | "all" | "danger", "granted": {...}}.
+    "danger" (the app's "danger mode :P"): nothing asks, not even a run that wants one of your folders
+    or root in Docker."""
     try:
         a = json.loads(ALLOW_FILE.read_text(encoding="utf-8")) if ALLOW_FILE else {}
     except (OSError, ValueError):
@@ -145,7 +147,7 @@ def allow_mode() -> dict:
         a = {}
     mode = a.get("mode") or ("like" if a.get("runs") else "ask")
     g = a.get("granted") if isinstance(a.get("granted"), dict) else {}
-    return {"mode": mode if mode in ("ask", "like", "all") else "ask",
+    return {"mode": mode if mode in ("ask", "like", "all", "danger") else "ask",
             "granted": {"network": bool(g.get("network")), "root": bool(g.get("root")),
                         "powers": [str(x) for x in g.get("powers") or [] if isinstance(x, str)],
                         "hosts": [str(x) for x in g.get("hosts") or [] if isinstance(x, str)]}}
@@ -216,9 +218,11 @@ def always_asks(request: dict) -> str:
 
 def pre_allowed(request: dict) -> str:
     """How the chat's mode lets this run go ahead without asking ("" if it has to ask)."""
+    m = allow_mode()
+    if m["mode"] == "danger":
+        return "allowed: danger mode is on for this chat"
     if always_asks(request):
         return ""
-    m = allow_mode()
     if m["mode"] == "all":
         return "allowed: Allow all is on for this chat"
     if request.get("kind") == "install":
@@ -495,7 +499,9 @@ def start_app(command: str, purpose: str = "", timeout_minutes: int = 60, networ
     chat's box, like start_job (same options), on DISPLAY :1; the screen goes when the command
     ends (end a long-running one with stop_job). Needs TigerVNC's Xvnc in the box first: install it
     with install_tools (apt: tigervnc-standalone-server; apk and pacman: tigervnc; dnf:
-    tigervnc-server-minimal), plus the program itself. Only in an Apple container.
+    tigervnc-server-minimal), plus the program itself, and a window manager (openbox) so its windows
+    get title bars and can be moved, resized and stacked: the screen starts openbox, fluxbox, icewm,
+    xfwm4 or twm by itself when one is there. Colour works (24-bit). Only in an Apple container.
     """
     return _start(command, purpose, timeout_minutes, network=network, system=system, arch=arch, hosts=hosts,
                   display=True)

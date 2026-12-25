@@ -18,6 +18,10 @@ GUEST_SOCKET = "/var/tmp/qwo-display.sock"   # on the box's own file system (its
 DISPLAY = ":1"
 SIZE = (1280, 800)
 
+# Window managers the screen starts by itself when the box has one (the first found): title bars,
+# moving, resizing and stacking. Without one, windows stay where they open.
+WINDOW_MANAGERS = ["openbox", "fluxbox", "icewm", "xfwm4", "twm"]
+
 # The X server each system has it in (Xvnc), by package manager.
 XVNC_PACKAGES = {
     "apt": ["tigervnc-standalone-server"],
@@ -29,8 +33,8 @@ XVNC_PACKAGES = {
 
 
 def job_script(command: str) -> str:
-    """The job's script: Xvnc on the box's socket, then `command` on its display. The job ends
-    when the command does (the box with it)."""
+    """The job's script: Xvnc on the box's socket, a window manager if the box has one, then
+    `command` on its display. The job ends when the command does (the box with it)."""
     w, h = SIZE
     return (
         "command -v Xvnc >/dev/null 2>&1 || { echo 'QwO: Xvnc is not in this box: install TigerVNC "
@@ -42,6 +46,10 @@ def job_script(command: str) -> str:
         f"while [ ! -S {GUEST_SOCKET} ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done\n"
         f"[ -S {GUEST_SOCKET} ] || {{ echo 'QwO: the display did not start:' >&2; cat /tmp/qwo-xvnc.log >&2; exit 1; }}\n"
         f"export DISPLAY={DISPLAY}\n"
+        f"for wm in {' '.join(WINDOW_MANAGERS)}; do\n"
+        "  if command -v $wm >/dev/null 2>&1; then $wm >/tmp/qwo-wm.log 2>&1 & break; fi\n"
+        "done\n"
+        "command -v xsetroot >/dev/null 2>&1 && xsetroot -solid '#2a2a30' 2>/dev/null\n"
         f"{command}\n"
     )
 

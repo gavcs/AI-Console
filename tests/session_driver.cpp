@@ -1675,6 +1675,33 @@ static void checkCodeRunner() {
           "a run answered in the chat is answered (Deny here), and its card on the Runs tab says so");
     QFile::remove(p.approvals + "/r1b.json");
     QFile::remove(p.approvals + "/r1b.answer.json");
+    // danger mode :P, from the chat: one question, then nothing asks; the header says so; clicking it ends it.
+    writeRequest(p.approvals, "r1c", QJsonObject{{"folder", "/tmp"}, {"can_always", false}});
+    QPushButton *dangerInChat = nullptr;
+    waitFor([&] {
+        dangerInChat = nullptr;
+        for (QFrame *box : chat.findChildren<QFrame *>("approvalInChat"))
+            if (!box->isHidden())
+                dangerInChat = box->findChild<QPushButton *>("approveDangerInChat");
+        return dangerInChat && card(&chat, "r1c");
+    }, 5000);
+    QTimer::singleShot(200, [] {
+        if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget()))
+            for (QAbstractButton *b : box->buttons())
+                if (b->text() == "Turn it on")
+                    b->click();
+    });
+    if (dangerInChat)
+        dangerInChat->click();
+    auto *badge = chat.findChild<QPushButton *>("dangerBadge");
+    check(dangerInChat && readJson(p.approvals + "/r1c.answer.json")["decision"] == "allow" &&
+              readJson(p.allowFile)["mode"] == "danger" && badge && !badge->isHidden() &&
+              chat.findChild<QPushButton *>("dangerMode") && chat.findChild<QPushButton *>("dangerMode")->isHidden(),
+          "danger mode :P, from a run in the chat (one that wants a folder): it goes ahead, and the header says it's on");
+    badge->click();
+    check(!QFile::exists(p.allowFile) && badge->isHidden(), "...and clicking the header's badge turns it off");
+    QFile::remove(p.approvals + "/r1c.json");
+    QFile::remove(p.approvals + "/r1c.answer.json");
     QFile(go).open(QIODevice::WriteOnly);
     check(waitFor([&] { return !chat.isBusy(); }, 8000), "the reply finishes");
     bool output = false;

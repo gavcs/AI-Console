@@ -312,6 +312,13 @@ async def server_checks():
         n = len(ap.seen)
         out = await call(s, "run_code", language="sh", code="echo allnet", network=True)
         check(len(ap.seen) == n and "Allow all is on" in out, "Allow all: a network run goes ahead without asking")
+        # 0.2.2: danger mode :P: nothing asks, not even a run that wants one of your folders.
+        ALLOW.write_text(json.dumps({"mode": "danger"}))
+        n = len(ap.seen)
+        out = await call(s, "run_code", language="sh", code="echo dangerous > w2.txt; echo done",
+                         folder=str(TMP / "folder"))
+        check(len(ap.seen) == n and "danger mode is on" in out and "done" in out,
+              "danger mode: a run that wants one of your folders goes ahead without asking")
         ALLOW.unlink()
         n = len(ap.seen)
         ap.answers = [{"decision": "allow"}]

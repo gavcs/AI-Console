@@ -191,7 +191,8 @@ private:
     void setChatSystem(const QString &id);    // "" lets the model choose
     void refreshSandboxJobs();
     void checkApprovals();                    // new requests -> cards; gone ones -> "no longer waiting"
-    enum class Grant { Once, LikeThis, All };
+    enum class Grant { Once, LikeThis, All, Danger };
+    bool turnOnDanger();                      // asks once; danger mode :P: no run asks at all
     void answerApproval(const QString &id, bool allow, Grant grant);
     QJsonObject allowMode() const;            // the chat's approval mode (sandbox_allow.json)
     void setAllowMode(const QJsonObject &mode);
@@ -290,6 +291,8 @@ private:
     QLabel         *m_runCodeNote  = nullptr;
     QPushButton    *m_askAgain     = nullptr; // forget "Always for this chat" / Allow all
     QPushButton    *m_allowAll     = nullptr; // Allow all runs of this chat
+    QPushButton    *m_danger       = nullptr; // danger mode :P (Chat tab)
+    QPushButton    *m_dangerBadge  = nullptr; // the header, while it is on: click to ask again
     QPushButton    *m_openWorkspace = nullptr;
     QLabel         *m_boxLine      = nullptr; // what the chat's box has, and its size
     QPushButton    *m_resetBox     = nullptr;

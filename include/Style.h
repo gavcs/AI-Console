@@ -345,6 +345,8 @@ QLabel#runStatus { color: %subtle; }
 QToolButton#runToggle { color: %subtle; border: none; background: transparent; padding: 0 2px; font-size: 14px; }
 QToolButton#runToggle:hover { color: %text; }
 QLabel#runStatus[failed="true"] { color: %text; font-weight: 600; }
+QPushButton#dangerBadge { background: %notice; border: 1px solid %noticeBorder; border-radius: 8px; padding: 4px 10px; font-weight: 600; }
+QPushButton#dangerBadge:hover { border-color: %accent; }
 QFrame#approvalInChat { background: %notice; border: 1px solid %noticeBorder; border-radius: 10px; }
 QLabel#approvalInChatTitle { font-weight: 600; }
 QLabel#approvalInChatCode { background: %card; border: 1px solid %border; border-radius: 6px; padding: 6px 8px; }

@@ -289,9 +289,21 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent) {
         emit panelVisibilityChanged(on);
     });
 
+    m_dangerBadge = new QPushButton("⚠ danger mode :P");
+    m_dangerBadge->setObjectName("dangerBadge");
+    m_dangerBadge->setCursor(Qt::PointingHandCursor);
+    m_dangerBadge->setToolTip("Every run of this chat goes ahead without asking, even one that wants one of your "
+                              "folders or root in Docker. Click to turn it off: runs ask you again.");
+    m_dangerBadge->hide();
+    connect(m_dangerBadge, &QPushButton::clicked, this, [this] {
+        if (!m_messagesPath.isEmpty())
+            QFile::remove(commands::codeRunnerPaths(m_messagesPath).allowFile);
+        drawRunCode();
+    });
     auto *headerRow = new QHBoxLayout;
     headerRow->addWidget(back);
     headerRow->addWidget(m_header, 1);
+    headerRow->addWidget(m_dangerBadge);
     headerRow->addWidget(m_status);
     headerRow->addWidget(m_workToggle);
     headerRow->addWidget(m_viewButton);
@@ -586,6 +598,13 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent) {
                                   "Ask again undoes this.") == QMessageBox::Yes)
             setAllowMode(QJsonObject{{"mode", "all"}});
     });
+    m_danger = new QPushButton("danger mode :P");
+    m_danger->setObjectName("dangerMode");
+    m_danger->setFlat(true);
+    m_danger->setToolTip("No run of this chat asks you at all, not even one that wants one of your folders or "
+                         "root in Docker. Runs still happen in the sandbox, with what they ask for, and show on "
+                         "the Runs tab. The header says it's on; click it there, or Ask again, to turn it off.");
+    connect(m_danger, &QPushButton::clicked, this, [this] { turnOnDanger(); });
     m_openWorkspace = new QPushButton("Show workspace");
     m_openWorkspace->setObjectName("openWorkspace");
     m_openWorkspace->setFlat(true);
@@ -656,6 +675,7 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent) {
     runCodeButtons->addWidget(m_startDocker);
     runCodeButtons->addWidget(m_askAgain);
     runCodeButtons->addWidget(m_allowAll);
+    runCodeButtons->addWidget(m_danger);
     runCodeButtons->addWidget(m_openWorkspace);
     runCodeButtons->addStretch(1);
     chatCol->addLayout(runCodeButtons);
@@ -2470,6 +2490,10 @@ void ChatPage::drawRunCode() {
     }
     m_runCodeNote->setText(
         !on ? QStringLiteral("Off: the model can't run code in this chat.")
+        : how == QLatin1String("danger")
+            ? QStringLiteral("⚠ Danger mode :P: every run goes ahead without asking, whatever it asks for, one of "
+                             "your folders and root in Docker included. Runs still happen in the sandbox and show "
+                             "on the Runs tab. Ask again turns it off.")
         : how == QLatin1String("all")
             ? QStringLiteral("Allow all: runs go ahead without asking, whatever they ask for. One of your folders, "
                              "or root in Docker, still asks.")
@@ -2478,8 +2502,11 @@ void ChatPage::drawRunCode() {
                              "Anything more, one of your folders, or root in Docker, still asks.").arg(granted)
             : QStringLiteral("Each run asks you first, on the Runs tab, showing what it asks for. By default: no "
                              "network, as you with no special powers, writes only to this chat's workspace."));
-    m_askAgain->setVisible(on && (how == QLatin1String("like") || how == QLatin1String("all")));
-    m_allowAll->setVisible(on && how != QLatin1String("all"));
+    m_askAgain->setVisible(on && (how == QLatin1String("like") || how == QLatin1String("all") ||
+                                  how == QLatin1String("danger")));
+    m_allowAll->setVisible(on && how != QLatin1String("all") && how != QLatin1String("danger"));
+    m_danger->setVisible(on && how != QLatin1String("danger"));
+    m_dangerBadge->setVisible(on && how == QLatin1String("danger"));
     m_openWorkspace->setVisible(on && QFileInfo(p.workspace).isDir());
     // The chat's system: the model chooses, or the one you set (sandbox_system.json).
     const QJsonArray systems = commands::sandboxSystems();
@@ -3024,6 +3051,15 @@ void ChatPage::addRunApproval(Run &run, const QJsonObject &req) {
         later->addWidget(all);
         later->addStretch(1);
     }
+    {
+        auto *danger = new QPushButton("danger mode :P");
+        danger->setObjectName("approveDanger");
+        danger->setFlat(true);
+        danger->setToolTip("Allow this run, and let every run of this chat go ahead without asking, even one that "
+                           "wants one of your folders or root in Docker");
+        connect(danger, &QPushButton::clicked, this, [this, id] { answerApproval(id, true, Grant::Danger); });
+        later->addWidget(danger);
+    }
     auto *deny = new QPushButton("Deny");
     deny->setObjectName("approveDeny");
     connect(deny, &QPushButton::clicked, this, [this, id] { answerApproval(id, false, Grant::Once); });
@@ -3322,6 +3358,13 @@ void ChatPage::updateApprovalChip() {
     deny->setObjectName("approveDenyInChat");
     connect(deny, &QPushButton::clicked, this, [this, id] { answerApproval(id, false, Grant::Once); });
     row->addWidget(deny);
+    auto *danger = new QPushButton("danger mode :P");
+    danger->setObjectName("approveDangerInChat");
+    danger->setFlat(true);
+    danger->setToolTip("Allow this run, and let every run of this chat go ahead without asking, even one that "
+                       "wants one of your folders or root in Docker");
+    connect(danger, &QPushButton::clicked, this, [this, id] { answerApproval(id, true, Grant::Danger); });
+    row->addWidget(danger);
     row->addStretch(1);
     m_approvalCount = new QLabel(more);
     m_approvalCount->setObjectName("subtle");
@@ -3367,6 +3410,33 @@ void ChatPage::setAllowMode(const QJsonObject &mode) {
     drawRunCode();
 }
 
+bool ChatPage::turnOnDanger() {
+    if (m_messagesPath.isEmpty())
+        return false;
+    if (allowMode().value("mode").toString() != QLatin1String("danger")) {
+        QMessageBox ask(QMessageBox::Warning, "Danger mode :P",
+                        "No run of this chat will ask you again, whatever it asks for: the network, root, "
+                        "special powers, one of your folders (read and write), root in Docker.\n\n"
+                        "Runs still happen in the sandbox and show on the Runs tab. The chat's header says it's "
+                        "on; click it there to turn it off.",
+                        QMessageBox::Cancel, this);
+        ask.setObjectName("dangerConfirm");
+        QPushButton *yes = ask.addButton("Turn it on", QMessageBox::AcceptRole);
+        ask.exec();
+        if (ask.clickedButton() != yes)
+            return false;
+        setAllowMode(QJsonObject{{"mode", "danger"}});
+    }
+    // The runs already waiting go ahead too.
+    QStringList waiting;
+    for (const Run &r : std::as_const(m_runs))
+        if (r.waiting)
+            waiting << r.approvalId;
+    for (const QString &id : waiting)
+        answerApproval(id, true, Grant::Once);
+    return true;
+}
+
 void ChatPage::answerApproval(const QString &id, bool allow, Grant grant) {
     Run *run = findRun(QString(), id);
     if (!run || !run->waiting || m_messagesPath.isEmpty())
@@ -3375,6 +3445,10 @@ void ChatPage::answerApproval(const QString &id, bool allow, Grant grant) {
     if (!QFile::exists(p.approvals + '/' + id + ".json")) {
         markApprovalGone(id, QStringLiteral("No longer waiting: the run was withdrawn or timed out."));
         updateApprovalChip();
+        return;
+    }
+    if (allow && grant == Grant::Danger) {
+        turnOnDanger();                       // (once on, it answers the runs waiting, this one included)
         return;
     }
     // The mode first, so that the runs after this one find it.

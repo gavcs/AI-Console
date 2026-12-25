@@ -362,7 +362,10 @@ private:
     QList<Run>      m_runs;                   // in the order they started (cards: newest on top)
     QVBoxLayout    *m_runsList     = nullptr; // Runs tab
     QLabel         *m_runsEmpty    = nullptr;
-    QPushButton    *m_approvalChip = nullptr; // transcript: a run waits for you
+    QPushButton    *m_approvalChip = nullptr; // transcript: a run waits for you (its "Details" button)
+    QFrame         *m_approvalBox = nullptr;  // transcript: the run waiting, answerable there
+    QLabel         *m_approvalCount = nullptr;
+    QString         m_approvalShown;          // which run it shows
     QPushButton    *m_jobsChip     = nullptr; // transcript: worker jobs still running
     int             m_jobShown     = 0;       // the job page's job
     PanelTab        m_jobFrom      = ActiveTab;   // the tab it was opened from (Back)

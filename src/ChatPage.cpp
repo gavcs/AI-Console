@@ -1,6 +1,8 @@
 #include "ChatPage.h"
 #include "DisplayView.h"
 
+#include <QFontDatabase>
+
 #include <QAbstractTextDocumentLayout>
 #include <QBuffer>
 #include <QComboBox>
@@ -1369,6 +1371,9 @@ void ChatPage::clearTranscript() {
     m_stickToBottom = true;
     m_turnTexts.clear();
     m_approvalChip = nullptr;                 // (they were among the blocks)
+    m_approvalBox = nullptr;
+    m_approvalCount = nullptr;
+    m_approvalShown.clear();
     m_jobsChip = nullptr;
     for (const Run &r : std::as_const(m_runs))
         delete r.card;
@@ -1957,8 +1962,25 @@ void ChatPage::refreshSandboxJobs() {
         const QString state = info.value("state").toString();
         // A GUI program's screen: shown on its card while it runs (python/display.py).
         if (state == QLatin1String("running") && !r.display && !info.value("display").toString().isEmpty()) {
-            r.display = new DisplayView(info.value("display").toString());
-            r.layout->insertWidget(r.layout->indexOf(r.jobStop), r.display);
+            const QString socket = info.value("display").toString();
+            r.display = new DisplayView(socket);
+            auto *larger = new QPushButton(QStringLiteral("⤢ Larger view"));
+            larger->setObjectName("displayLarger");
+            larger->setToolTip("Shows the screen over the whole window, at up to its real size (1280×800)");
+            const QString title = QStringLiteral("GUI program · ") + r.jobId;
+            connect(larger, &QPushButton::clicked, this, [this, socket, title] { DisplayOverlay::open(this, socket, title); });
+            auto *row = new QHBoxLayout;
+            row->setContentsMargins(0, 0, 0, 0);
+            row->addStretch(1);
+            row->addWidget(larger);
+            auto *screen = new QWidget;
+            screen->setObjectName("displayBox");
+            auto *col = new QVBoxLayout(screen);
+            col->setContentsMargins(0, 0, 0, 0);
+            col->setSpacing(4);
+            col->addLayout(row);
+            col->addWidget(r.display);
+            r.layout->insertWidget(r.layout->indexOf(r.jobStop), screen);
         }
         if (!state.isEmpty() && state != QLatin1String("running")) {
             r.jobEnded = r.done = true;
@@ -3196,32 +3218,130 @@ void ChatPage::checkApprovals() {
     drawRunCode();
 }
 
+// The run waiting for you, in the transcript too, where you can answer it: what it is for, what it
+// asks for, the start of its code, and Allow once / Always for this chat / Deny. Its full card is on
+// the Runs tab (Details). With several waiting, the oldest, and how many more.
 void ChatPage::updateApprovalChip() {
+    const Run *first = nullptr;
     int n = 0;
     for (const Run &r : std::as_const(m_runs))
-        n += r.waiting;
-    if (!n) {
-        if (m_approvalChip) {
-            m_approvalChip->hide();
-            m_approvalChip->deleteLater();
-            m_approvalChip = nullptr;
+        if (r.waiting) {
+            ++n;
+            if (!first)
+                first = &r;
         }
+    const auto drop = [this] {
+        if (m_approvalChip)
+            m_approvalChip->hide();
+        if (m_approvalBox) {
+            m_approvalBox->hide();
+            m_approvalBox->deleteLater();
+        }
+        m_approvalBox = nullptr;
+        m_approvalChip = nullptr;
+        m_approvalCount = nullptr;
+        m_approvalShown.clear();
+    };
+    if (!n) {
+        drop();
         return;
     }
-    if (!m_approvalChip) {
-        m_approvalChip = new QPushButton;
-        m_approvalChip->setObjectName("approvalChip");
-        m_approvalChip->setCursor(Qt::PointingHandCursor);
-        connect(m_approvalChip, &QPushButton::clicked, this, [this] {
-            m_workToggle->setChecked(true);
-            showPanel(RunsTab);
-        });
-        m_stickToBottom = true;
-        addBlock(m_approvalChip);
-        m_blocks->setAlignment(m_approvalChip, Qt::AlignLeft);
+    const QString more = n > 1 ? QStringLiteral("%1 more wait on the Runs tab").arg(n - 1) : QString();
+    if (m_approvalBox && m_approvalShown == first->approvalId) {
+        m_approvalCount->setText(more);
+        m_approvalCount->setVisible(!more.isEmpty());
+        return;
     }
-    m_approvalChip->setText(n == 1 ? QStringLiteral("⏳  The model wants to run code: review it on the Runs tab")
-                                   : QStringLiteral("⏳  %1 runs wait for you on the Runs tab").arg(n));
+    drop();
+    const QJsonObject req = first->request;
+    const QString id = first->approvalId;
+    const QString kind = req.value("kind").toString();
+    const QString what = kind == QLatin1String("install") ? QStringLiteral("install tools")
+                         : kind == QLatin1String("app")   ? QStringLiteral("start a GUI program")
+                         : kind == QLatin1String("job")   ? QStringLiteral("start a background job")
+                         : kind == QLatin1String("shell") ? QStringLiteral("run a shell command")
+                                                          : QStringLiteral("run code");
+    auto *box = new QFrame;
+    box->setObjectName("approvalInChat");
+    auto *v = new QVBoxLayout(box);
+    v->setContentsMargins(12, 10, 12, 10);
+    v->setSpacing(6);
+    const QString who = req.value("who").toString();
+    auto *head = new QLabel(QStringLiteral("⏳  %1 wants to %2").arg(who.isEmpty() ? QStringLiteral("The model") : who, what));
+    head->setObjectName("approvalInChatTitle");
+    head->setTextFormat(Qt::PlainText);
+    v->addWidget(head);
+    if (const QString purpose = req.value("purpose").toString(); !purpose.isEmpty()) {
+        auto *why = new QLabel(purpose);
+        why->setTextFormat(Qt::PlainText);
+        why->setWordWrap(true);
+        v->addWidget(why);
+    }
+    // What it asks for: the lines marked ⚠, and the network line whatever it says.
+    QStringList asks;
+    for (const QJsonValue &line : req.value("permissions").toArray()) {
+        const QJsonObject l = line.toObject();
+        if (l.value("warn").toBool() || l.value("label").toString() == QLatin1String("Network"))
+            asks << (l.value("warn").toBool() ? QStringLiteral("⚠ ") : QString()) + l.value("label").toString() +
+                        QStringLiteral(": ") + l.value("value").toString();
+    }
+    if (!asks.isEmpty()) {
+        auto *a = new QLabel(asks.join(QLatin1Char('\n')));
+        a->setObjectName("subtle");
+        a->setTextFormat(Qt::PlainText);
+        a->setWordWrap(true);
+        v->addWidget(a);
+    }
+    QStringList code = req.value("code").toString().split(QLatin1Char('\n'));
+    const bool cut = code.size() > 4;
+    while (code.size() > 4)
+        code.removeLast();
+    if (!code.join(QString()).trimmed().isEmpty()) {
+        auto *c = new QLabel(code.join(QLatin1Char('\n')) + (cut ? QStringLiteral("\n…") : QString()));
+        c->setObjectName("approvalInChatCode");
+        c->setTextFormat(Qt::PlainText);
+        c->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+        c->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        v->addWidget(c);
+    }
+    auto *row = new QHBoxLayout;
+    row->setSpacing(6);
+    auto *once = new QPushButton("Allow once");
+    once->setObjectName("approveOnceInChat");
+    connect(once, &QPushButton::clicked, this, [this, id] { answerApproval(id, true, Grant::Once); });
+    row->addWidget(once);
+    if (req.value("can_always").toBool()) {
+        auto *always = new QPushButton("Always for this chat");
+        always->setObjectName("approveAlwaysInChat");
+        always->setToolTip("Let this chat's runs that ask for no more than this one go ahead without asking. Ask "
+                           "again, on the Chat tab, undoes it.");
+        connect(always, &QPushButton::clicked, this, [this, id] { answerApproval(id, true, Grant::LikeThis); });
+        row->addWidget(always);
+    }
+    auto *deny = new QPushButton("Deny");
+    deny->setObjectName("approveDenyInChat");
+    connect(deny, &QPushButton::clicked, this, [this, id] { answerApproval(id, false, Grant::Once); });
+    row->addWidget(deny);
+    row->addStretch(1);
+    m_approvalCount = new QLabel(more);
+    m_approvalCount->setObjectName("subtle");
+    m_approvalCount->setVisible(!more.isEmpty());
+    row->addWidget(m_approvalCount);
+    m_approvalChip = new QPushButton("Details on the Runs tab");
+    m_approvalChip->setObjectName("approvalChip");
+    m_approvalChip->setFlat(true);
+    m_approvalChip->setCursor(Qt::PointingHandCursor);
+    m_approvalChip->setToolTip("The run's full card: everything it asks for, its whole code, and Allow all");
+    connect(m_approvalChip, &QPushButton::clicked, this, [this] {
+        m_workToggle->setChecked(true);
+        showPanel(RunsTab);
+    });
+    row->addWidget(m_approvalChip);
+    v->addLayout(row);
+    m_approvalBox = box;
+    m_approvalShown = id;
+    m_stickToBottom = true;
+    addBlock(box);
 }
 
 QJsonObject ChatPage::allowMode() const {

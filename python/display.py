@@ -2,8 +2,8 @@
 
 A GUI program runs in a box as a background job (sandbox.start_job(display=True)): TigerVNC's Xvnc
 gives it an X display, :1, and serves it as VNC on a Unix socket in the box, which the helper
-relays out to a socket on this Mac (aiconsole-vm --socket-out). The chat's Display panel is a VNC
-client on that socket (src/DisplayView.cpp); screenshot() here is one for the model.
+relays out to a socket on this Mac (aiconsole-vm --socket-out). The program's card in the chat has
+a VNC client on that socket (src/DisplayView.cpp); screenshot() here is one for the model.
 
 Only VNC's plain parts are used: version 3.8, no authentication (the socket is only yours: 0600, in
 a folder of yours), 32-bit true colour, raw pixels.

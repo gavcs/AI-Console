@@ -488,7 +488,11 @@ asked (if one did) and everything the run asks for, one line each: the
 sandbox, the network, who it runs as (you or root, and with which powers),
 your files, and its limits. What is risky is in bold with ⚠. The run then gets
 exactly that. Its buttons: **Allow once**, **Always for this chat**, **Allow
-all** and **Deny**; a line in the chat says a run is waiting. Once it has run,
+all** and **Deny**. The chat shows the run waiting too, at the end of the
+conversation: what it is for, what it asks for (what is risky, and the
+network), the start of its code, and **Allow once**, **Always for this chat**
+and **Deny**, so you can answer it there; **Details on the Runs tab** opens
+its full card. Once it has run,
 the card says what it **ran with** (and how it was allowed), how it ended and
 its output, and the chat's work shows one line for it. Each card folds under
 its ▾ to its header (what it is, what it is for, how it ended). When you send a
@@ -524,7 +528,11 @@ virtual screen (1280×800) from TigerVNC's Xvnc, which the model installs first
 (`install_tools`). The screen shows on the program's card, scaled to it: click
 it to use the program with your mouse and keyboard (⌘ and ⌃ both act as
 Control; Tab and the arrows go to the program while it has focus), and the
-model can look at it with `screenshot`. The display reaches the app through a
+model can look at it with `screenshot`. **⤢ Larger view** shows the screen over
+the window at up to its real size; there, **◧ Chat beside it** keeps the chat
+on the left (drag the edge between them), where you can read it and answer
+runs, and **⛶ Full screen** takes the window full screen (✕ or Esc goes back).
+The display reaches the app through a
 Unix socket the box's helper relays out to a folder only you can open, never
 the network. The screen goes when the program ends, or when you press Stop.
 - **Allow all** (on a card, or on the Chat tab) lets every run go ahead,

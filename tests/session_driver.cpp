@@ -23,6 +23,7 @@
 #include "temp_data.h"
 #include <QDialog>
 #include <QMessageBox>
+#include <QPointer>
 #include <QMouseEvent>
 #include <QKeyEvent>
 #include <QTemporaryDir>
@@ -1304,6 +1305,27 @@ static void checkDisplayView() {
                      got.contains("{\"key\": 99, \"down\": true}");
           }, 5000),
           "...and passes clicks (at the right place) and keys to the program, Control+letter as the letter");
+    // The larger view: over the window, then beside the chat, then back.
+    {
+        QWidget window;
+        window.resize(1000, 700);
+        window.show();
+        DisplayOverlay *big = DisplayOverlay::open(&window, sock, "GUI program · test");
+        const bool over = big && big->geometry() == window.rect() && big->isVisible() &&
+                          waitFor([&] { return big->view()->connected(); }, 5000);
+        if (big)
+            big->setBeside(true);
+        const bool beside = big && big->x() > 0 && big->x() + big->width() == window.width() && big->width() < 1000;
+        QPointer<DisplayOverlay> gone(big);
+        if (big)
+            big->close();
+        waitFor([&] {
+            QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+            return gone.isNull();
+        }, 2000);
+        check(over && beside && gone.isNull() && !window.isFullScreen(),
+              "⤢ Larger view shows the screen over the window, or beside the chat, and goes back");
+    }
     view.clearFocus();
     QWidget other;
     other.show();
@@ -1618,6 +1640,12 @@ static void checkCodeRunner() {
     check(shows && run->findChild<QPushButton *>("approveAlways") && run->findChild<QPushButton *>("approveAll") &&
               run->findChild<QLabel *>("runStatus")->text() == "Waiting for you",
           "it shows the code, and Allow once / Always for this chat / Allow all / Deny");
+    QFrame *inChat = chat.findChild<QFrame *>("approvalInChat");
+    check(inChat && inside(inChat, "transcriptColumn") && inChat->findChild<QPushButton *>("approveOnceInChat") &&
+              inChat->findChild<QPushButton *>("approveAlwaysInChat") && inChat->findChild<QPushButton *>("approveDenyInChat") &&
+              inChat->findChild<QLabel *>("approvalInChatCode") &&
+              inChat->findChild<QLabel *>("approvalInChatCode")->text().contains("print('hi')"),
+          "the chat shows the run too, with its code, and Allow once / Always for this chat / Deny there");
     shot(chat, "coderunner-card");
     run->findChild<QPushButton *>("approveOnce")->click();
     const QJsonObject a1 = readJson(p.approvals + "/r1.answer.json");
@@ -1628,6 +1656,25 @@ static void checkCodeRunner() {
           "Allow once answers the request; the card says so; the chat's line goes");
     QFile::remove(p.approvals + "/r1.json");
     QFile::remove(p.approvals + "/r1.answer.json");
+    // Answered in the chat: the same answer, and the card says so.
+    writeRequest(p.approvals, "r1b", {});
+    QPushButton *denyInChat = nullptr;
+    waitFor([&] {
+        denyInChat = nullptr;
+        for (QFrame *box : chat.findChildren<QFrame *>("approvalInChat"))
+            if (!box->isHidden())
+                denyInChat = box->findChild<QPushButton *>("approveDenyInChat");
+        return denyInChat && card(&chat, "r1b");
+    }, 5000);
+    if (denyInChat)
+        denyInChat->click();
+    QFrame *r1b = card(&chat, "r1b");
+    check(denyInChat && readJson(p.approvals + "/r1b.answer.json")["decision"] == "deny" && r1b &&
+              r1b->findChild<QLabel *>("approvalState") &&
+              r1b->findChild<QLabel *>("approvalState")->text().contains("denied"),
+          "a run answered in the chat is answered (Deny here), and its card on the Runs tab says so");
+    QFile::remove(p.approvals + "/r1b.json");
+    QFile::remove(p.approvals + "/r1b.answer.json");
     QFile(go).open(QIODevice::WriteOnly);
     check(waitFor([&] { return !chat.isBusy(); }, 8000), "the reply finishes");
     bool output = false;

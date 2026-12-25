@@ -5,6 +5,7 @@
 #include <QWidget>
 
 class QLocalSocket;
+class QPushButton;
 class QTimer;
 
 // ---------------------------------------------------------------------------
@@ -32,6 +33,8 @@ public:
 
     // For tests: the framebuffer point a widget point maps to (-1, -1 outside it).
     QPoint toScreen(const QPointF &p) const;
+    // Scaled up past its real size to fill the widget (on a card: yes; in the large view: no).
+    void setUpscale(bool on) { m_upscale = on; update(); }
 
 signals:
     void stateChanged(const QString &text);   // "Waiting for the screen…", "Connected", "The screen closed"
@@ -73,4 +76,38 @@ private:
     int m_rectsLeft = -1;
     QList<quint32> m_down;           // keys held, released on focus loss
     QString m_state;
+    bool m_upscale = true;
+};
+
+// The same screen, large: over the window (not a window of its own), scaled to fit and never past
+// its real size, with its own connection to the display (the display is shared). Over the whole
+// window, or beside the chat (the chat stays on the left, where you can read it and answer runs;
+// drag the edge between them); and the window can go full screen with it. ✕ or Esc (when the
+// screen itself doesn't have your keyboard) goes back, and out of full screen if it went in.
+class DisplayOverlay : public QWidget {
+    Q_OBJECT
+public:
+    static DisplayOverlay *open(QWidget *over, const QString &socketPath, const QString &title);
+    DisplayView *view() const { return m_view; }
+    bool beside() const { return m_beside; }
+    void setBeside(bool on);
+    void setFullScreen(bool on);
+
+protected:
+    bool eventFilter(QObject *o, QEvent *e) override;
+    void keyPressEvent(QKeyEvent *e) override;
+    void paintEvent(QPaintEvent *) override;
+    void closeEvent(QCloseEvent *e) override;
+
+private:
+    DisplayOverlay(QWidget *over, const QString &socketPath, const QString &title);
+    void place();
+
+    DisplayView *m_view = nullptr;
+    QWidget *m_edge = nullptr;                 // beside the chat: dragged to share the window
+    QPushButton *m_besideButton = nullptr;
+    QPushButton *m_fullButton = nullptr;
+    bool m_beside = false;
+    double m_share = 0.62;                     // beside the chat: how much of the window's width it takes
+    bool m_madeFullScreen = false;             // it put the window in full screen (and takes it out)
 };

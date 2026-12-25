@@ -490,7 +490,7 @@ def start_job(command: str, purpose: str = "", timeout_minutes: int = 30, networ
 def start_app(command: str, purpose: str = "", timeout_minutes: int = 60, network: bool = False,
               system: str = "", arch: str = "", hosts: list[str] | None = None) -> str:
     """Start a GUI (X11) program in the background on a virtual screen (1280×800) that the user sees
-    and can use in the chat's Display panel, once they approve it: a browser, an IDE, a game, a
+    and can use on its card in the chat, once they approve it: a browser, an IDE, a game, a
     disassembler's GUI, a Windows program under Wine. Look at it with screenshot. It runs in the
     chat's box, like start_job (same options), on DISPLAY :1; the screen goes when the command
     ends (end a long-running one with stop_job). Needs TigerVNC's Xvnc in the box first: install it
@@ -503,8 +503,7 @@ def start_app(command: str, purpose: str = "", timeout_minutes: int = 60, networ
 
 @mcp.tool()
 def screenshot(job_id: str = ""):
-    """A picture of a GUI program's virtual screen (start_app), as the user sees it in the Display
-    panel. job_id: the app's job; leave it out for the newest one still running."""
+    """A picture of a GUI program's virtual screen (start_app), as the user sees it on its card. job_id: the app's job; leave it out for the newest one still running."""
     with _jobs_lock:
         apps = [j for j in JOBS.values() if j.display and j.proc.poll() is None]
     job = next((j for j in apps if j.id == job_id), None) if job_id else (apps[-1] if apps else None)
@@ -552,8 +551,8 @@ def _start(command: str, purpose: str = "", timeout_minutes: int = 30, *, networ
                                                "warn": False})
     if display:
         perms.insert(1, {"label": "Display", "warn": False,
-                         "value": "a virtual screen in the box, shown in the chat's Display panel, where you can "
-                                  "use it too; the model can take screenshots of it"})
+                         "value": "a virtual screen in the box (1280×800), shown on this card, where you can use "
+                                  "it too (⤢ Larger view shows it over the window); the model can take screenshots of it"})
     request = {"kind": "app" if display else "job", "language": shell, "sandbox": name, "system": chosen.id if chosen else "", "arch": cpu, "code": command[:CODE_SHOWN], "code_cut": len(command) > CODE_SHOWN,
                "purpose": purpose.strip()[:500], "files": [], "network": bool(network), "hosts": hosts, "folder": "",
                "root": bool(root), "powers": names, "use": use, "timeout": timeout, "cwd": cwd,
@@ -575,7 +574,7 @@ def _start(command: str, purpose: str = "", timeout_minutes: int = 30, *, networ
             report = (f"sandbox: {name} ({sandbox.describe(bool(network), '', bool(root), names, use == 'docker', hosts)}) "
                       f"· {how}\n{'APP' if display else 'JOB'} STARTED: {job_id}, running in the background for up to "
                       f"{timeout // 60} min. Read its output with job_output(\"{job_id}\"); stop it with stop_job."
-                      + (" Its screen is in the chat's Display panel; look at it with screenshot." if display else ""))
+                      + (" Its screen shows on its card in the chat; look at it with screenshot." if display else ""))
             if rid and APPROVALS is not None:
                 with contextlib.suppress(OSError):
                     _write_json(APPROVALS / f"{rid}.job", {"job": job_id})

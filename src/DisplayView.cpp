@@ -1,6 +1,10 @@
 #include "DisplayView.h"
 
+#include <QHBoxLayout>
 #include <QKeyEvent>
+#include <QLabel>
+#include <QPushButton>
+#include <QVBoxLayout>
 #include <QLocalSocket>
 #include <QMouseEvent>
 #include <QPainter>
@@ -269,7 +273,11 @@ QRectF DisplayView::target() const {
     if (m_screen.isNull())
         return {};
     QSizeF s = m_screen.size();
-    s.scale(size(), Qt::KeepAspectRatio);
+    if (!m_upscale && s.width() <= width() && s.height() <= height()) {
+        // It fits at its real size: drawn 1:1, sharp.
+    } else {
+        s.scale(size(), Qt::KeepAspectRatio);
+    }
     return QRectF(QPointF((width() - s.width()) / 2, (height() - s.height()) / 2), s);
 }
 
@@ -412,4 +420,154 @@ void DisplayView::focusOutEvent(QFocusEvent *e) {
         sendKey(k, false);
     QWidget::focusOutEvent(e);
     update();
+}
+
+// ---- the large view ---------------------------------------------------------------------------
+
+DisplayOverlay *DisplayOverlay::open(QWidget *over, const QString &socketPath, const QString &title) {
+    QWidget *top = over ? over->window() : nullptr;
+    if (!top)
+        return nullptr;
+    for (DisplayOverlay *old : top->findChildren<DisplayOverlay *>(QString(), Qt::FindDirectChildrenOnly))
+        old->close();
+    auto *o = new DisplayOverlay(top, socketPath, title);
+    o->show();
+    o->raise();
+    o->m_view->setFocus(Qt::OtherFocusReason);
+    return o;
+}
+
+DisplayOverlay::DisplayOverlay(QWidget *over, const QString &socketPath, const QString &title) : QWidget(over) {
+    setObjectName("displayOverlay");
+    setAttribute(Qt::WA_DeleteOnClose);
+    over->installEventFilter(this);
+    auto *name = new QLabel(title);
+    name->setObjectName("displayOverlayTitle");
+    auto *hint = new QLabel("Click the screen to use it · Esc goes back when it isn't using your keyboard");
+    hint->setObjectName("subtle");
+    hint->setWordWrap(true);
+    m_besideButton = new QPushButton("◧ Chat beside it");
+    m_besideButton->setObjectName("displayOverlayBeside");
+    m_besideButton->setCheckable(true);
+    m_besideButton->setFocusPolicy(Qt::NoFocus);
+    m_besideButton->setToolTip("Keeps the chat on the left, where you can read it and answer runs; drag the edge between them");
+    connect(m_besideButton, &QPushButton::toggled, this, &DisplayOverlay::setBeside);
+    m_fullButton = new QPushButton("⛶ Full screen");
+    m_fullButton->setObjectName("displayOverlayFull");
+    m_fullButton->setCheckable(true);
+    m_fullButton->setFocusPolicy(Qt::NoFocus);
+    connect(m_fullButton, &QPushButton::toggled, this, &DisplayOverlay::setFullScreen);
+    auto *back = new QPushButton("✕ Back to the chat");
+    back->setObjectName("displayOverlayClose");
+    back->setFocusPolicy(Qt::NoFocus);
+    connect(back, &QPushButton::clicked, this, &QWidget::close);
+    auto *bar = new QHBoxLayout;
+    bar->addWidget(name);
+    bar->addSpacing(12);
+    bar->addWidget(hint, 1);
+    bar->addWidget(m_besideButton);
+    bar->addWidget(m_fullButton);
+    bar->addWidget(back);
+    m_view = new DisplayView(socketPath);
+    m_view->setUpscale(false);                       // as large as it really is, at most
+    m_view->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    auto *layout = new QVBoxLayout(this);
+    layout->setContentsMargins(18, 14, 18, 18);
+    layout->setSpacing(10);
+    layout->addLayout(bar);
+    layout->addWidget(m_view, 1);
+    connect(m_view, &DisplayView::stateChanged, this, [this](const QString &state) {
+        if (state == QLatin1String("The screen closed"))
+            close();
+    });
+    m_edge = new QWidget(this);
+    m_edge->setObjectName("displayOverlayEdge");
+    m_edge->setCursor(Qt::SplitHCursor);
+    m_edge->setToolTip("Drag to give the chat or the screen more room");
+    m_edge->installEventFilter(this);
+    m_edge->hide();
+    place();
+}
+
+void DisplayOverlay::place() {
+    auto *top = parentWidget();
+    if (!top)
+        return;
+    const QRect all = top->rect();
+    if (!m_beside) {
+        setGeometry(all);
+        m_edge->hide();
+        return;
+    }
+    const int w = qBound(360, int(all.width() * m_share), qMax(360, all.width() - 320));
+    setGeometry(all.width() - w, 0, w, all.height());
+    m_edge->setGeometry(0, 0, 8, height());
+    m_edge->show();
+    m_edge->raise();
+}
+
+void DisplayOverlay::setBeside(bool on) {
+    m_beside = on;
+    if (m_besideButton->isChecked() != on)
+        m_besideButton->setChecked(on);
+    place();
+    update();
+}
+
+void DisplayOverlay::setFullScreen(bool on) {
+    QWidget *top = parentWidget() ? parentWidget()->window() : nullptr;
+    if (!top)
+        return;
+    if (m_fullButton->isChecked() != on)
+        m_fullButton->setChecked(on);
+    if (on && !top->isFullScreen()) {
+        top->showFullScreen();
+        m_madeFullScreen = true;
+    } else if (!on && top->isFullScreen() && m_madeFullScreen) {
+        top->showNormal();
+        m_madeFullScreen = false;
+    }
+    m_fullButton->setText(on ? QStringLiteral("Exit full screen") : QStringLiteral("⛶ Full screen"));
+}
+
+bool DisplayOverlay::eventFilter(QObject *o, QEvent *e) {
+    if (o == parent() && e->type() == QEvent::Resize)
+        place();
+    if (o == m_edge) {
+        static int grabX = 0;
+        if (e->type() == QEvent::MouseButtonPress) {
+            grabX = int(static_cast<QMouseEvent *>(e)->globalPosition().x());
+            return true;
+        }
+        if (e->type() == QEvent::MouseMove && (static_cast<QMouseEvent *>(e)->buttons() & Qt::LeftButton)) {
+            const int x = int(static_cast<QMouseEvent *>(e)->globalPosition().x());
+            const int total = qMax(1, parentWidget()->width());
+            m_share = qBound(0.3, (width() - (x - grabX)) / double(total), 0.85);
+            grabX = x;
+            place();
+            return true;
+        }
+    }
+    return QWidget::eventFilter(o, e);
+}
+
+void DisplayOverlay::keyPressEvent(QKeyEvent *e) {
+    if (e->key() == Qt::Key_Escape) {             // (the screen keeps Esc while it has the keyboard)
+        close();
+        return;
+    }
+    QWidget::keyPressEvent(e);
+}
+
+void DisplayOverlay::closeEvent(QCloseEvent *e) {
+    setFullScreen(false);                          // only if it went in for this
+    QWidget::closeEvent(e);
+}
+
+void DisplayOverlay::paintEvent(QPaintEvent *) {
+    QPainter p(this);
+    p.fillRect(rect(), QColor(10, 10, 12, 245));
+    if (m_beside) {
+        p.fillRect(QRect(0, 0, 8, height()), palette().mid());
+    }
 }

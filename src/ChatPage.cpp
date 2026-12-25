@@ -1,4 +1,5 @@
 #include "ChatPage.h"
+#include "DisplayView.h"
 
 #include <QAbstractTextDocumentLayout>
 #include <QBuffer>
@@ -1546,8 +1547,8 @@ void ChatPage::addToolCall(const QString &name, const QJsonValue &arguments, con
         QJsonObject shown = args;
         if (name.endsWith(QLatin1String("install_tools")))
             shown["kind"] = QStringLiteral("install");
-        if (name.endsWith(QLatin1String("start_job"))) {
-            shown["kind"] = QStringLiteral("job");
+        if (name.endsWith(QLatin1String("start_job")) || name.endsWith(QLatin1String("start_app"))) {
+            shown["kind"] = name.endsWith(QLatin1String("start_app")) ? QStringLiteral("app") : QStringLiteral("job");
             shown["code"] = args.value("command");
             shown["language"] = QStringLiteral("bash");
         }
@@ -1954,6 +1955,11 @@ void ChatPage::refreshSandboxJobs() {
                 r.layout->insertWidget(r.layout->indexOf(r.jobStop), r.jobOutput);
         }
         const QString state = info.value("state").toString();
+        // A GUI program's screen: shown on its card while it runs (python/display.py).
+        if (state == QLatin1String("running") && !r.display && !info.value("display").toString().isEmpty()) {
+            r.display = new DisplayView(info.value("display").toString());
+            r.layout->insertWidget(r.layout->indexOf(r.jobStop), r.display);
+        }
         if (!state.isEmpty() && state != QLatin1String("running")) {
             r.jobEnded = r.done = true;
             const int secs = qRound(info.value("seconds").toDouble());
@@ -2401,6 +2407,7 @@ const char *languageName(const QString &lang) {
     if (lang == "install")    return "Install tools";
     if (lang == "shell")      return "Shell";
     if (lang == "job")        return "Background job";
+    if (lang == "app")        return "GUI program";
     return nullptr;
 }
 
@@ -2783,10 +2790,12 @@ void ChatPage::foldEarlierRuns() {
 ChatPage::Run &ChatPage::newRun(const QJsonObject &args, const QString &who) {
     Run run;
     const bool install = args.value("kind").toString() == QLatin1String("install");
-    const bool job = args.value("kind").toString() == QLatin1String("job");
+    const bool app = args.value("kind").toString() == QLatin1String("app");
+    const bool job = app || args.value("kind").toString() == QLatin1String("job");
     const bool shell = job || args.value("kind").toString() == QLatin1String("shell");
     run.code = install ? installLine(args) : args.value("code").toString();
     const QString lang = install ? QStringLiteral("install")
+                       : app     ? QStringLiteral("app")
                        : job     ? QStringLiteral("job")
                        : shell   ? QStringLiteral("shell")
                                  : sandboxLanguage(args.value("language").toString());
@@ -3060,6 +3069,7 @@ void ChatPage::addRunResult(Run &run, const QString &result) {
         run.access->setText(run.access->text() + QStringLiteral(" · ") + lines.first().mid(9));
         lines.clear();
     } else if (!lines.isEmpty() && (lines.first().startsWith(QLatin1String("JOB STARTED: ")) ||
+                                    lines.first().startsWith(QLatin1String("APP STARTED: ")) ||
                                     lines.first().startsWith(QLatin1String("NOT STARTED: ")))) {
         if (lines.first().startsWith(QLatin1String("NOT STARTED: "))) {
             run.status->setText(QStringLiteral("Not started"));

@@ -65,6 +65,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import display as vdisplay
 import netscope
 
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
@@ -442,11 +443,14 @@ class Job:
     stopped: str = ""
     closer: contextlib.ExitStack | None = None    # its network scope's proxy, stopped when it ends
     held: "_Scoped | None" = None
+    display: str = ""                              # its virtual display's socket on this Mac (display jobs)
 
 
 def _job_status(job: Job, state: str, **more) -> None:
     info = {"id": job.id, "command": job.command, "state": state, "sandbox": job.sandbox,
             "started": job.started, "timeout": job.timeout, "pid": job.proc.pid, **more}
+    if job.display and state == "running":
+        info["display"] = job.display
     tmp = job.status.with_name(job.status.name + ".tmp")
     tmp.write_text(json.dumps(info), encoding="utf-8")
     os.replace(tmp, job.status)
@@ -455,7 +459,7 @@ def _job_status(job: Job, state: str, **more) -> None:
 def start_job(job_id: str, command: str, workspace: str, jobs_dir: str, *, box: str = "", backend: str = "auto",
               network: bool = False, root: bool = False, powers=(), timeout: float = JOB_TIMEOUT,
               memory_mb: int = MAX_MEMORY_MB, system: "System | None" = None,
-              arch: str = "arm64", hosts=(), network_log: str = "") -> tuple[Job | None, str]:
+              arch: str = "arm64", hosts=(), network_log: str = "", display: bool = False) -> tuple[Job | None, str]:
     """Start `command` (bash, in the chat's shell's folder) in the background, in a sandbox of its
     own: (the job, "") or (None, why not). Only in an Apple container or Docker. In an Apple
     container it gets a copy of the chat's box (an APFS clone: free until it writes), so other
@@ -476,6 +480,8 @@ def start_job(job_id: str, command: str, workspace: str, jobs_dir: str, *, box: 
         return None, why
     if scope is not None and not BACKENDS[use].scoped:
         return None, f"a network scope isn't available in {BACKENDS[use].title} yet"
+    if display and not BACKENDS[use].displays:
+        return None, f"GUI programs (a display) need an Apple container; this chat's runs use {BACKENDS[use].title}"
     ws = Path(workspace).expanduser()
     ws.mkdir(parents=True, exist_ok=True)
     ws = Path(_real(str(ws)))
@@ -485,9 +491,16 @@ def start_job(job_id: str, command: str, workspace: str, jobs_dir: str, *, box: 
     timeout = max(1.0, min(float(timeout or JOB_TIMEOUT), MAX_JOB_TIMEOUT))
     as_root, caps = run_as(use, root, powers)
     script = ws / f".job-{job_id}.sh"
-    script.write_text(shell_script(command, save=False, system=system), encoding="utf-8")
+    script.write_text(shell_script(vdisplay.job_script(command) if display else command, save=False, system=system),
+                      encoding="utf-8")
     out = jobs / f"{job_id}.out"
     closer, held, extra = None, None, {}
+    shown = ""
+    if display:
+        # A folder of your own, with a short path (a Unix socket's path is at most 104 bytes).
+        where = tempfile.mkdtemp(prefix="qwo-d-")
+        shown = str(Path(where) / "display.sock")
+        extra["display"] = shown
     if scope is not None:
         closer = contextlib.ExitStack()
         held = closer.enter_context(scoped_proxy(scope, unix=True, network_log=network_log))
@@ -499,8 +512,10 @@ def start_job(job_id: str, command: str, workspace: str, jobs_dir: str, *, box: 
         script.unlink(missing_ok=True)
         if closer:
             closer.close()
+        if shown:
+            shutil.rmtree(Path(shown).parent, ignore_errors=True)
         return None, why
-    cleanup = [script, *more]
+    cleanup = [script, *more] + ([Path(shown)] if shown else [])
     try:
         with open(out, "wb") as sink:
             proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=sink, stderr=subprocess.STDOUT,
@@ -510,7 +525,7 @@ def start_job(job_id: str, command: str, workspace: str, jobs_dir: str, *, box: 
             closer.close()
         return None, f"could not start it: {e}"
     job = Job(job_id, command, proc, out, jobs / f"{job_id}.json", time.time(), timeout,
-              kind(backend, shell, system, arch), cleanup, name, closer=closer, held=held)
+              kind(backend, shell, system, arch), cleanup, name, closer=closer, held=held, display=shown)
     _job_status(job, "running")
     return job, ""
 
@@ -551,6 +566,8 @@ def finish_job(job: Job) -> dict:
     for f in job.cleanup:
         with contextlib.suppress(OSError):
             Path(f).unlink()
+    if job.display:
+        shutil.rmtree(Path(job.display).parent, ignore_errors=True)
     if job.closer is not None:
         job.closer.close()
         job.closer = None
@@ -997,6 +1014,7 @@ class Backend:
     executes = True             # runs through execute() (Seatbelt runs in run() itself)
     jobs = False                # can run background jobs (start_job)
     scoped = False              # can hold a run to a network scope (netscope.py), through the proxy
+    displays = False            # can give a job a virtual display (display.py) for GUI programs
     plugin = ""                 # the plugin it comes from (its name), for a plugin's sandbox
 
     def state(self) -> str:
@@ -1111,7 +1129,7 @@ class DockerBackend(Backend):
 
 class AppleBackend(Backend):
     id, title, name = "apple", "Apple container", "an Apple container"
-    isolation, linux, intel, jobs, scoped = "vm", True, True, True, True
+    isolation, linux, intel, jobs, scoped, displays = "vm", True, True, True, True, True
 
     def state(self) -> str:
         return apple_state()
@@ -1150,7 +1168,7 @@ class AppleBackend(Backend):
         return _run_apple(res, image, program, script, ws, writable, arch=arch, **how)
 
     def job_command(self, job_id, image, program, script, ws, jobs, *, as_root, caps, memory_mb, timeout,
-                    network, env, box, arch, proxy=None):
+                    network, env, box, arch, proxy=None, display=""):
         k = vm_kernel()
         cmd = [VM_HELPER, "run", "--root", str(Path(VM_DIR) / "store"), "--kernel", str(Path(VM_DIR) / k["file"]),
                "--init", k["init_image"], "--image", image_ref(image),
@@ -1166,6 +1184,8 @@ class AppleBackend(Backend):
             cmd += ["--network"]
         if proxy is not None:
             cmd += guest_proxy_args(proxy)
+        if display:
+            cmd += ["--socket-out", f"{vdisplay.GUEST_SOCKET}:{display}"]
         cleanup = []
         layer = box_layer(box, image, arch) if box else None
         if layer and layer.exists():

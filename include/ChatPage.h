@@ -14,6 +14,7 @@
 #include "Commands.h"
 #include "LaunchConfig.h"
 
+class DisplayView;
 class QButtonGroup;
 class QFileSystemWatcher;
 class QFrame;
@@ -351,6 +352,7 @@ private:
         QString      jobShown;                // its output as last shown
         QWidget     *jobOutput = nullptr;
         QPushButton *jobStop = nullptr;
+        DisplayView *display = nullptr;       // a GUI program's screen (start_app), while it runs
         QJsonObject  request;                 // its request, once it asked
         QWidget     *buttons = nullptr;       // Allow once / Always / Deny
         QLabel      *state   = nullptr;       // what you answered

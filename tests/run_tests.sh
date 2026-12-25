@@ -261,6 +261,12 @@ if "$PYTHON" "$TESTS/netscope_checks.py" "$ROOT" "$TMP/netscope" > "$TMP/netscop
 then ok "$(grep -c '^  ok' "$TMP/netscope_checks.log") network scope checks (hosts in scope reached, the rest refused and logged)"
 else bad "network scope checks"; grep -E "FAILED|Error|error" "$TMP/netscope_checks.log" | head -10; fi
 
+echo "== code runner: GUI programs (a box's virtual display) =="
+mkdir -p "$TMP/display"
+if "$PYTHON" "$TESTS/display_checks.py" "$ROOT" "$TMP/display" > "$TMP/display_checks.log" 2>&1
+then ok "$(grep -c '^  ok' "$TMP/display_checks.log") display checks (screenshots, the display job, its socket only yours)"
+else bad "display checks"; grep -E "FAILED|Error|error" "$TMP/display_checks.log" | head -10; fi
+
 echo "== plugins: the Python library (sdk/python) =="
 mkdir -p "$TMP/sdk"
 if "$PYTHON" "$TESTS/sdk_checks.py" "$ROOT" "$TMP/sdk" > "$TMP/sdk_checks.log" 2>&1

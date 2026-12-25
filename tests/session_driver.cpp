@@ -23,6 +23,9 @@
 #include "temp_data.h"
 #include <QDialog>
 #include <QMessageBox>
+#include <QMouseEvent>
+#include <QKeyEvent>
+#include <QTemporaryDir>
 #include "ChatPage.h"
 #include "Commands.h"
 #include "EffortScale.h"
@@ -38,6 +41,7 @@
 #include "PluginBrowser.h"
 #include "UpdateBar.h"
 #include "AppUpdate.h"
+#include "DisplayView.h"
 #include "PluginIndex.h"
 #include "MessageView.h"
 #include "PanelView.h"
@@ -1250,6 +1254,64 @@ static void checkAppUpdate() {
     u.setBundle({}, {});
     qunsetenv("AI_CONSOLE_UPDATE_URL");
     QDir(root).removeRecursively();
+}
+
+// A GUI program's screen on its card (DisplayView): a VNC client on the box's relayed socket. A
+// stand-in display (tests/fake_vnc.py) is red above the middle and blue below, and notes what it gets.
+static void checkDisplayView() {
+    fprintf(stderr, "display view\n");
+    const QString dir = QDir::cleanPath(paths::dataDir() + "/../display-test");
+    QDir(dir).removeRecursively();
+    QDir().mkpath(dir);
+    // A short path: a Unix socket's is at most 104 bytes.
+    QTemporaryDir short_(QDir::tempPath() + "/qwo-dv-XXXXXX");
+    const QString sock = short_.path() + "/vnc.sock", events = dir + "/events.jsonl";
+    DisplayView view(sock);                    // before the display is up: it waits for it
+    view.resize(640, 400);
+    view.show();
+    waitFor([] { return false; }, 400);
+    const bool waited = !view.connected();
+    QProcess fake;
+    fake.start("python3", {QString::fromLocal8Bit(qgetenv("AI_CONSOLE_PYTHON_DIR")) + "/../tests/fake_vnc.py", sock,
+                           events, "64", "40"});
+    fake.waitForStarted();
+    const bool drew = waitFor([&] {
+        return view.connected() && view.screenSize() == QSize(64, 40) &&
+               view.screen().pixelColor(10, 5) == QColor(255, 0, 0) && view.screen().pixelColor(10, 35) == QColor(0, 0, 255);
+    }, 10000);
+    check(waited && drew, "a program's screen waits for the box's display, then shows what it shows");
+    // 64×40 drawn in 640×400: 10× each way, so the widget's middle is the screen's (32, 20).
+    QMouseEvent press(QEvent::MouseButtonPress, QPointF(325, 205), view.mapToGlobal(QPointF(325, 205)), Qt::LeftButton,
+                      Qt::LeftButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(&view, &press);
+    QMouseEvent release(QEvent::MouseButtonRelease, QPointF(325, 205), view.mapToGlobal(QPointF(325, 205)),
+                        Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(&view, &release);
+    QKeyEvent keyDown(QEvent::KeyPress, Qt::Key_A, Qt::NoModifier, "a");
+    QCoreApplication::sendEvent(&view, &keyDown);
+    QKeyEvent keyUp(QEvent::KeyRelease, Qt::Key_A, Qt::NoModifier, "a");
+    QCoreApplication::sendEvent(&view, &keyUp);
+    QKeyEvent ctrlC(QEvent::KeyPress, Qt::Key_C, Qt::ControlModifier, QString(QChar(3)));
+    QCoreApplication::sendEvent(&view, &ctrlC);
+    const auto lines = [&] {
+        QFile f(events);
+        return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString();
+    };
+    check(waitFor([&] {
+              const QString got = lines();
+              return got.contains("{\"x\": 32, \"y\": 20, \"buttons\": 1}") && got.contains("{\"x\": 32, \"y\": 20, \"buttons\": 0}") &&
+                     got.contains("{\"key\": 97, \"down\": true}") && got.contains("{\"key\": 97, \"down\": false}") &&
+                     got.contains("{\"key\": 99, \"down\": true}");
+          }, 5000),
+          "...and passes clicks (at the right place) and keys to the program, Control+letter as the letter");
+    view.clearFocus();
+    QWidget other;
+    other.show();
+    other.setFocus();
+    fake.kill();
+    fake.waitForFinished(3000);
+    check(waitFor([&] { return !view.connected(); }, 5000), "...and says so when the screen closes");
+    QDir(dir).removeRecursively();
 }
 
 // Plugin indexes (PluginIndex.h, PluginBrowser): reading one, browsing, installing from it with its
@@ -2655,6 +2717,7 @@ int main(int argc, char **argv) {
     checkPluginSandbox();
     checkPluginIndex();
     checkAppUpdate();
+    checkDisplayView();
     checkShutdown();
 
     QString chatId;

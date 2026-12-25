@@ -516,6 +516,17 @@ and Apple containers; Docker isn't there yet, so a scoped run there says so
 (ask for no network, or for all of it). In an Apple container, the proxy's
 socket is relayed into the box, where `netfwd` (vm/netfwd, a small static
 Linux program) serves it on 127.0.0.1:3128.
+
+**GUI programs.** In an Apple container the model can start a graphical
+(X11) program with `start_app`: a browser, an IDE, a disassembler's GUI, a
+Windows program under Wine. It runs in the chat's box as a background job, on a
+virtual screen (1280×800) from TigerVNC's Xvnc, which the model installs first
+(`install_tools`). The screen shows on the program's card, scaled to it: click
+it to use the program with your mouse and keyboard (⌘ and ⌃ both act as
+Control; Tab and the arrows go to the program while it has focus), and the
+model can look at it with `screenshot`. The display reaches the app through a
+Unix socket the box's helper relays out to a folder only you can open, never
+the network. The screen goes when the program ends, or when you press Stop.
 - **Allow all** (on a card, or on the Chat tab) lets every run go ahead,
   whatever it asks for. Each still shows on the Runs tab with what it ran with.
 - Either way, two kinds of run always ask: one that wants a folder of yours,

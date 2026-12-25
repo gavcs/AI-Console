@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""Checks on GUI programs in a sandbox box: python/display.py and start_app.
+
+    python3 display_checks.py <project root> <temp dir>
+
+Offline, with stand-ins: a screenshot of a stand-in VNC display (tests/fake_vnc.py) is a PNG of what
+it shows; the display job's script starts Xvnc on the box's socket and then the program; a display
+job in an Apple container (the stand-in helper, tests/fake_vm.py) gets the socket relayed out to a
+folder of yours, and its status names it; other sandboxes say they can't. Prints one "ok"/"FAILED"
+line per check; exit code 1 if any failed.
+"""
+import json
+import os
+import struct
+import subprocess
+import sys
+import time
+import zlib
+from pathlib import Path
+
+ROOT, TMP = Path(sys.argv[1]), Path(sys.argv[2])
+sys.path.insert(0, str(ROOT / "python"))
+import display  # noqa: E402
+import sandbox  # noqa: E402
+
+failures = 0
+
+
+def check(ok, what):
+    global failures
+    print(f"  {'ok' if ok else 'FAILED'}: {what}")
+    failures += 0 if ok else 1
+
+
+TMP.mkdir(parents=True, exist_ok=True)
+
+# ---- a screenshot of a stand-in display ------------------------------------------------------
+sock = str(TMP / "vnc.sock")
+events = TMP / "events.jsonl"
+fake = subprocess.Popen([sys.executable, str(ROOT / "tests" / "fake_vnc.py"), sock, str(events), "64", "40"])
+for _ in range(100):
+    if os.path.exists(sock):
+        break
+    time.sleep(0.05)
+try:
+    png, w, h = display.screenshot(sock)
+    ok = png.startswith(b"\x89PNG\r\n\x1a\n") and (w, h) == (64, 40)
+    # Decode the PNG (filter 0 rows, as display.png writes them) and look at two pixels.
+    idat = b"".join(png[i + 8:i + 8 + struct.unpack(">I", png[i:i + 4])[0]]
+                    for i in range(8, len(png) - 12) if png[i + 4:i + 8] == b"IDAT")
+    raw = zlib.decompress(idat)
+    row = 1 + w * 3
+
+    def px(x, y):
+        return tuple(raw[y * row + 1 + x * 3:y * row + 4 + x * 3])
+    check(ok and px(10, 5) == (255, 0, 0) and px(10, 35) == (0, 0, 255),
+          "a screenshot of the display is a PNG of what it shows")
+finally:
+    fake.kill()
+    fake.wait()
+try:
+    display.screenshot(str(TMP / "nothing.sock"))
+    check(False, "no display: says so")
+except display.VNCError as e:
+    check("can't reach the display" in str(e), "no display: says so")
+
+# ---- the display job ------------------------------------------------------------------------
+script = display.job_script("xclock")
+check(f"-rfbunixpath {display.GUEST_SOCKET}" in script and "-SecurityTypes None" in script and
+      "-rfbport -1" in script and "export DISPLAY=:1\nxclock" in script and script.index("Xvnc :1") < script.index("xclock"),
+      "the job starts Xvnc on the box's socket (no TCP, no password), then the program on its display")
+check(display.GUEST_SOCKET.startswith("/var/tmp/") and display.XVNC_PACKAGES["apt"] == ["tigervnc-standalone-server"],
+      "the socket is on the box's own file system; where Xvnc comes from is known")
+
+vm = TMP / "vm"
+sandbox.VM_HELPER = str(ROOT / "tests" / "fake_vm.py")
+sandbox.VM_DIR = str(vm)
+os.environ["FAKE_VM_DIR"] = str(TMP / "fake_vm")
+(vm).mkdir(exist_ok=True)
+k = sandbox.vm_kernel()
+(vm / k["file"]).write_bytes(b"kernel")
+sandbox._apple_seen = (0.0, "")
+ws = TMP / "ws"
+jobs = TMP / "jobs"
+job, why = sandbox.start_job("job-app", "sleep 1", str(ws), str(jobs), backend="apple", display=True, timeout=30)
+args = []
+for _ in range(100):                          # the job's helper writes its call once it has started
+    calls = [json.loads(x) for x in open(TMP / "fake_vm" / "calls.jsonl")] if (TMP / "fake_vm" / "calls.jsonl").exists() else []
+    args = next((c for c in calls if c[:1] == ["run"]), [])
+    if args:
+        break
+    time.sleep(0.05)
+out = args[args.index("--socket-out") + 1] if "--socket-out" in args else ""
+status = json.loads(Path(job.status).read_text()) if job else {}
+check(job is not None and out == f"{display.GUEST_SOCKET}:{job.display}" and status.get("display") == job.display and
+      len(job.display) < 104 and oct(os.stat(Path(job.display).parent).st_mode & 0o777) == "0o700",
+      "a display job relays the box's display out to a socket in a folder only you can open, and its status names it")
+if job:
+    sandbox.finish_job(job)
+    check(not Path(job.display).parent.exists() and "display" not in json.loads(Path(job.status).read_text()),
+          "...which goes when the job ends")
+job, why = sandbox.start_job("job-app2", "sleep 1", str(ws), str(jobs), backend="seatbelt", display=True)
+check(job is None and why, "other sandboxes can't run GUI programs, and say so")
+
+print(f"display checks: {failures} failure(s)")
+sys.exit(1 if failures else 0)

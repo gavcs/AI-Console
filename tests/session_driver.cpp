@@ -1633,6 +1633,27 @@ static void checkCodeRunner() {
             QFile::remove(commands::vmDir() + '/' + commands::vmKernel()["file"].toString());
         }
     }
+    {
+        // Beside a program's screen the chat narrows: a long header must not stop it.
+        QWidget *side = chat.findChild<QWidget *>("sidePanel");
+        const bool shown = side && !side->isHidden();
+        if (side)
+            side->hide();
+        waitFor([] { return false; }, 150);   // (sizes are worked out again once its events have run)
+        const int narrow = chat.minimumSizeHint().width();
+        if (side && shown)
+            side->show();
+        fprintf(stderr, "chat minimum width without its panel: %d\n", narrow);
+        QByteArray said = "the chat can narrow to 640 px or less (without its panel), long header or not: " +
+                          QByteArray::number(narrow);
+        if (narrow > 640)                      // what holds it wide
+            for (QWidget *w : chat.findChildren<QWidget *>(QString(), Qt::FindChildrenRecursively))
+                if (const int m = w->minimumWidth() > 0 ? w->minimumWidth() : w->minimumSizeHint().width();
+                    w->isVisibleTo(&chat) && m > 120 && !inside(w, "sidePanel") && !inside(w, "transcriptScroll"))
+                    said += " | " + QByteArray(w->metaObject()->className()) + " " + w->objectName().toUtf8() + " " +
+                            QByteArray::number(m) + (w->parentWidget() ? " in " + w->parentWidget()->objectName().toUtf8() : QByteArray());
+        check(narrow > 0 && narrow <= 640, said.constData());
+    }
     auto *log = chat.findChild<QPlainTextEdit *>("log");
     check(log && inside(log, "sidePanel") && !inside(log, "transcriptColumn"),
           "the agent's log is on the panel's Log tab, not under the chat");

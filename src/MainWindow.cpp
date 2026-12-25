@@ -80,6 +80,21 @@ private:
 };
 } // namespace
 
+namespace {
+// The pages, sized by the one showing: a QStackedWidget asks for the largest minimum of all its
+// pages, so a wide page you aren't on (the start page) would stop a chat narrowing (beside a
+// program's screen, or in a small window).
+class PageStack : public QStackedWidget {
+public:
+    PageStack() {
+        connect(this, &QStackedWidget::currentChanged, this, [this] { updateGeometry(); });
+    }
+    QSize minimumSizeHint() const override {
+        return currentWidget() ? currentWidget()->minimumSizeHint() : QStackedWidget::minimumSizeHint();
+    }
+};
+} // namespace
+
 MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     setWindowTitle("QwO");
     resize(1240, 780);
@@ -122,7 +137,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     m_scriptGen->setNextAction("Run script");
     m_scriptRun->setStopOnBack(true);
 
-    m_pages = new QStackedWidget;
+    m_pages = new PageStack;
     for (QWidget *w : std::initializer_list<QWidget *>{m_launch, m_chat, m_scriptGen, m_scriptRun})
         m_pages->addWidget(w);
 

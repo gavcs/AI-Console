@@ -251,6 +251,10 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent) {
     m_header->setObjectName("pageHeader");
     m_status = new QLabel;
     m_status->setObjectName("subtle");
+    // Both may be cut short (their whole text in a tooltip): a long model name must not stop the chat
+    // narrowing, beside a program's screen or in a small window.
+    m_header->setMinimumWidth(60);
+    m_status->setMinimumWidth(24);
 
     // Where the model's work goes, for this conversation.
     m_viewButton = new QToolButton;
@@ -876,6 +880,7 @@ void ChatPage::begin(const LaunchConfig &config, const Command &agentCommand, co
     m_tokensIn = m_tokensOut = 0;
     drawUsage();
     m_header->setText(QStringLiteral("<b>Chat</b> — %1").arg(config.summary().toHtmlEscaped()));
+    m_header->setToolTip(config.summary());
     m_readyStatus.clear();
     m_status->setText("starting agent…");
     clearTranscript();

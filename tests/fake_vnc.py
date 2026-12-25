@@ -53,6 +53,7 @@ def serve(c):
         c.sendall(struct.pack(">HH", W, H) + struct.pack(">BBBBHHHBBB3x", 32, 24, 0, 1, 255, 255, 255, 16, 8, 0)
                   + struct.pack(">I", len(name)) + name)
         sent_full = False
+        sent_part = False
         while True:
             kind = recv(c, 1)[0]
             if kind == 0:
@@ -62,7 +63,12 @@ def serve(c):
                 recv(c, 4 * n)
             elif kind == 3:
                 inc, x, y, w, h = struct.unpack(">BHHHH", recv(c, 9))
-                if not inc or not sent_full:
+                if os.environ.get("FAKE_VNC_PARTIAL") and not sent_part:
+                    # As Xvnc can: the cursor's corner first, the rest on the next request.
+                    part = b"".join(frame()[y * W * 4:y * W * 4 + 16 * 4] for y in range(16))
+                    c.sendall(struct.pack(">BxH", 0, 1) + struct.pack(">HHHHi", 0, 0, 16, 16, 0) + part)
+                    sent_part = True
+                elif not inc or not sent_full:
                     c.sendall(struct.pack(">BxH", 0, 1) + struct.pack(">HHHHi", 0, 0, W, H, 0) + frame())
                     sent_full = True
                 else:

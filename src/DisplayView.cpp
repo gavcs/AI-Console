@@ -153,6 +153,7 @@ bool DisplayView::step() {
         m_buf.remove(0, 24 + nameLen);
         m_screen = QImage(w, h, QImage::Format_RGB32);
         m_screen.fill(Qt::black);
+        m_rowsSeen = QBitArray(h);
         // 32 bits a pixel, little-endian, red at 16, green at 8, blue at 0: QImage::Format_RGB32.
         QByteArray pf;
         pf.append(char(0)).append(3, char(0));
@@ -233,6 +234,8 @@ bool DisplayView::readUpdate() {
                 const int cols = qMin(w, m_screen.width() - x);
                 if (cols > 0)
                     memcpy(m_screen.scanLine(y + row) + x * 4, src + qint64(row) * w * 4, size_t(cols) * 4);
+                if (x == 0 && w >= m_screen.width())
+                    m_rowsSeen.setBit(y + row);
             }
             m_buf.remove(0, int(need));
         } else if (enc == 1) {                           // CopyRect: from (sx, sy)
@@ -276,6 +279,9 @@ bool DisplayView::idle() const {
 void DisplayView::requestUpdate(bool incremental) {
     if (m_stage != Stage::Normal || m_waitingUpdate || m_screen.isNull())
         return;
+    // Until every row has come once (Xvnc can send the cursor's corner first), the whole screen.
+    if (incremental && m_rowsSeen.count(true) < m_rowsSeen.size())
+        incremental = false;
     if (incremental && idle()) {
         m_refresh->start(500);                     // looks again in a while; nothing is pulled meanwhile
         return;
@@ -471,9 +477,11 @@ DisplayOverlay::DisplayOverlay(QWidget *over, const QString &socketPath, const Q
     over->installEventFilter(this);
     auto *name = new QLabel(title);
     name->setObjectName("displayOverlayTitle");
+    name->setMinimumWidth(40);
+    m_title = name;
     auto *hint = new QLabel("Click the screen to use it · Esc goes back when it isn't using your keyboard");
     hint->setObjectName("subtle");
-    hint->setWordWrap(true);
+    m_hint = hint;
     m_besideButton = new QPushButton("◧ Chat beside it");
     m_besideButton->setObjectName("displayOverlayBeside");
     m_besideButton->setCheckable(true);
@@ -486,6 +494,7 @@ DisplayOverlay::DisplayOverlay(QWidget *over, const QString &socketPath, const Q
     m_fullButton->setFocusPolicy(Qt::NoFocus);
     connect(m_fullButton, &QPushButton::toggled, this, &DisplayOverlay::setFullScreen);
     auto *back = new QPushButton("✕ Back to the chat");
+    m_backButton = back;
     back->setObjectName("displayOverlayClose");
     back->setFocusPolicy(Qt::NoFocus);
     connect(back, &QPushButton::clicked, this, &QWidget::close);
@@ -576,7 +585,25 @@ void DisplayOverlay::setFullScreen(bool on) {
         top->showNormal();
         m_madeFullScreen = false;
     }
-    m_fullButton->setText(on ? QStringLiteral("Exit full screen") : QStringLiteral("⛶ Full screen"));
+    fitBar();
+}
+
+void DisplayOverlay::resizeEvent(QResizeEvent *e) {
+    QWidget::resizeEvent(e);
+    fitBar();
+}
+
+void DisplayOverlay::fitBar() {
+    const bool roomForHint = width() >= 1100, words = width() >= 720;
+    m_hint->setVisible(roomForHint);
+    m_hint->setToolTip(m_hint->text());
+    const bool full = m_fullButton->isChecked();
+    m_besideButton->setText(words ? QStringLiteral("◧ Chat beside it") : QStringLiteral("◧"));
+    m_fullButton->setText(words ? (full ? QStringLiteral("Exit full screen") : QStringLiteral("⛶ Full screen"))
+                                : QStringLiteral("⛶"));
+    m_fullButton->setToolTip(full ? QStringLiteral("Exit full screen") : QStringLiteral("Full screen"));
+    m_backButton->setText(words ? QStringLiteral("✕ Back to the chat") : QStringLiteral("✕"));
+    m_backButton->setToolTip(QStringLiteral("Back to the chat (Esc)"));
 }
 
 bool DisplayOverlay::eventFilter(QObject *o, QEvent *e) {

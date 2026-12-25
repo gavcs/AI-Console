@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import socket
 import struct
+import time
 import zlib
 
 GUEST_SOCKET = "/var/tmp/qwo-display.sock"   # on the box's own file system (its layer), which the relay reaches: not /tmp, a mount of its own
@@ -100,8 +101,14 @@ def screenshot(path: str, timeout: float = 10.0) -> tuple[bytes, int, int]:
         s.sendall(struct.pack(">BxHi", 2, 1, 0))             # SetEncodings: raw only
         s.sendall(struct.pack(">BBHHHH", 3, 0, 0, 0, w, h))  # the whole screen
         pixels = bytearray(w * h * 4)
-        got = 0
-        while got < 1:
+        # Xvnc can answer in more than one update (the cursor's corner first): read until every
+        # row has come, asking for the whole screen again after each, for up to `timeout` seconds.
+        rows = bytearray(h)
+        cover: dict[int, list] = {}
+        deadline = time.monotonic() + timeout
+        while not all(rows):
+            if time.monotonic() > deadline:
+                break
             kind = _recv(s, 1)[0]
             if kind == 0:                                     # FramebufferUpdate
                 _recv(s, 1)
@@ -116,7 +123,23 @@ def screenshot(path: str, timeout: float = 10.0) -> tuple[bytes, int, int]:
                     for row in range(rh):
                         start = ((y + row) * w + x) * 4
                         pixels[start:start + rw * 4] = data[row * rw * 4:(row + 1) * rw * 4]
-                got += 1
+                    if x == 0 and rw == w:
+                        rows[y:y + rh] = b"\x01" * rh
+                    else:
+                        # (a part of rows: they count once the rest of them has come too)
+                        for row in range(y, y + rh):
+                            spans = cover.setdefault(row, [])
+                            spans.append((x, x + rw))
+                            spans.sort()
+                            end = 0
+                            for a, b in spans:
+                                if a > end:
+                                    break
+                                end = max(end, b)
+                            if end >= w:
+                                rows[row] = 1
+                if not all(rows):
+                    s.sendall(struct.pack(">BBHHHH", 3, 0, 0, 0, w, h))
             elif kind == 1:                                   # SetColourMapEntries
                 _recv(s, 3)
                 (count,) = struct.unpack(">H", _recv(s, 2))

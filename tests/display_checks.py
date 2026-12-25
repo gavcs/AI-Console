@@ -58,6 +58,26 @@ try:
 finally:
     fake.kill()
     fake.wait()
+# Xvnc can answer the first request with only a part (the cursor's corner): still the whole screen.
+os.environ["FAKE_VNC_PARTIAL"] = "1"
+sock2 = str(TMP / "vnc2.sock")
+fake = subprocess.Popen([sys.executable, str(ROOT / "tests" / "fake_vnc.py"), sock2, str(events), "64", "40"])
+for _ in range(100):
+    if os.path.exists(sock2):
+        break
+    time.sleep(0.05)
+try:
+    png, w, h = display.screenshot(sock2)
+    idat = b"".join(png[i + 8:i + 8 + struct.unpack(">I", png[i:i + 4])[0]]
+                    for i in range(8, len(png) - 12) if png[i + 4:i + 8] == b"IDAT")
+    raw = zlib.decompress(idat)
+    row = 1 + w * 3
+    check(tuple(raw[35 * row + 1 + 40 * 3:35 * row + 4 + 40 * 3]) == (0, 0, 255),
+          "a display that answers in parts first still gives the whole screen (not black)")
+finally:
+    fake.kill()
+    fake.wait()
+    del os.environ["FAKE_VNC_PARTIAL"]
 try:
     display.screenshot(str(TMP / "nothing.sock"))
     check(False, "no display: says so")

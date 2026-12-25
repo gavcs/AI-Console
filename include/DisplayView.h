@@ -1,4 +1,5 @@
 #pragma once
+#include <QBitArray>
 #include <QByteArray>
 #include <QImage>
 #include <QMargins>
@@ -7,6 +8,7 @@
 #include <QWidget>
 
 class QLocalSocket;
+class QLabel;
 class QPushButton;
 class QTimer;
 
@@ -81,6 +83,7 @@ private:
     QList<quint32> m_down;           // keys held, released on focus loss
     QString m_state;
     bool m_upscale = true;
+    QBitArray m_rowsSeen;            // rows of the screen it has had at least once
     bool m_busy = false;             // frames coming fast: drawn without smoothing
     qint64 m_lastFrame = 0;
 };
@@ -107,15 +110,20 @@ protected:
     void keyPressEvent(QKeyEvent *e) override;
     void paintEvent(QPaintEvent *) override;
     void closeEvent(QCloseEvent *e) override;
+    void resizeEvent(QResizeEvent *e) override;
 
 private:
     DisplayOverlay(QWidget *over, const QString &socketPath, const QString &title);
     void place();
+    void fitBar();                             // narrow: no hint, then the buttons as icons
 
     DisplayView *m_view = nullptr;
     QWidget *m_edge = nullptr;                 // beside the chat: dragged to share the window
     QPushButton *m_besideButton = nullptr;
     QPushButton *m_fullButton = nullptr;
+    QPushButton *m_backButton = nullptr;
+    QLabel *m_hint = nullptr;
+    QLabel *m_title = nullptr;
     bool m_beside = false;
     double m_share = 0.5;                      // beside the chat: how much of the window's width it takes
     bool m_madeFullScreen = false;             // it put the window in full screen (and takes it out)

@@ -24,6 +24,7 @@
 #include <QProgressBar>
 #include <QDialog>
 #include <QPushButton>
+#include <QScreen>
 #include <QSettings>
 #include <QStackedWidget>
 #include <QStatusBar>
@@ -83,6 +84,17 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     setWindowTitle("QwO");
     resize(1240, 780);
     restoreGeometry(QSettings().value("window/geometry").toByteArray());   // where it was last time
+    // ...but never larger than the screen it is on, nor off it.
+    if (QScreen *sc = screen()) {
+        const QRect room = sc->availableGeometry();
+        QRect g = frameGeometry();
+        if (g.width() > room.width() || g.height() > room.height() || !room.intersects(g)) {
+            resize(qMin(width(), room.width() - (g.width() - width())), qMin(height(), room.height() - (g.height() - height())));
+            g = frameGeometry();
+            move(qBound(room.left(), g.left(), qMax(room.left(), room.right() - g.width() + 1)),
+                 qBound(room.top(), g.top(), qMax(room.top(), room.bottom() - g.height() + 1)));
+        }
+    }
 
     m_launch    = new LaunchPage;
     m_chat      = new ChatPage;

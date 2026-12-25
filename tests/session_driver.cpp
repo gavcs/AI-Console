@@ -1313,6 +1313,7 @@ static void checkDisplayView() {
         auto *content = new QWidget;
         new QVBoxLayout(content);
         window.setCentralWidget(content);
+        content->setMinimumWidth(600);         // a chat that needs room: the window must not grow for it
         window.resize(1000, 700);
         window.show();
         DisplayOverlay *big = DisplayOverlay::open(&window, sock, "GUI program · test");
@@ -1323,8 +1324,10 @@ static void checkDisplayView() {
             QObject::connect(big, &DisplayOverlay::besideChanged, [&said](bool on) { said << on; });
             big->setBeside(true);
         }
+        waitFor([] { return false; }, 200);
         const bool beside = big && big->x() > 0 && big->x() + big->width() == window.width() && big->width() < 1000 &&
-                            content->contentsMargins().right() == big->width();
+                            content->maximumWidth() == window.width() - big->width() && window.width() == 1000 &&
+                            content->width() <= window.width() - big->width();
         QPointer<DisplayOverlay> gone(big);
         if (big)
             big->close();
@@ -1332,8 +1335,8 @@ static void checkDisplayView() {
             QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
             return gone.isNull();
         }, 2000);
-        check(over && beside && gone.isNull() && !window.isFullScreen() && content->contentsMargins().right() == 0 &&
-                  said == QList<bool>{true, false} && window.width() - content->contentsMargins().right() >= 500,
+        check(over && beside && gone.isNull() && !window.isFullScreen() && content->maximumWidth() == QWIDGETSIZE_MAX &&
+                  said == QList<bool>{true, false} && window.width() == 1000,
               "⤢ Larger view shows the screen over the window, or beside the chat (which makes room for it), and goes back");
     }
     view.clearFocus();

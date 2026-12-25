@@ -511,7 +511,7 @@ DisplayOverlay::DisplayOverlay(QWidget *over, const QString &socketPath, const Q
     auto *main = qobject_cast<QMainWindow *>(over);
     m_reserved = main && main->centralWidget() ? main->centralWidget() : nullptr;
     if (m_reserved)
-        m_savedMargins = m_reserved->contentsMargins();
+        m_savedMax = m_reserved->maximumWidth();
     m_edge = new QWidget(this);
     m_edge->setObjectName("displayOverlayEdge");
     m_edge->setCursor(Qt::SplitHCursor);
@@ -532,7 +532,9 @@ void DisplayOverlay::place() {
         m_edge->hide();
         return;
     }
-    const int w = qBound(360, int(all.width() * m_share), qMax(360, all.width() - 520));
+    // The chat keeps what it needs (at least 520 px): the screen takes the rest of its share.
+    const int chatNeeds = qMax(520, m_reserved ? qMax(m_reserved->minimumWidth(), m_reserved->minimumSizeHint().width()) : 0);
+    const int w = qBound(360, int(all.width() * m_share), qMax(360, all.width() - chatNeeds));
     reserve(w);
     setGeometry(all.width() - w, 0, w, all.height());
     m_edge->setGeometry(0, 0, 8, height());
@@ -541,12 +543,13 @@ void DisplayOverlay::place() {
 }
 
 void DisplayOverlay::reserve(int width) {
-    if (!m_reserved)
+    // A maximum width, not a margin: a margin adds to the content's minimum size, so the window
+    // would grow to make room (and the screen, a share of it, with it), past the display's edge.
+    if (!m_reserved || !parentWidget())
         return;
-    QMargins m = m_savedMargins;
-    m.setRight(m.right() + width);
-    if (m_reserved->contentsMargins() != m)
-        m_reserved->setContentsMargins(m);
+    const int max = width > 0 ? qMax(1, parentWidget()->width() - width) : m_savedMax;
+    if (m_reserved->maximumWidth() != max)
+        m_reserved->setMaximumWidth(max);
 }
 
 void DisplayOverlay::setBeside(bool on) {

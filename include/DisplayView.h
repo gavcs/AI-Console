@@ -120,8 +120,8 @@ private:
     double m_share = 0.5;                      // beside the chat: how much of the window's width it takes
     bool m_madeFullScreen = false;             // it put the window in full screen (and takes it out)
     // Beside the chat, the window's content (its central widget) gives up the screen's width, so the
-    // chat sits beside it rather than under it. Its own margins, to put back.
+    // chat sits beside it rather than under it: its maximum width, put back after.
     QPointer<QWidget> m_reserved;
-    QMargins m_savedMargins;
+    int m_savedMax = QWIDGETSIZE_MAX;
     void reserve(int width);                   // 0: gives it all back
 };

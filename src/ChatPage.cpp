@@ -2071,9 +2071,14 @@ void ChatPage::refreshSandboxJobs() {
             larger->setToolTip("Shows the screen over the whole window, at up to its real size (1280×800)");
             const QString title = QStringLiteral("GUI program · ") + r.jobId;
             connect(larger, &QPushButton::clicked, this, [this, socket, title] { openScreen(socket, title, false); });
+            auto *detach = new QPushButton(QStringLiteral("⧉ Detach"));
+            detach->setObjectName("displayDetach");
+            detach->setToolTip("The screen in a window of its own, to put on another monitor; the chat stays here");
+            connect(detach, &QPushButton::clicked, this, [socket, title] { DisplayWindow::open(socket, title); });
             auto *row = new QHBoxLayout;
             row->setContentsMargins(0, 0, 0, 0);
             row->addStretch(1);
+            row->addWidget(detach);
             row->addWidget(larger);
             auto *screen = new QWidget;
             screen->setObjectName("displayBox");

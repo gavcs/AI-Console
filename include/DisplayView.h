@@ -39,6 +39,10 @@ public:
     QPoint toScreen(const QPointF &p) const;
     // Scaled up past its real size to fill the widget (on a card: yes; in the large view: no).
     void setUpscale(bool on) { m_upscale = on; update(); }
+    // A large view (the larger view, or a detached window): while one of the same screen is up,
+    // the card's small view pulls no updates.
+    void setLarge(bool on) { m_large = on; }
+    bool large() const { return m_large; }
 
 signals:
     void stateChanged(const QString &text);   // "Waiting for the screen…", "Connected", "The screen closed"
@@ -83,6 +87,7 @@ private:
     QList<quint32> m_down;           // keys held, released on focus loss
     QString m_state;
     bool m_upscale = true;
+    bool m_large = false;
     QBitArray m_rowsSeen;            // rows of the screen it has had at least once
     bool m_busy = false;             // frames coming fast: drawn without smoothing
     qint64 m_lastFrame = 0;
@@ -122,6 +127,7 @@ private:
     QPushButton *m_besideButton = nullptr;
     QPushButton *m_fullButton = nullptr;
     QPushButton *m_backButton = nullptr;
+    QPushButton *m_detachButton = nullptr;
     QLabel *m_hint = nullptr;
     QLabel *m_title = nullptr;
     bool m_beside = false;
@@ -132,4 +138,25 @@ private:
     QPointer<QWidget> m_reserved;
     int m_savedMax = QWIDGETSIZE_MAX;
     void reserve(int width);                   // 0: gives it all back
+};
+
+// The same screen in a window of its own, to put on another monitor: scaled to fit (up past its
+// real size too), full screen on whichever monitor it is on, and where you put it last time. Closing
+// it closes the view only: the program keeps running in the chat's box, its screen on its card.
+class DisplayWindow : public QWidget {
+    Q_OBJECT
+public:
+    static DisplayWindow *open(const QString &socketPath, const QString &title);
+    DisplayView *view() const { return m_view; }
+
+protected:
+    void keyPressEvent(QKeyEvent *e) override;
+    void closeEvent(QCloseEvent *e) override;
+    void changeEvent(QEvent *e) override;
+
+private:
+    DisplayWindow(const QString &socketPath, const QString &title);
+    void fitBar();
+    DisplayView *m_view = nullptr;
+    QPushButton *m_full = nullptr;
 };

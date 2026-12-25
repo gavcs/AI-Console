@@ -537,6 +537,10 @@ up, it opens by itself in the larger view, with the chat beside it. **⤢ Larger
 the window at up to its real size; there, **◧ Chat beside it** keeps the chat
 on the left (drag the edge between them), where you can read it and answer
 runs, and **⛶ Full screen** takes the window full screen (✕ or Esc goes back).
+**⧉ Detach** (on the card, or in the larger view) puts the screen in a window
+of its own, for another monitor: it scales to fit, goes full screen on the
+monitor it's on, and opens where you left it last time. Closing that window
+closes only the view; the program keeps running, its screen back on its card.
 The display reaches the app through a
 Unix socket the box's helper relays out to a folder only you can open, never
 the network. The program stays up between messages (Codex starts a new code

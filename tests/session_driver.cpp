@@ -1339,6 +1339,23 @@ static void checkDisplayView() {
                   said == QList<bool>{true, false} && window.width() == 1000,
               "⤢ Larger view shows the screen over the window, or beside the chat (which makes room for it), and goes back");
     }
+    // Detached: a window of its own (for another monitor); opening it again brings back the same one;
+    // closing it leaves the program running.
+    {
+        DisplayWindow *own = DisplayWindow::open(sock, "GUI program · test");
+        const bool up = own && own->isWindow() && !own->parentWidget() &&
+                        waitFor([&] { return own->view()->connected(); }, 5000) && DisplayWindow::open(sock, "x") == own &&
+                        !own->testAttribute(Qt::WA_QuitOnClose);
+        QPointer<DisplayWindow> gone(own);
+        if (own)
+            own->close();
+        waitFor([&] {
+            QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+            return gone.isNull();
+        }, 2000);
+        check(up && gone.isNull() && fake.state() == QProcess::Running && view.connected(),
+              "⧉ Detach puts the screen in a window of its own; closing it leaves the program (and its card) running");
+    }
     view.clearFocus();
     QWidget other;
     other.show();

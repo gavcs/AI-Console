@@ -1,6 +1,8 @@
 #include "DisplayView.h"
 
+#include <QApplication>
 #include <QHBoxLayout>
+#include <QSettings>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QPushButton>
@@ -269,10 +271,12 @@ bool DisplayView::idle() const {
     // a card's small view while the large view of the same screen is open.
     if (!isVisible() || (window() && window()->isMinimized()))
         return true;
-    if (m_upscale && window())
-        for (DisplayOverlay *o : window()->findChildren<DisplayOverlay *>(QString(), Qt::FindDirectChildrenOnly))
-            if (o->isVisible() && o->view() && o->view()->socketPath() == m_path)
-                return true;
+    if (!m_large)
+        for (QWidget *top : QApplication::topLevelWidgets())
+            for (DisplayView *v : top->findChildren<DisplayView *>())
+                if (v != this && v->large() && v->socketPath() == m_path && v->isVisible() &&
+                    !v->window()->isMinimized())
+                    return true;
     return false;
 }
 
@@ -493,6 +497,14 @@ DisplayOverlay::DisplayOverlay(QWidget *over, const QString &socketPath, const Q
     m_fullButton->setCheckable(true);
     m_fullButton->setFocusPolicy(Qt::NoFocus);
     connect(m_fullButton, &QPushButton::toggled, this, &DisplayOverlay::setFullScreen);
+    m_detachButton = new QPushButton("⧉ Detach");
+    m_detachButton->setObjectName("displayOverlayDetach");
+    m_detachButton->setFocusPolicy(Qt::NoFocus);
+    m_detachButton->setToolTip("A window of its own, to put on another monitor; the chat stays here");
+    connect(m_detachButton, &QPushButton::clicked, this, [this, socketPath, title] {
+        DisplayWindow::open(socketPath, title);
+        close();
+    });
     auto *back = new QPushButton("✕ Back to the chat");
     m_backButton = back;
     back->setObjectName("displayOverlayClose");
@@ -504,9 +516,11 @@ DisplayOverlay::DisplayOverlay(QWidget *over, const QString &socketPath, const Q
     bar->addWidget(hint, 1);
     bar->addWidget(m_besideButton);
     bar->addWidget(m_fullButton);
+    bar->addWidget(m_detachButton);
     bar->addWidget(back);
     m_view = new DisplayView(socketPath);
     m_view->setUpscale(false);                       // as large as it really is, at most
+    m_view->setLarge(true);
     m_view->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     auto *layout = new QVBoxLayout(this);
     layout->setContentsMargins(18, 14, 18, 18);
@@ -603,6 +617,7 @@ void DisplayOverlay::fitBar() {
                                 : QStringLiteral("⛶"));
     m_fullButton->setToolTip(full ? QStringLiteral("Exit full screen") : QStringLiteral("Full screen"));
     m_backButton->setText(words ? QStringLiteral("✕ Back to the chat") : QStringLiteral("✕"));
+    m_detachButton->setText(words ? QStringLiteral("⧉ Detach") : QStringLiteral("⧉"));
     m_backButton->setToolTip(QStringLiteral("Back to the chat (Esc)"));
 }
 
@@ -649,4 +664,78 @@ void DisplayOverlay::paintEvent(QPaintEvent *) {
     if (m_beside) {
         p.fillRect(QRect(0, 0, 8, height()), palette().mid());
     }
+}
+
+// ---- the detached window ----------------------------------------------------------------------
+
+DisplayWindow *DisplayWindow::open(const QString &socketPath, const QString &title) {
+    for (QWidget *top : QApplication::topLevelWidgets())
+        if (auto *w = qobject_cast<DisplayWindow *>(top); w && w->m_view->socketPath() == socketPath) {
+            w->showNormal();
+            w->raise();
+            w->activateWindow();
+            return w;
+        }
+    auto *w = new DisplayWindow(socketPath, title);
+    w->show();
+    w->raise();
+    w->activateWindow();
+    return w;
+}
+
+DisplayWindow::DisplayWindow(const QString &socketPath, const QString &title) : QWidget(nullptr, Qt::Window) {
+    setObjectName("displayWindow");
+    setAttribute(Qt::WA_DeleteOnClose);
+    setAttribute(Qt::WA_QuitOnClose, false);         // QwO quits with its main window, this one or not
+    setWindowTitle(QStringLiteral("QwO — ") + title);
+    auto *name = new QLabel(title);
+    name->setObjectName("displayOverlayTitle");
+    auto *hint = new QLabel("Click the screen to use it · the program keeps running when you close this window");
+    hint->setObjectName("subtle");
+    m_full = new QPushButton("⛶ Full screen");
+    m_full->setObjectName("displayWindowFull");
+    m_full->setFocusPolicy(Qt::NoFocus);
+    m_full->setToolTip("Full screen on the monitor this window is on (Esc goes back)");
+    connect(m_full, &QPushButton::clicked, this, [this] { isFullScreen() ? showNormal() : showFullScreen(); });
+    auto *bar = new QHBoxLayout;
+    bar->addWidget(name);
+    bar->addSpacing(12);
+    bar->addWidget(hint, 1);
+    bar->addWidget(m_full);
+    m_view = new DisplayView(socketPath);
+    m_view->setLarge(true);
+    m_view->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    auto *layout = new QVBoxLayout(this);
+    layout->setContentsMargins(12, 10, 12, 12);
+    layout->setSpacing(8);
+    layout->addLayout(bar);
+    layout->addWidget(m_view, 1);
+    connect(m_view, &DisplayView::stateChanged, this, [this](const QString &state) {
+        if (state == QLatin1String("The screen closed"))
+            close();
+    });
+    // Where you put it last time (another monitor, say); at first, the screen's real size.
+    if (!restoreGeometry(QSettings().value("display/window").toByteArray()))
+        resize(1280 + 24, 800 + 60);
+    m_view->setFocus(Qt::OtherFocusReason);
+}
+
+void DisplayWindow::keyPressEvent(QKeyEvent *e) {
+    if (e->key() == Qt::Key_Escape && isFullScreen()) {   // (the screen keeps Esc while it has the keyboard)
+        showNormal();
+        return;
+    }
+    QWidget::keyPressEvent(e);
+}
+
+void DisplayWindow::changeEvent(QEvent *e) {
+    if (e->type() == QEvent::WindowStateChange)
+        m_full->setText(isFullScreen() ? QStringLiteral("Exit full screen") : QStringLiteral("⛶ Full screen"));
+    QWidget::changeEvent(e);
+}
+
+void DisplayWindow::closeEvent(QCloseEvent *e) {
+    if (!isFullScreen())
+        QSettings().setValue("display/window", saveGeometry());
+    QWidget::closeEvent(e);
 }
